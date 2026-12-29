@@ -1,0 +1,671 @@
+namespace bloodpg
+
+priv fn run_q(db: Database, mut sess: SessionState, sql: str) -> Vec<QueryResult> needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+    exec_sql(db, mut sess, std.bytes.of_str(sql).view_of(), [])?
+}
+
+priv fn must_q(db: Database, mut sess: SessionState, sql: str) -> Vec<QueryResult> needs { std.sys.Fs, std.tasks.Tasks } {
+    let r = try exec_sql(db, mut sess, std.bytes.of_str(sql).view_of(), [])
+    match move r {
+        .Ok(res) => res
+        .Err(e) => {
+            dbg("SQL failed (${e.code}): ${e.message} -- query: $sql")
+            assert(false)
+            []
+        }
+    }
+}
+
+priv fn expect_int(res: [QueryResult], row: u64, col: u64) -> i64 {
+    assert(res.len() > 0)
+    assert(res[0].rows.len() > row)
+    res[0].rows[row][col].as_i64() ?? -999_999_999
+}
+
+priv fn expect_text(res: [QueryResult], row: u64, col: u64) -> str {
+    assert(res.len() > 0)
+    assert(res[0].rows.len() > row)
+    res[0].rows[row][col].to_owned_str()
+}
+
+test "index: IntHashIndex insert lookup update remove resize" {
+    let idx = IntHashIndex.with_capacity(8)
+    for i in 0..5000 {
+        let k = i.to_i64() * 17 - 10000
+        assert(idx.insert(k, i).is_none())
+    }
+    for i in 0..5000 {
+        let k = i.to_i64() * 17 - 10000
+        assert(idx.get(k) == .Some(i))
+    }
+    for i in 0..2500 {
+        let k = i.to_i64() * 17 - 10000
+        assert(idx.remove(k) == .Some(i))
+        assert(idx.get(k).is_none())
+    }
+    for i in 2500..5000 {
+        let k = i.to_i64() * 17 - 10000
+        assert(idx.insert(k, i + 100_000) == .Some(i))
+        assert(idx.get(k) == .Some(i + 100_000))
+    }
+    idx.clear()
+    assert(idx.get(0).is_none())
+}
+
+test "index: BPlusTree splits range scans and deletes" {
+    let bt = BPlusTree.new()
+    for i in 0..3000 {
+        let k = ((i * 73) % 3000).to_i64()
+        bt.insert(k, k.to_u64() + 1)
+    }
+    let out: Vec<u64> = []
+    bt.range_scan_ex(0, true, true, 0, true, true, mut out)
+    assert(out.len() == 1 && out[0] == 1)
+    out.clear()
+    bt.range_scan_ex(1500, true, true, 1500, true, true, mut out)
+    assert(out.len() == 1 && out[0] == 1501)
+    out.clear()
+    bt.range_scan_ex(2999, true, true, 2999, true, true, mut out)
+    assert(out.len() == 1 && out[0] == 3000)
+    out.clear()
+    bt.range_scan_ex(3000, true, true, 3000, true, true, mut out)
+    assert(out.len() == 0)
+    out.clear()
+    bt.range_scan_ex(100, true, true, 109, true, true, mut out)
+    assert(out.len() == 10)
+    assert(out[0] == 101)
+    assert(out[9] == 110)
+    for k in 100..105 {
+        assert(bt.remove(k.to_i64(), k + 1))
+    }
+    out.clear()
+    bt.range_scan_ex(100, true, true, 109, true, true, mut out)
+    assert(out.len() == 5)
+    assert(out[0] == 106)
+}
+
+test "sql: DDL DML constraints ON CONFLICT RETURNING ALTER COPY" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 1, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE users (id SERIAL PRIMARY KEY, name TEXT NOT NULL, score INT DEFAULT 10, active BOOLEAN DEFAULT true)")
+        let r1 = must_q(db, mut sess, "INSERT INTO users (name, score) VALUES ('alice', 42), ('bob', DEFAULT) RETURNING id, name, score")
+        assert(r1[0].rows.len() == 2)
+        assert(expect_int(r1, 0, 0) == 1)
+        assert(expect_text(r1, 0, 1) == "alice")
+        assert(expect_int(r1, 0, 2) == 42)
+        assert(expect_int(r1, 1, 0) == 2)
+        assert(expect_int(r1, 1, 2) == 10)
+
+        // NOT NULL violation
+        let nn = try run_q(db, mut sess, "INSERT INTO users (name) VALUES (NULL)")
+        assert(nn is .Err(_))
+
+        // Duplicate PK violation
+        let dup = try run_q(db, mut sess, "INSERT INTO users (id, name) VALUES (1, 'mallory')")
+        assert(dup is .Err(_))
+
+        // ON CONFLICT DO NOTHING / DO UPDATE
+        let _ = must_q(db, mut sess, "INSERT INTO users (id, name, score) VALUES (1, 'alice2', 99) ON CONFLICT (id) DO NOTHING")
+        let q1 = must_q(db, mut sess, "SELECT score FROM users WHERE id = 1")
+        assert(expect_int(q1, 0, 0) == 42)
+
+        let _ = must_q(db, mut sess, "INSERT INTO users (id, name, score) VALUES (1, 'alice2', 99) ON CONFLICT (id) DO UPDATE SET score = 99")
+        let q2 = must_q(db, mut sess, "SELECT score FROM users WHERE id = 1")
+        assert(expect_int(q2, 0, 0) == 99)
+
+        // ALTER TABLE ADD COLUMN
+        let _ = must_q(db, mut sess, "ALTER TABLE users ADD COLUMN tag TEXT DEFAULT 'std'")
+        let q3 = must_q(db, mut sess, "SELECT tag FROM users WHERE id = 2")
+        assert(expect_text(q3, 0, 0) == "std")
+
+        // UPDATE / DELETE / TRUNCATE / COPY
+        let _ = must_q(db, mut sess, "UPDATE users SET score = score + 5 WHERE id = 2")
+        let q4 = must_q(db, mut sess, "SELECT score FROM users WHERE id = 2")
+        assert(expect_int(q4, 0, 0) == 15)
+
+        let _ = must_q(db, mut sess, "DELETE FROM users WHERE id = 1")
+        let q5 = must_q(db, mut sess, "SELECT COUNT(*) FROM users")
+        assert(expect_int(q5, 0, 0) == 1)
+
+        let _ = must_q(db, mut sess, "TRUNCATE TABLE users")
+        let q6 = must_q(db, mut sess, "SELECT COUNT(*) FROM users")
+        assert(expect_int(q6, 0, 0) == 0)
+
+        let cpr = try exec_copy_from_bytes(db, mut sess, "users", .None, b"10\tcharlie\t7\tt\tpro\n11\tdana\t8\tf\t\\N\n", '\t')
+        assert(cpr is .Ok(2))
+        let q7 = must_q(db, mut sess, "SELECT name, tag FROM users ORDER BY id")
+        assert(q7[0].rows.len() == 2)
+        assert(expect_text(q7, 0, 0) == "charlie")
+        assert(q7[0].rows[1][1] is .Null)
+
+        let _ = must_q(db, mut sess, "DROP TABLE users")
+        Database.release(move db)
+    }
+}
+
+test "sql: JOINs CTEs GROUP BY HAVING DISTINCT ORDER BY UNION EXPLAIN" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 1, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE dept (did INT PRIMARY KEY, dname TEXT)")
+        let _ = must_q(db, mut sess, "CREATE TABLE emp (eid INT PRIMARY KEY, did INT, name TEXT, sal INT)")
+        let _ = must_q(db, mut sess, "INSERT INTO dept VALUES (1, 'eng'), (2, 'sales'), (3, 'empty')")
+        let _ = must_q(db, mut sess, "INSERT INTO emp VALUES (1, 1, 'a', 100), (2, 1, 'b', 200), (3, 2, 'c', 150), (4, 1, 'd', NULL)")
+
+        // INNER JOIN + GROUP BY + HAVING
+        let j = must_q(db, mut sess, "SELECT d.dname, COUNT(*), SUM(e.sal) FROM dept d INNER JOIN emp e ON d.did = e.did GROUP BY d.dname HAVING COUNT(*) >= 2")
+        assert(j[0].rows.len() == 1)
+        assert(expect_text(j, 0, 0) == "eng")
+        assert(expect_int(j, 0, 1) == 3)
+        assert(expect_int(j, 0, 2) == 300)
+
+        // LEFT JOIN includes 'empty' (dept 1 has 3 emps, dept 2 has 1, dept 3 has 1 NULL match = 5)
+        let lj = must_q(db, mut sess, "SELECT d.dname FROM dept d LEFT JOIN emp e ON d.did = e.did ORDER BY d.dname")
+        assert(lj[0].rows.len() == 5)
+
+        // CTE + BETWEEN + IN + LIKE + CASE + CAST
+        let c = must_q(db, mut sess, "WITH high AS (SELECT eid, sal FROM emp WHERE sal BETWEEN 100 AND 200) SELECT COUNT(*), SUM(sal) FROM high WHERE eid IN (1, 2, 3)")
+        assert(expect_int(c, 0, 0) == 3)
+        assert(expect_int(c, 0, 1) == 450)
+
+        // UNION vs UNION ALL + DISTINCT
+        let u1 = must_q(db, mut sess, "SELECT did FROM emp UNION SELECT did FROM dept ORDER BY 1")
+        assert(u1[0].rows.len() == 3)
+        let u2 = must_q(db, mut sess, "SELECT did FROM emp UNION ALL SELECT did FROM dept")
+        assert(u2[0].rows.len() == 7)
+
+        // Fast aggregates with WHERE + NULL handling
+        let a = must_q(db, mut sess, "SELECT COUNT(*), COUNT(sal), SUM(sal), MIN(sal), MAX(sal) FROM emp WHERE did = 1")
+        assert(expect_int(a, 0, 0) == 3)
+        assert(expect_int(a, 0, 1) == 2)
+        assert(expect_int(a, 0, 2) == 300)
+        assert(expect_int(a, 0, 3) == 100)
+        assert(expect_int(a, 0, 4) == 200)
+
+        // EXPLAIN & pg_catalog
+        let ex = must_q(db, mut sess, "EXPLAIN SELECT * FROM emp WHERE eid = 1")
+        assert(ex[0].rows.len() >= 1)
+        let cat = must_q(db, mut sess, "SELECT tablename FROM pg_catalog.pg_tables ORDER BY tablename")
+        assert(cat[0].rows.len() == 2)
+
+        Database.release(move db)
+    }
+}
+
+test "mvcc: transactions rollback savepoint snapshot isolation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let s1 = SessionState.new(false, 1, "postgres")
+        let s2 = SessionState.new(false, 2, "postgres")
+        let _ = must_q(db, mut s1, "CREATE TABLE acc (id INT PRIMARY KEY, bal INT)")
+        let _ = must_q(db, mut s1, "INSERT INTO acc VALUES (1, 100), (2, 200)")
+
+        // ROLLBACK restores original state
+        let _ = must_q(db, mut s1, "BEGIN")
+        let _ = must_q(db, mut s1, "UPDATE acc SET bal = 999 WHERE id = 1")
+        // s2 must NOT see uncommitted change (no dirty read)
+        let q_dirty = must_q(db, mut s2, "SELECT bal FROM acc WHERE id = 1")
+        assert(q_dirty[0].rows.len() == 1)
+        assert(expect_int(q_dirty, 0, 0) == 100)
+        let _ = must_q(db, mut s1, "ROLLBACK")
+        let q_after_rb = must_q(db, mut s1, "SELECT bal FROM acc WHERE id = 1")
+        assert(q_after_rb[0].rows.len() == 1)
+        assert(expect_int(q_after_rb, 0, 0) == 100)
+
+        // SAVEPOINT / ROLLBACK TO
+        let _ = must_q(db, mut s1, "BEGIN")
+        let _ = must_q(db, mut s1, "UPDATE acc SET bal = 150 WHERE id = 1")
+        let _ = must_q(db, mut s1, "SAVEPOINT sp1")
+        let _ = must_q(db, mut s1, "UPDATE acc SET bal = 999 WHERE id = 2")
+        let _ = must_q(db, mut s1, "ROLLBACK TO SAVEPOINT sp1")
+        let _ = must_q(db, mut s1, "COMMIT")
+        let q_sp1 = must_q(db, mut s2, "SELECT bal FROM acc WHERE id = 1")
+        let q_sp2 = must_q(db, mut s2, "SELECT bal FROM acc WHERE id = 2")
+        assert(expect_int(q_sp1, 0, 0) == 150)
+        assert(expect_int(q_sp2, 0, 0) == 200)
+
+        // REPEATABLE READ snapshot isolation
+        let _ = must_q(db, mut s1, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+        let snap1 = must_q(db, mut s1, "SELECT bal FROM acc WHERE id = 1")
+        assert(expect_int(snap1, 0, 0) == 150)
+        let _ = must_q(db, mut s2, "UPDATE acc SET bal = 500 WHERE id = 1")
+        let snap2 = must_q(db, mut s1, "SELECT bal FROM acc WHERE id = 1")
+        assert(expect_int(snap2, 0, 0) == 150)
+        let conflict = try run_q(db, mut s1, "UPDATE acc SET bal = 600 WHERE id = 1")
+        assert(conflict is .Err(_))
+        let _ = must_q(db, mut s1, "ROLLBACK")
+
+        Database.release(move db)
+    }
+}
+
+priv fn open_test_db(dp: str, sync_on: bool) -> Database needs { std.sys.Fs, std.sys.Random } fails { PgError } {
+    Database.open(dp, "postgres", sync_on) catch {
+        std.sys.IoError { .. } => fail pg_err("XX000", "io error opening test db")
+        PgError { code, message } => fail PgError { code, message }
+    }
+}
+
+test "wal: crash recovery uncommitted discard checkpoint and truncation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpg-wal-")?
+        defer { let _ = try dir.close() }
+        let dp = dir.path()
+
+        // Write committed + uncommitted without checkpoint
+        let db1 = match move (try open_test_db(dp, true)) {
+            .Ok(d) => d
+            .Err(_) => { assert(false); return }
+        }
+        let s1 = SessionState.new(true, 1, "postgres")
+        let _ = must_q(db1, mut s1, "CREATE TABLE kv (k INT PRIMARY KEY, v INT)")
+        let _ = must_q(db1, mut s1, "INSERT INTO kv VALUES (1, 10), (2, 20)")
+        let _ = must_q(db1, mut s1, "UPDATE kv SET v = v + 5 WHERE k = 1")
+        let _ = must_q(db1, mut s1, "BEGIN")
+        let _ = must_q(db1, mut s1, "INSERT INTO kv VALUES (3, 30)")
+        // Release DB WITHOUT committing tx 3 and WITHOUT checkpoint
+        Database.release(move db1)
+
+        // Reopen and verify recovery
+        let db2 = match move (try open_test_db(dp, true)) {
+            .Ok(d) => d
+            .Err(_) => { assert(false); return }
+        }
+        let s2 = SessionState.new(true, 2, "postgres")
+        let r_cnt = must_q(db2, mut s2, "SELECT COUNT(*) FROM kv")
+        assert(expect_int(r_cnt, 0, 0) == 2)
+        let r1 = must_q(db2, mut s2, "SELECT v FROM kv WHERE k = 1")
+        assert(expect_int(r1, 0, 0) == 15)
+        let r3 = must_q(db2, mut s2, "SELECT v FROM kv WHERE k = 3")
+        assert(r3[0].rows.len() == 0)
+
+        // Checkpoint, write more, truncate WAL corruption test, reopen
+        let _ = must_q(db2, mut s2, "CHECKPOINT")
+        let _ = must_q(db2, mut s2, "INSERT INTO kv VALUES (4, 40)")
+        Database.release(move db2)
+
+        // Append torn trailing bytes to pg_wal.log to simulate crash mid-write
+        let wal_path = std.path.join(dp, "pg_wal.log")
+        let wbytes = std.sys.Fs.read(wal_path)?
+        let torn = std.bytes.Bytes.with_capacity(wbytes.len() + 7)
+        torn.push_bytes(wbytes.view_of())
+        torn.push_bytes(b"\xde\xad\xbe\xef\x01\x02\x03")
+        std.sys.Fs.write(wal_path, std.bytes.Bytes.into_vec(move torn))?
+
+        let db3 = match move (try open_test_db(dp, true)) {
+            .Ok(d) => d
+            .Err(_) => { assert(false); return }
+        }
+        let s3 = SessionState.new(true, 3, "postgres")
+        let r_final = must_q(db3, mut s3, "SELECT COUNT(*), SUM(v) FROM kv")
+        assert(expect_int(r_final, 0, 0) == 3)
+        assert(expect_int(r_final, 0, 1) == 75)
+        Database.release(move db3)
+    }
+}
+
+test "plan_cache: OLTP point select/update hits and DDL invalidation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 1, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE t (id INT PRIMARY KEY, val INT)")
+        let _ = must_q(db, mut sess, "INSERT INTO t VALUES (1, 100), (2, 200)")
+        let _ = must_q(db, mut sess, "SELECT val FROM t WHERE id = 1")
+        let _ = must_q(db, mut sess, "SELECT val FROM t WHERE id = 2")
+        let r_u1 = must_q(db, mut sess, "UPDATE t SET val = val + 50 WHERE id = 1")
+        assert(r_u1[0].tag == "UPDATE 1")
+        let r_u2 = must_q(db, mut sess, "UPDATE t SET val = val - 25 WHERE id = 2")
+        assert(r_u2[0].tag == "UPDATE 1")
+        // Negative unary literal delta via plan cache (regression test for pgbench -M simple)
+        let r_u3 = must_q(db, mut sess, "UPDATE t SET val = val + -40 WHERE id = 1")
+        assert(r_u3[0].tag == "UPDATE 1")
+        let r_u4 = must_q(db, mut sess, "UPDATE t SET val = val + -10 WHERE id = 1")
+        assert(r_u4[0].tag == "UPDATE 1")
+        let r_u5 = must_q(db, mut sess, "UPDATE t SET val = val + 20 WHERE id = 1")
+        assert(r_u5[0].tag == "UPDATE 1")
+        let q1 = must_q(db, mut sess, "SELECT val FROM t WHERE id = 1")
+        let q2 = must_q(db, mut sess, "SELECT val FROM t WHERE id = 2")
+        assert(expect_int(q1, 0, 0) == 120)
+        assert(expect_int(q2, 0, 0) == 175)
+        // Session-local L1 cache serves repeat queries without touching global plan_cache;
+        // a fresh session should hit the shared L2 plan_cache.
+        let sess2 = SessionState.new(false, 2, "postgres")
+        let _ = must_q(db, mut sess2, "SELECT val FROM t WHERE id = 1")
+        let _ = must_q(db, mut sess2, "SELECT val FROM t WHERE id = 2")
+        let hits: u64 = 0
+        Shared.with_mutex(db.plan_cache) { mut pc => hits = pc.hits }
+        assert(hits >= 1)
+        assert(sess.l1_plans.len() >= 2)
+        // DDL invalidates plan cache version
+        let _ = must_q(db, mut sess, "ALTER TABLE t ADD COLUMN extra INT DEFAULT 7")
+        let q3 = must_q(db, mut sess, "SELECT val, extra FROM t WHERE id = 1")
+        assert(expect_int(q3, 0, 0) == 120)
+        assert(expect_int(q3, 0, 1) == 7)
+        Database.release(move db)
+    }
+}
+
+test "sql: OLAP aggregates grouping joins and collision-safe keys" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 11, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE olap (aid INT, bid INT, val INT, f FLOAT8)")
+        let _ = must_q(db, mut sess, "INSERT INTO olap VALUES (1, 1, 10, 1.0e308), (2, 1, NULL, -1.0e308), (3, NULL, 30, 1.0), (4, 2, 40, NULL), (5, NULL, NULL, NULL)")
+
+        let counts = must_q(db, mut sess, "SELECT COUNT(NULL), COUNT(*), COUNT(val) FROM olap")
+        assert(expect_int(counts, 0, 0) == 0)
+        assert(expect_int(counts, 0, 1) == 5)
+        assert(expect_int(counts, 0, 2) == 3)
+
+        let _ = must_q(db, mut sess, "CREATE TABLE empty_agg (v INT)")
+        let empty = must_q(db, mut sess, "SELECT SUM(v), AVG(v), MIN(v), MAX(v), COUNT(*) FROM empty_agg")
+        assert(empty[0].rows.len() == 1)
+        assert(empty[0].rows[0][0] is .Null)
+        assert(empty[0].rows[0][1] is .Null)
+        assert(empty[0].rows[0][2] is .Null)
+        assert(empty[0].rows[0][3] is .Null)
+        assert(expect_int(empty, 0, 4) == 0)
+
+        let avg = must_q(db, mut sess, "SELECT AVG(val) FROM olap WHERE aid BETWEEN 2 AND 4")
+        assert(avg[0].cols[0].1 == 1700)
+        assert((avg[0].rows[0][0].as_f64() ?? 0.0) == 35.0)
+        let between = must_q(db, mut sess, "SELECT SUM(val), COUNT(*) FROM olap WHERE aid BETWEEN 2 AND 4")
+        assert(expect_int(between, 0, 0) == 70)
+        assert(expect_int(between, 0, 1) == 3)
+
+        let grouped = must_q(db, mut sess, "SELECT bid, COUNT(*) FROM olap GROUP BY bid ORDER BY bid")
+        assert(grouped[0].rows.len() == 3)
+        let saw_bid_one = false
+        let saw_bid_two = false
+        let saw_bid_null = false
+        for row in grouped[0].rows {
+            match row[0] {
+                .Int(k) => {
+                    if k == 1 { assert(row[1].as_i64() == .Some(2)); saw_bid_one = true }
+                    if k == 2 { assert(row[1].as_i64() == .Some(1)); saw_bid_two = true }
+                }
+                .Null => { assert(row[1].as_i64() == .Some(2)); saw_bid_null = true }
+                _ => assert(false)
+            }
+        }
+        assert(saw_bid_one && saw_bid_two && saw_bid_null)
+        let grouped_desc = must_q(db, mut sess, "SELECT bid, COUNT(*) FROM olap GROUP BY bid ORDER BY bid DESC")
+        assert(grouped_desc[0].rows.len() == 3)
+        let desc_null = false
+        for row in grouped_desc[0].rows {
+            if row[0] is .Null { assert(row[1].as_i64() == .Some(2)); desc_null = true }
+        }
+        assert(desc_null)
+
+        let join_a = must_q(db, mut sess, "SELECT COUNT(*) FROM olap a INNER JOIN olap b ON a.bid = b.bid")
+        let join_b = must_q(db, mut sess, "SELECT COUNT(*) FROM olap a INNER JOIN olap b ON b.bid = a.bid")
+        assert(expect_int(join_a, 0, 0) == 5)
+        assert(expect_int(join_b, 0, 0) == 5)
+        let not_null = must_q(db, mut sess, "SELECT COUNT(*) FROM olap WHERE NOT (NULL)")
+        assert(expect_int(not_null, 0, 0) == 0)
+
+        let _ = must_q(db, mut sess, "CREATE TABLE mixed (id INT, label TEXT)")
+        let _ = must_q(db, mut sess, "INSERT INTO mixed VALUES (1, '1'), (2, '1'), (3, 'a'), (4, 'b')")
+        let mixed_groups = must_q(db, mut sess, "SELECT CASE WHEN id = 1 THEN 1 WHEN id = 2 THEN '1' ELSE label END AS k, COUNT(*) FROM mixed GROUP BY CASE WHEN id = 1 THEN 1 WHEN id = 2 THEN '1' ELSE label END")
+        assert(mixed_groups[0].rows.len() == 4)
+        let saw_int_key = false
+        let saw_text_key = false
+        for row in mixed_groups[0].rows {
+            match row[0] {
+                .Int(k) if k == 1 => saw_int_key = true
+                .Text(s) if s == "1" => saw_text_key = true
+                _ => ()
+            }
+        }
+        assert(saw_int_key && saw_text_key)
+        let sep = "\x1f"
+        let _ = must_q(db, mut sess, "INSERT INTO mixed VALUES (5, '${sep}'), (6, 'a${sep}b')")
+        let distinct_mixed = must_q(db, mut sess, "SELECT DISTINCT label FROM mixed")
+        assert(distinct_mixed[0].rows.len() == 5)
+        let floats = must_q(db, mut sess, "SELECT MIN(f), MAX(f) FROM olap")
+        assert((floats[0].rows[0][0].as_f64() ?? 0.0) == -1.0e308)
+        assert((floats[0].rows[0][1].as_f64() ?? 0.0) == 1.0e308)
+        Database.release(move db)
+    }
+}
+
+test "plan_cache: typed templates negative minimum and statement boundaries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 12, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE typed (id INT PRIMARY KEY, val INT)")
+        let _ = must_q(db, mut sess, "INSERT INTO typed VALUES (1, 10)")
+        let int_lookup = must_q(db, mut sess, "SELECT val FROM typed WHERE id = 1")
+        let text_lookup = must_q(db, mut sess, "SELECT val FROM typed WHERE id = '1'")
+        assert(expect_int(int_lookup, 0, 0) == 10)
+        assert(expect_int(text_lookup, 0, 0) == 10)
+
+        let template = std.bytes.Bytes.new()
+        let params: Vec<Value> = []
+        assert(parameterize_sql_template(b"SELECT val FROM typed WHERE id = 1", mut template, mut params))
+        assert(template.view_of() == b"select val from typed where id = \x01")
+        assert(params.len() == 1)
+        assert(params[0] is .Int(1))
+        assert(parameterize_sql_template(b"SELECT val FROM typed WHERE id = '1'", mut template, mut params))
+        assert(template.view_of() == b"select val from typed where id = \x02")
+        assert(params.len() == 1)
+        assert(params[0] is .Text(_))
+        assert(parameterize_sql_template(b"SELECT val FROM typed WHERE id = -9223372036854775808", mut template, mut params))
+        assert(params.len() == 1)
+        assert(params[0].as_i64() == .Some(std.i64.MIN))
+        let min_lookup = must_q(db, mut sess, "SELECT val FROM typed WHERE id = -9223372036854775808")
+        assert(min_lookup[0].rows.len() == 0)
+        assert(!parameterize_sql_template(b"SELECT val FROM typed WHERE id = 1; SELECT val FROM typed WHERE id = 1", mut template, mut params))
+
+        let _ = must_q(db, mut sess, "CREATE TABLE t (id INT PRIMARY KEY, abalance INT)")
+        let p1: Vec<Stmt> = parse_sql(b"SELECT abalance FROM t WHERE id = $1") catch { _ => { assert(false); [] } }
+        let p2: Vec<Stmt> = parse_sql(b"UPDATE t SET abalance = abalance + $1 WHERE id = $2") catch { _ => { assert(false); [] } }
+        let p3: Vec<Stmt> = parse_sql(b"INSERT INTO t VALUES ($1, $2)") catch { _ => { assert(false); [] } }
+        assert(compile_prepared_plan(db, p1[0]) is .Some(_))
+        assert(compile_prepared_plan(db, p2[0]) is .Some(_))
+        assert(compile_prepared_plan(db, p3[0]) is .Some(_))
+        Database.release(move db)
+    }
+}
+
+test "wal: torn tail keeps committed history and DDL replays" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bloodpg-wave2-")?
+        defer { let _ = try dir.close() }
+        let dp = dir.path()
+        let db1 = open_test_db(dp, true)?
+        let s1 = SessionState.new(true, 13, "postgres")
+        let _ = must_q(db1, mut s1, "CREATE TABLE durable (id INT, value TEXT)")
+        let _ = must_q(db1, mut s1, "INSERT INTO durable VALUES (1, 'one')")
+        let _ = must_q(db1, mut s1, "CHECKPOINT")
+        let _ = must_q(db1, mut s1, "INSERT INTO durable VALUES (2, 'two')")
+        Database.release(move db1)
+
+        let wal_path = std.path.join(dp, "pg_wal.log")
+        let wal = std.sys.Fs.read(wal_path)?
+        let torn = std.bytes.Bytes.with_capacity(wal.len() + 5)
+        torn.push_bytes(wal.view_of())
+        torn.push_bytes(b"\xde\xad\xbe\xef\x01")
+        std.sys.Fs.write(wal_path, std.bytes.Bytes.into_vec(move torn))?
+
+        let db2 = open_test_db(dp, true)?
+        let s2 = SessionState.new(true, 14, "postgres")
+        let rows2 = must_q(db2, mut s2, "SELECT COUNT(*), SUM(id) FROM durable")
+        assert(expect_int(rows2, 0, 0) == 2)
+        assert(expect_int(rows2, 0, 1) == 3)
+        let _ = must_q(db2, mut s2, "INSERT INTO durable VALUES (3, 'three')")
+        Database.release(move db2)
+
+        let db3 = open_test_db(dp, true)?
+        let s3 = SessionState.new(true, 15, "postgres")
+        let rows3 = must_q(db3, mut s3, "SELECT COUNT(*), SUM(id) FROM durable")
+        assert(expect_int(rows3, 0, 0) == 3)
+        assert(expect_int(rows3, 0, 1) == 6)
+        let _ = must_q(db3, mut s3, "CREATE TABLE bad_null (id INT)")
+        let _ = must_q(db3, mut s3, "INSERT INTO bad_null VALUES (NULL), (2)")
+        let bad_null_pk = try run_q(db3, mut s3, "ALTER TABLE bad_null ADD PRIMARY KEY (id)")
+        assert(bad_null_pk is .Err(_))
+        let _ = must_q(db3, mut s3, "CREATE TABLE bad_dup (id INT)")
+        let _ = must_q(db3, mut s3, "INSERT INTO bad_dup VALUES (7), (7)")
+        let bad_dup_pk = try run_q(db3, mut s3, "ALTER TABLE bad_dup ADD PRIMARY KEY (id)")
+        assert(bad_dup_pk is .Err(_))
+        let _ = must_q(db3, mut s3, "CREATE TABLE good_pk (id INT, value TEXT)")
+        let _ = must_q(db3, mut s3, "INSERT INTO good_pk VALUES (10, 'a'), (11, 'b')")
+        let _ = must_q(db3, mut s3, "ALTER TABLE good_pk ADD PRIMARY KEY (id)")
+        let _ = must_q(db3, mut s3, "ALTER TABLE good_pk ADD COLUMN note TEXT DEFAULT 'ok'")
+        let _ = must_q(db3, mut s3, "CREATE TABLE indexed_text (id INT PRIMARY KEY, name TEXT)")
+        let _ = must_q(db3, mut s3, "INSERT INTO indexed_text VALUES (1, 'other'), (2, 'needle'), (3, 'another')")
+        let _ = must_q(db3, mut s3, "CREATE INDEX indexed_text_name ON indexed_text (name)")
+        let hit = must_q(db3, mut s3, "SELECT id FROM indexed_text WHERE name = 'needle'")
+        assert(hit[0].rows.len() == 1)
+        assert(expect_int(hit, 0, 0) == 2)
+        Database.release(move db3)
+
+        let db4 = open_test_db(dp, true)?
+        let s4 = SessionState.new(true, 16, "postgres")
+        let good = must_q(db4, mut s4, "SELECT id, note FROM good_pk ORDER BY id")
+        assert(good[0].rows.len() == 2)
+        assert(expect_text(good, 0, 1) == "ok")
+        let dup_after_reopen = try run_q(db4, mut s4, "INSERT INTO good_pk VALUES (10, 'dup', 'bad')")
+        assert(dup_after_reopen is .Err(_))
+        Database.release(move db4)
+    }
+}
+
+test "copy: transaction rollback validation and prepared plan forms" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 17, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE copy_t (id INT PRIMARY KEY, name TEXT NOT NULL)")
+        let _ = must_q(db, mut sess, "BEGIN")
+        let start = must_q(db, mut sess, "COPY copy_t FROM STDIN")
+        assert(start[0].is_copy_in)
+        let copied = try exec_copy_from_bytes(db, mut sess, "copy_t", .None, b"1\tone\n2\ttwo\n", '\t')
+        assert(copied is .Ok(2))
+        let _ = must_q(db, mut sess, "ROLLBACK")
+        let rolled_back = must_q(db, mut sess, "SELECT COUNT(*) FROM copy_t")
+        assert(expect_int(rolled_back, 0, 0) == 0)
+
+        let wrong_arity = try exec_copy_from_bytes(db, mut sess, "copy_t", .None, b"3\tthree\textra\n", '\t')
+        assert(wrong_arity is .Err(_))
+        let not_null = try exec_copy_from_bytes(db, mut sess, "copy_t", .None, b"3\t\\N\n", '\t')
+        assert(not_null is .Err(_))
+        let first = try exec_copy_from_bytes(db, mut sess, "copy_t", .None, b"3\tthree\n", '\t')
+        assert(first is .Ok(1))
+        let duplicate = try exec_copy_from_bytes(db, mut sess, "copy_t", .None, b"4\tfour\n3\tdup\n", '\t')
+        assert(duplicate is .Err(_))
+        let after_validation = must_q(db, mut sess, "SELECT COUNT(*), MIN(id), MAX(id) FROM copy_t")
+        assert(expect_int(after_validation, 0, 0) == 1)
+        assert(expect_int(after_validation, 0, 1) == 3)
+        assert(expect_int(after_validation, 0, 2) == 3)
+        Database.release(move db)
+    }
+}
+
+test "agg: coalesce, scalar subqueries, and streaming copy chunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 18, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE stream_t (id INT NOT NULL, val INT NOT NULL, note TEXT NOT NULL)")
+        let empty_sum = must_q(db, mut sess, "SELECT COALESCE(SUM(val), 0) FROM stream_t")
+        assert(expect_int(empty_sum, 0, 0) == 0)
+
+        let cs_res = try CopyStreamState.start(db, mut sess, "stream_t", '\t')
+        let n: u64 = 0
+        match move cs_res {
+            .Ok(cs) => {
+                let r1 = try cs.feed(db, b"1\t10\tal")
+                let r2 = try cs.feed(db, b"pha\n2\t20\tbeta\n3\t30\tgam")
+                let r3 = try cs.feed(db, b"ma\n\\.\n")
+                assert(r1.is_ok() && r2.is_ok() && r3.is_ok())
+                let fin = try CopyStreamState.finish(move cs, db, mut sess)
+                match fin {
+                    .Ok(cnt) => n = cnt
+                    .Err(_) => assert(false)
+                }
+            }
+            .Err(_) => assert(false)
+        }
+        assert(n == 3)
+
+        let agg = must_q(db, mut sess, "SELECT COALESCE(SUM(val), 0) FROM stream_t")
+        assert(expect_int(agg, 0, 0) == 60)
+        let sub = must_q(db, mut sess, "SELECT (SELECT COALESCE(SUM(val), 0) FROM stream_t), (SELECT COUNT(*) FROM stream_t)")
+        assert(expect_int(sub, 0, 0) == 60)
+        assert(expect_int(sub, 0, 1) == 3)
+        let notes = must_q(db, mut sess, "SELECT id, note FROM stream_t ORDER BY id")
+        assert(notes[0].rows.len() == 3)
+        assert(expect_text(notes, 0, 1) == "alpha")
+        assert(expect_text(notes, 1, 1) == "beta")
+        assert(expect_text(notes, 2, 1) == "gamma")
+
+        // Streaming COPY with bad row aborts cleanly without leaving partial rows
+        let cs_bad_res = try CopyStreamState.start(db, mut sess, "stream_t", '\t')
+        match move cs_bad_res {
+            .Ok(cs_bad) => {
+                let ok1 = try cs_bad.feed(db, b"4\t40\tok\n")
+                assert(ok1.is_ok())
+                let bad_r = try cs_bad.feed(db, b"5\t\\N\tbad\n")
+                assert(bad_r is .Err(_))
+                CopyStreamState.abort(move cs_bad)
+            }
+            .Err(_) => assert(false)
+        }
+        let after_abort = must_q(db, mut sess, "SELECT COUNT(*) FROM stream_t")
+        assert(expect_int(after_abort, 0, 0) == 3)
+
+        // Single-pass ADD PRIMARY KEY rejects duplicates and preserves rows, then succeeds on clean data
+        let _ = must_q(db, mut sess, "CREATE TABLE pk_t (id INT NOT NULL, note TEXT NOT NULL)")
+        let _ = must_q(db, mut sess, "INSERT INTO pk_t VALUES (1, 'a'), (1, 'b')")
+        let dup_pk = try run_q(db, mut sess, "ALTER TABLE pk_t ADD PRIMARY KEY (id)")
+        assert(dup_pk is .Err(_))
+        let still_two = must_q(db, mut sess, "SELECT COUNT(*) FROM pk_t")
+        assert(expect_int(still_two, 0, 0) == 2)
+        let _ = must_q(db, mut sess, "ALTER TABLE stream_t ADD PRIMARY KEY (id)")
+        let pk_hit = must_q(db, mut sess, "SELECT note FROM stream_t WHERE id = 2")
+        assert(expect_text(pk_hit, 0, 0) == "beta")
+
+        // Transactional streaming COPY on fresh table: commit, rollback, and savepoint visibility
+        let _ = must_q(db, mut sess, "CREATE TABLE tx_copy_t (id INT NOT NULL, filler TEXT NOT NULL)")
+        let _ = must_q(db, mut sess, "BEGIN")
+        let cs_tx = try CopyStreamState.start(db, mut sess, "tx_copy_t", '\t')
+        match move cs_tx {
+            .Ok(cs) => {
+                assert((try cs.feed(db, b"1\t\n2\t\n3\t\n\\.\n")).is_ok())
+                assert((try CopyStreamState.finish(move cs, db, mut sess)) is .Ok(3))
+            }
+            .Err(_) => assert(false)
+        }
+        let _ = must_q(db, mut sess, "SAVEPOINT sp1")
+        let cs_sp = try CopyStreamState.start(db, mut sess, "tx_copy_t", '\t')
+        match move cs_sp {
+            .Ok(cs) => {
+                assert((try cs.feed(db, b"4\tx\n5\t\n\\.\n")).is_ok())
+                assert((try CopyStreamState.finish(move cs, db, mut sess)) is .Ok(2))
+            }
+            .Err(_) => assert(false)
+        }
+        let _ = must_q(db, mut sess, "ROLLBACK TO sp1")
+        let _ = must_q(db, mut sess, "COMMIT")
+        let sess2 = SessionState.new(false, 19, "postgres")
+        let tx_vis = must_q(db, mut sess2, "SELECT COUNT(*), MIN(id), MAX(id) FROM tx_copy_t")
+        assert(expect_int(tx_vis, 0, 0) == 3)
+        assert(expect_int(tx_vis, 0, 1) == 1)
+        assert(expect_int(tx_vis, 0, 2) == 3)
+        let _ = must_q(db, mut sess2, "BEGIN")
+        let cs_rb = try CopyStreamState.start(db, mut sess2, "tx_copy_t", '\t')
+        match move cs_rb {
+            .Ok(cs) => {
+                assert((try cs.feed(db, b"6\t\n7\t\n\\.\n")).is_ok())
+                assert((try CopyStreamState.finish(move cs, db, mut sess2)) is .Ok(2))
+            }
+            .Err(_) => assert(false)
+        }
+        let _ = must_q(db, mut sess2, "ROLLBACK")
+        let after_rb = must_q(db, mut sess2, "SELECT COUNT(*) FROM tx_copy_t")
+        assert(expect_int(after_rb, 0, 0) == 3)
+
+        Database.release(move db)
+    }
+}

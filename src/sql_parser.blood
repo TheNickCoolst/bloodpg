@@ -1,0 +1,1026 @@
+namespace bloodpg
+
+pub struct Parser {
+    pub tokens: Vec<Token>
+    pub pos: u64 = 0
+}
+
+pub fn parse_sql(src: [u8]) -> Vec<Stmt> fails { PgError } {
+    let tokens = lex_sql(src)?
+    let p = Parser { tokens, pos: 0 }
+    let stmts: Vec<Stmt> = []
+    while !p.at(.Eof) {
+        if p.at(.Semi) {
+            p.pos += 1
+            continue
+        }
+        stmts.push(p.parse_stmt(src)?)
+        if p.at(.Semi) { p.pos += 1 }
+    }
+    stmts
+}
+
+priv fn Parser.cur(p: Parser) -> Token {
+    p.tokens[p.pos]
+}
+
+priv fn Parser.at(p: Parser, kind: TokKind) -> bool {
+    p.tokens[p.pos].kind == kind
+}
+
+priv fn Parser.at_kw(p: Parser, src: [u8], kw: [u8]) -> bool {
+    let t = p.tokens[p.pos]
+    t.kind == .Ident && ascii_eq_ci(src[t.start..t.end], kw)
+}
+
+priv fn Parser.eat_kw(mut p: Parser, src: [u8], kw: [u8]) -> bool {
+    if p.at_kw(src, kw) {
+        p.pos += 1
+        true
+    } else { false }
+}
+
+priv fn Parser.expect_kw(mut p: Parser, src: [u8], kw: [u8]) fails { PgError } {
+    if !p.eat_kw(src, kw) {
+        fail pg_err("42601", "syntax error: expected keyword")
+    }
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokKind) fails { PgError } {
+    if !p.at(kind) {
+        fail pg_err("42601", "syntax error: unexpected token")
+    }
+    p.pos += 1
+}
+
+priv fn Parser.tok_text(p: Parser, src: [u8], t: Token) -> str fails { PgError } {
+    let _ = p
+    std.text.from_utf8_slice(src[t.start..t.end]) catch {
+        _ => fail pg_err("22021", "invalid UTF-8 in SQL token")
+    }
+}
+
+priv fn Parser.parse_ident_lower(mut p: Parser, src: [u8]) -> str fails { PgError } {
+    let t = p.cur()
+    if t.kind == .Ident {
+        p.pos += 1
+        let s = p.tok_text(src, t)?
+        to_ascii_lower(s)
+    } else if t.kind == .QuotedIdent {
+        p.pos += 1
+        p.tok_text(src, t)?
+    } else {
+        fail pg_err("42601", "syntax error: expected identifier")
+    }
+}
+
+/// Parse a possibly schema-qualified table name like `public.users` or `pg_catalog.pg_tables`.
+/// Strips `public.` schema prefix and preserves `pg_catalog.` / `information_schema.`.
+priv fn Parser.parse_table_name(mut p: Parser, src: [u8]) -> str fails { PgError } {
+    let first = p.parse_ident_lower(src)?
+    if p.at(.Dot) {
+        p.pos += 1
+        let second = p.parse_ident_lower(src)?
+        if first == "public" {
+            second
+        } else {
+            let out: str = ""
+            out.push(first)
+            out.push(".")
+            out.push(second)
+            out
+        }
+    } else {
+        first
+    }
+}
+
+priv fn Parser.parse_stmt(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    if p.at_kw(src, "SELECT") || p.at_kw(src, "WITH") || p.at(.LParen) {
+        return .Select(p.parse_select(src)?)
+    }
+    if p.eat_kw(src, "INSERT") { return p.parse_insert(src)? }
+    if p.eat_kw(src, "UPDATE") { return p.parse_update(src)? }
+    if p.eat_kw(src, "DELETE") { return p.parse_delete(src)? }
+    if p.eat_kw(src, "CREATE") { return p.parse_create(src)? }
+    if p.eat_kw(src, "DROP") { return p.parse_drop(src)? }
+    if p.eat_kw(src, "TRUNCATE") { return p.parse_truncate(src)? }
+    if p.eat_kw(src, "ALTER") { return p.parse_alter(src)? }
+    if p.eat_kw(src, "COPY") { return p.parse_copy(src)? }
+    if p.eat_kw(src, "BEGIN") || p.eat_kw(src, "START") { return p.parse_begin(src)? }
+    if p.eat_kw(src, "COMMIT") || p.eat_kw(src, "END") {
+        let _ = p.eat_kw(src, "TRANSACTION") || p.eat_kw(src, "WORK")
+        return .Commit
+    }
+    if p.eat_kw(src, "ROLLBACK") || p.eat_kw(src, "ABORT") {
+        if p.eat_kw(src, "TO") {
+            let _ = p.eat_kw(src, "SAVEPOINT")
+            let name = p.parse_ident_lower(src)?
+            return .RollbackTo(move name)
+        }
+        let _ = p.eat_kw(src, "TRANSACTION") || p.eat_kw(src, "WORK")
+        return .Rollback
+    }
+    if p.eat_kw(src, "SAVEPOINT") {
+        return .Savepoint(p.parse_ident_lower(src)?)
+    }
+    if p.eat_kw(src, "RELEASE") {
+        let _ = p.eat_kw(src, "SAVEPOINT")
+        return .ReleaseSavepoint(p.parse_ident_lower(src)?)
+    }
+    if p.eat_kw(src, "SET") { return p.parse_set(src)? }
+    if p.eat_kw(src, "SHOW") {
+        let name = p.parse_ident_lower(src)?
+        return .Show(move name)
+    }
+    if p.eat_kw(src, "RESET") {
+        let name = if p.eat_kw(src, "ALL") { "all" } else { p.parse_ident_lower(src)? }
+        return .Reset(move name)
+    }
+    if p.eat_kw(src, "VACUUM") {
+        let _ = p.eat_kw(src, "ANALYZE")
+        let _ = p.eat_kw(src, "FULL")
+        let _ = p.eat_kw(src, "VERBOSE")
+        let t: Option<str> = if p.at(.Semi) || p.at(.Eof) { .None } else { .Some(p.parse_table_name(src)?) }
+        return .Vacuum { table: t }
+    }
+    if p.eat_kw(src, "CHECKPOINT") { return .Checkpoint }
+    if p.eat_kw(src, "ANALYZE") {
+        while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
+        return .Analyze
+    }
+    if p.eat_kw(src, "DISCARD") {
+        while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
+        return .Discard
+    }
+    if p.eat_kw(src, "SHUTDOWN") { return .Shutdown }
+    if p.eat_kw(src, "EXPLAIN") {
+        let analyze = p.eat_kw(src, "ANALYZE")
+        let inner = p.parse_stmt(src)?
+        return .Explain { analyze, inner: Box.new(move inner) }
+    }
+    if p.at_kw(src, "DEALLOCATE") || p.at_kw(src, "CLOSE") || p.at_kw(src, "LISTEN") || p.at_kw(src, "UNLISTEN") {
+        while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
+        return .Empty
+    }
+    fail pg_err("42601", "syntax error: unsupported SQL statement")
+}
+
+priv fn Parser.parse_begin(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    let _ = p.eat_kw(src, "TRANSACTION") || p.eat_kw(src, "WORK")
+    let iso: Option<IsolationLevel> = .None
+    while !p.at(.Semi) && !p.at(.Eof) {
+        if p.eat_kw(src, "ISOLATION") {
+            p.expect_kw(src, "LEVEL")?
+            if p.eat_kw(src, "READ") {
+                let _ = p.eat_kw(src, "COMMITTED") || p.eat_kw(src, "UNCOMMITTED")
+                iso = .Some(.ReadCommitted)
+            } else if p.eat_kw(src, "REPEATABLE") {
+                let _ = p.eat_kw(src, "READ")
+                iso = .Some(.RepeatableRead)
+            } else if p.eat_kw(src, "SERIALIZABLE") {
+                iso = .Some(.Serializable)
+            }
+        } else {
+            p.pos += 1
+        }
+    }
+    .Begin { isolation: iso }
+}
+
+priv fn Parser.parse_set(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    let _ = p.eat_kw(src, "LOCAL") || p.eat_kw(src, "SESSION")
+    let name = p.parse_ident_lower(src)?
+    let _ = p.eat_kw(src, "TO") || { if p.at(.Eq) { p.pos += 1; true } else { false } }
+    let val: str = ""
+    while !p.at(.Semi) && !p.at(.Eof) {
+        let t = p.cur()
+        if val.len() > 0 { val.push(" ") }
+        if t.kind == .StrLit {
+            val.push(unescape_sql_str(src[t.start..t.end])?)
+        } else {
+            val.push(p.tok_text(src, t)?)
+        }
+        p.pos += 1
+    }
+    .Set { name, value: val }
+}
+
+priv fn Parser.parse_type_name(mut p: Parser, src: [u8]) -> (TypeId, bool) fails { PgError } {
+    let name = p.parse_ident_lower(src)?
+    let is_serial = false
+    let ty: TypeId = if name == "int" || name == "integer" || name == "int4" {
+        .Int4
+    } else if name == "bigint" || name == "int8" {
+        .Int8
+    } else if name == "smallint" || name == "int2" {
+        .Int2
+    } else if name == "serial" || name == "serial4" {
+        is_serial = true
+        .Int4
+    } else if name == "bigserial" || name == "serial8" {
+        is_serial = true
+        .Int8
+    } else if name == "text" || name == "varchar" || name == "char" || name == "character" || name == "bpchar" || name == "name" {
+        if p.eat_kw(src, "VARYING") {}
+        .Text
+    } else if name == "bool" || name == "boolean" {
+        .Bool
+    } else if name == "real" || name == "float4" {
+        .Float4
+    } else if name == "double" {
+        let _ = p.eat_kw(src, "PRECISION")
+        .Float8
+    } else if name == "float" || name == "float8" {
+        .Float8
+    } else if name == "numeric" || name == "decimal" {
+        .Numeric
+    } else if name == "bytea" {
+        .Bytea
+    } else if name == "date" {
+        .Date
+    } else if name == "timestamp" || name == "timestamptz" {
+        if p.eat_kw(src, "WITH") || p.eat_kw(src, "WITHOUT") {
+            let _ = p.eat_kw(src, "TIME")
+            let _ = p.eat_kw(src, "ZONE")
+        }
+        .Timestamp
+    } else {
+        .Text
+    }
+    // Skip optional precision/length e.g. varchar(100), numeric(10, 2), char(84)
+    if p.at(.LParen) {
+        p.pos += 1
+        while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
+        p.expect(.RParen)?
+    }
+    (ty, is_serial)
+}
+
+priv fn Parser.parse_col_def(mut p: Parser, src: [u8]) -> ColDef fails { PgError } {
+    let name = p.parse_ident_lower(src)?
+    let (ty, is_serial) = p.parse_type_name(src)?
+    let col = ColDef {
+        name,
+        ty,
+        nullable: !is_serial,
+        is_pk: false,
+        is_unique: false,
+        is_serial,
+    }
+    loop {
+        if p.eat_kw(src, "PRIMARY") {
+            p.expect_kw(src, "KEY")?
+            col.is_pk = true
+            col.is_unique = true
+            col.nullable = false
+        } else if p.eat_kw(src, "NOT") {
+            p.expect_kw(src, "NULL")?
+            col.nullable = false
+        } else if p.eat_kw(src, "NULL") {
+            col.nullable = true
+        } else if p.eat_kw(src, "UNIQUE") {
+            col.is_unique = true
+        } else if p.eat_kw(src, "DEFAULT") {
+            let e = p.parse_expr(src)?
+            match e {
+                .Lit(.Int(n)) => { col.has_default_int = true; col.default_int = n }
+                .Lit(.Float(f)) => { col.has_default_float = true; col.default_float = f }
+                .Lit(.Text(s)) => { col.has_default_text = true; col.default_text = s }
+                .Lit(.Bool(b)) => { col.has_default_bool = true; col.default_bool = b }
+                .Unary { op: .Neg, expr } => {
+                    if expr.view() is .Lit(.Int(n)) {
+                        col.has_default_int = true
+                        col.default_int = -n
+                    }
+                }
+                _ => ()
+            }
+        } else if p.eat_kw(src, "CHECK") {
+            p.expect(.LParen)?
+            let depth: u64 = 1
+            while depth > 0 && !p.at(.Eof) {
+                if p.at(.LParen) { depth += 1 }
+                else if p.at(.RParen) { depth -= 1 }
+                p.pos += 1
+            }
+        } else if p.eat_kw(src, "REFERENCES") {
+            let _ = p.parse_table_name(src)?
+            if p.at(.LParen) {
+                p.pos += 1
+                while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
+                p.expect(.RParen)?
+            }
+        } else {
+            break
+        }
+    }
+    col
+}
+
+priv fn Parser.parse_create(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    let is_temp = p.eat_kw(src, "TEMP") || p.eat_kw(src, "TEMPORARY")
+    let unique = p.eat_kw(src, "UNIQUE")
+    if p.eat_kw(src, "INDEX") {
+        let ine = false
+        if p.eat_kw(src, "IF") {
+            p.expect_kw(src, "NOT")?
+            p.expect_kw(src, "EXISTS")?
+            ine = true
+        }
+        let name = p.parse_ident_lower(src)?
+        p.expect_kw(src, "ON")?
+        let table = p.parse_table_name(src)?
+        let kind: IndexKind = .BTree
+        if p.eat_kw(src, "USING") {
+            let kname = p.parse_ident_lower(src)?
+            if kname == "hash" { kind = .Hash }
+        }
+        p.expect(.LParen)?
+        let col_name = p.parse_ident_lower(src)?
+        // Skip ASC/DESC/additional cols
+        while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
+        p.expect(.RParen)?
+        return .CreateIndex { name, if_not_exists: ine, unique, table, col_name, kind }
+    }
+    p.expect_kw(src, "TABLE")?
+    let ine = false
+    if p.eat_kw(src, "IF") {
+        p.expect_kw(src, "NOT")?
+        p.expect_kw(src, "EXISTS")?
+        ine = true
+    }
+    let name = p.parse_table_name(src)?
+    p.expect(.LParen)?
+    let cols: Vec<ColDef> = []
+    if !p.at(.RParen) {
+        loop {
+            // Table-level constraints
+            if p.eat_kw(src, "PRIMARY") {
+                p.expect_kw(src, "KEY")?
+                p.expect(.LParen)?
+                let pk_name = p.parse_ident_lower(src)?
+                for i in 0..cols.len() {
+                    if ascii_eq_ci(cols[i].name, pk_name) {
+                        cols[i].is_pk = true
+                        cols[i].is_unique = true
+                        cols[i].nullable = false
+                    }
+                }
+                while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
+                p.expect(.RParen)?
+            } else if p.eat_kw(src, "UNIQUE") || p.eat_kw(src, "CONSTRAINT") || p.eat_kw(src, "CHECK") || p.eat_kw(src, "FOREIGN") {
+                let depth: u64 = 0
+                while !p.at(.Eof) && !(depth == 0 && (p.at(.Comma) || p.at(.RParen))) {
+                    if p.at(.LParen) { depth += 1 }
+                    else if p.at(.RParen) { depth -= 1 }
+                    p.pos += 1
+                }
+            } else {
+                cols.push(p.parse_col_def(src)?)
+            }
+            if !p.at(.Comma) { break }
+            p.pos += 1
+        }
+    }
+    p.expect(.RParen)?
+    // Skip PostgreSQL WITH (...) clause e.g. WITH (fillfactor=100)
+    if p.eat_kw(src, "WITH") && p.at(.LParen) {
+        p.pos += 1
+        while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
+        p.expect(.RParen)?
+    }
+    .CreateTable { name, if_not_exists: ine, is_temp, cols }
+}
+
+priv fn Parser.parse_drop(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    if p.eat_kw(src, "INDEX") {
+        let ie = false
+        if p.eat_kw(src, "IF") { p.expect_kw(src, "EXISTS")?; ie = true }
+        let name = p.parse_ident_lower(src)?
+        return .DropIndex { name, if_exists: ie }
+    }
+    p.expect_kw(src, "TABLE")?
+    let ie = false
+    if p.eat_kw(src, "IF") { p.expect_kw(src, "EXISTS")?; ie = true }
+    let names: Vec<str> = []
+    loop {
+        names.push(p.parse_table_name(src)?)
+        if !p.at(.Comma) { break }
+        p.pos += 1
+    }
+    let _ = p.eat_kw(src, "CASCADE") || p.eat_kw(src, "RESTRICT")
+    .DropTable { names, if_exists: ie }
+}
+
+priv fn Parser.parse_truncate(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    let _ = p.eat_kw(src, "TABLE")
+    let names: Vec<str> = []
+    loop {
+        names.push(p.parse_table_name(src)?)
+        if !p.at(.Comma) { break }
+        p.pos += 1
+    }
+    let _ = p.eat_kw(src, "CASCADE") || p.eat_kw(src, "RESTRICT")
+    .TruncateTable { names }
+}
+
+priv fn Parser.parse_alter(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    p.expect_kw(src, "TABLE")?
+    let _ = p.eat_kw(src, "ONLY")
+    let table = p.parse_table_name(src)?
+    if p.eat_kw(src, "ADD") {
+        if p.eat_kw(src, "COLUMN") {
+            let col = p.parse_col_def(src)?
+            return .AlterAddColumn { table, col }
+        }
+        if p.at_kw(src, "PRIMARY") || p.at_kw(src, "CONSTRAINT") || p.at_kw(src, "UNIQUE") || p.at_kw(src, "FOREIGN") {
+            // Skip constraint additions used by pgbench init (e.g. ALTER TABLE ... ADD PRIMARY KEY (aid))
+            if p.eat_kw(src, "PRIMARY") {
+                p.expect_kw(src, "KEY")?
+                p.expect(.LParen)?
+                let col_name = p.parse_ident_lower(src)?
+                while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
+                p.expect(.RParen)?
+                return .AlterAddPrimaryKey { table, col_name }
+            }
+            while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
+            return .Empty
+        }
+        let col = p.parse_col_def(src)?
+        return .AlterAddColumn { table, col }
+    }
+    while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
+    .Empty
+}
+
+priv fn Parser.parse_copy(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    let table = p.parse_table_name(src)?
+    let cols: Option<Vec<str>> = if p.at(.LParen) {
+        p.pos += 1
+        let cs: Vec<str> = []
+        while !p.at(.RParen) && !p.at(.Eof) {
+            cs.push(p.parse_ident_lower(src)?)
+            if !p.at(.Comma) { break }
+            p.pos += 1
+        }
+        p.expect(.RParen)?
+        .Some(move cs)
+    } else { .None }
+    let is_from = p.eat_kw(src, "FROM")
+    if !is_from { p.expect_kw(src, "TO")? }
+    let is_std = if is_from { p.eat_kw(src, "STDIN") } else { p.eat_kw(src, "STDOUT") }
+    let path: Option<str> = if is_std {
+        .None
+    } else {
+        let t = p.cur()
+        if t.kind != .StrLit { fail pg_err("42601", "expected STDIN/STDOUT or filename in COPY") }
+        p.pos += 1
+        .Some(unescape_sql_str(src[t.start..t.end])?)
+    }
+    let delim: u8 = '\t'
+    // Optional WITH (...) / DELIMITER / FORMAT clauses
+    while !p.at(.Semi) && !p.at(.Eof) {
+        if p.eat_kw(src, "DELIMITER") {
+            let t = p.cur()
+            if t.kind == .StrLit && t.end > t.start {
+                delim = src[t.start]
+            }
+            p.pos += 1
+        } else if p.eat_kw(src, "CSV") {
+            delim = ','
+        } else {
+            p.pos += 1
+        }
+    }
+    if is_from {
+        .CopyFrom { table, cols, from_stdin: is_std, path, delimiter: delim }
+    } else {
+        .CopyTo { table, cols, to_stdout: is_std, path, delimiter: delim }
+    }
+}
+
+priv fn Parser.parse_insert(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    p.expect_kw(src, "INTO")?
+    let table = p.parse_table_name(src)?
+    let cols: Option<Vec<str>> = if p.at(.LParen) {
+        p.pos += 1
+        let cs: Vec<str> = []
+        if !p.at(.RParen) {
+            loop {
+                cs.push(p.parse_ident_lower(src)?)
+                if !p.at(.Comma) { break }
+                p.pos += 1
+            }
+        }
+        p.expect(.RParen)?
+        .Some(move cs)
+    } else { .None }
+    p.expect_kw(src, "VALUES")?
+    let values: Vec<Vec<Expr>> = []
+    loop {
+        p.expect(.LParen)?
+        let row: Vec<Expr> = []
+        if !p.at(.RParen) {
+            loop {
+                row.push(p.parse_expr(src)?)
+                if !p.at(.Comma) { break }
+                p.pos += 1
+            }
+        }
+        p.expect(.RParen)?
+        values.push(move row)
+        if !p.at(.Comma) { break }
+        p.pos += 1
+    }
+    let on_conflict: OnConflict = .None
+    if p.eat_kw(src, "ON") {
+        p.expect_kw(src, "CONFLICT")?
+        let target_col: Option<str> = if p.at(.LParen) {
+            p.pos += 1
+            let cn = p.parse_ident_lower(src)?
+            p.expect(.RParen)?
+            .Some(move cn)
+        } else { .None }
+        p.expect_kw(src, "DO")?
+        if p.eat_kw(src, "NOTHING") {
+            on_conflict = .DoNothing
+        } else {
+            p.expect_kw(src, "UPDATE")?
+            p.expect_kw(src, "SET")?
+            let sets: Vec<(str, Expr)> = p.parse_assignments(src)?
+            on_conflict = .DoUpdate { target_col, sets }
+        }
+    }
+    let returning: Vec<SelectItem> = if p.eat_kw(src, "RETURNING") { p.parse_select_items(src)? } else { [] }
+    .Insert { table, cols, values, on_conflict, returning }
+}
+
+priv fn Parser.parse_assignments(mut p: Parser, src: [u8]) -> Vec<(str, Expr)> fails { PgError } {
+    let sets: Vec<(str, Expr)> = []
+    loop {
+        let col = p.parse_ident_lower(src)?
+        p.expect(.Eq)?
+        let val = p.parse_expr(src)?
+        sets.push((move col, move val))
+        if !p.at(.Comma) { break }
+        p.pos += 1
+    }
+    sets
+}
+
+priv fn Parser.parse_update(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    let _ = p.eat_kw(src, "ONLY")
+    let table = p.parse_table_name(src)?
+    // Optional alias
+    if !p.at_kw(src, "SET") && (p.at(.Ident) || p.at(.QuotedIdent)) {
+        let _ = p.eat_kw(src, "AS")
+        let _ = p.parse_ident_lower(src)?
+    }
+    p.expect_kw(src, "SET")?
+    let sets = p.parse_assignments(src)?
+    let where_expr: Option<Expr> = if p.eat_kw(src, "WHERE") { .Some(p.parse_expr(src)?) } else { .None }
+    let returning: Vec<SelectItem> = if p.eat_kw(src, "RETURNING") { p.parse_select_items(src)? } else { [] }
+    .Update { table, sets, where_expr, returning }
+}
+
+priv fn Parser.parse_delete(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    p.expect_kw(src, "FROM")?
+    let _ = p.eat_kw(src, "ONLY")
+    let table = p.parse_table_name(src)?
+    if !p.at_kw(src, "WHERE") && !p.at_kw(src, "RETURNING") && !p.at(.Semi) && !p.at(.Eof) && (p.at(.Ident) || p.at(.QuotedIdent)) {
+        let _ = p.eat_kw(src, "AS")
+        let _ = p.parse_ident_lower(src)?
+    }
+    let where_expr: Option<Expr> = if p.eat_kw(src, "WHERE") { .Some(p.parse_expr(src)?) } else { .None }
+    let returning: Vec<SelectItem> = if p.eat_kw(src, "RETURNING") { p.parse_select_items(src)? } else { [] }
+    .Delete { table, where_expr, returning }
+}
+
+priv fn Parser.parse_select(mut p: Parser, src: [u8]) -> SelectStmt fails { PgError } {
+    let ctes: Vec<CteItem> = []
+    if p.eat_kw(src, "WITH") {
+        loop {
+            let cname = p.parse_ident_lower(src)?
+            p.expect_kw(src, "AS")?
+            p.expect(.LParen)?
+            let q = p.parse_select(src)?
+            p.expect(.RParen)?
+            ctes.push(CteItem { name: cname, query: move q })
+            if !p.at(.Comma) { break }
+            p.pos += 1
+        }
+    }
+    p.expect_kw(src, "SELECT")?
+    let distinct = p.eat_kw(src, "DISTINCT")
+    let _ = p.eat_kw(src, "ALL")
+    let items = p.parse_select_items(src)?
+    let from: Option<TableRef> = .None
+    let joins: Vec<JoinClause> = []
+    if p.eat_kw(src, "FROM") {
+        from = .Some(p.parse_table_ref(src)?)
+        loop {
+            let kind: JoinKind = .Inner
+            let matched = false
+            if p.eat_kw(src, "CROSS") {
+                p.expect_kw(src, "JOIN")?
+                kind = .Cross
+                matched = true
+            } else if p.eat_kw(src, "LEFT") {
+                let _ = p.eat_kw(src, "OUTER")
+                p.expect_kw(src, "JOIN")?
+                kind = .Left
+                matched = true
+            } else if p.eat_kw(src, "RIGHT") {
+                let _ = p.eat_kw(src, "OUTER")
+                p.expect_kw(src, "JOIN")?
+                kind = .Right
+                matched = true
+            } else if p.eat_kw(src, "INNER") {
+                p.expect_kw(src, "JOIN")?
+                kind = .Inner
+                matched = true
+            } else if p.eat_kw(src, "JOIN") {
+                kind = .Inner
+                matched = true
+            } else if p.at(.Comma) {
+                p.pos += 1
+                kind = .Cross
+                matched = true
+            }
+            if !matched { break }
+            let right = p.parse_table_ref(src)?
+            let on: Option<Expr> = if !(kind is .Cross) && p.eat_kw(src, "ON") {
+                .Some(p.parse_expr(src)?)
+            } else { .None }
+            joins.push(JoinClause { kind, right, on })
+        }
+    }
+    let where_expr: Option<Expr> = if p.eat_kw(src, "WHERE") { .Some(p.parse_expr(src)?) } else { .None }
+    let group_by: Vec<Expr> = []
+    if p.eat_kw(src, "GROUP") {
+        p.expect_kw(src, "BY")?
+        loop {
+            group_by.push(p.parse_expr(src)?)
+            if !p.at(.Comma) { break }
+            p.pos += 1
+        }
+    }
+    let having: Option<Expr> = if p.eat_kw(src, "HAVING") { .Some(p.parse_expr(src)?) } else { .None }
+    let union_next: Option<Box<SelectStmt>> = .None
+    let union_all = false
+    if p.eat_kw(src, "UNION") {
+        union_all = p.eat_kw(src, "ALL")
+        let _ = p.eat_kw(src, "DISTINCT")
+        union_next = .Some(Box.new(p.parse_select(src)?))
+    }
+    let order_by: Vec<OrderItem> = []
+    if p.eat_kw(src, "ORDER") {
+        p.expect_kw(src, "BY")?
+        loop {
+            let e = p.parse_expr(src)?
+            let desc = false
+            if p.eat_kw(src, "DESC") { desc = true } else { let _ = p.eat_kw(src, "ASC") }
+            let nf: Option<bool> = if p.eat_kw(src, "NULLS") {
+                if p.eat_kw(src, "FIRST") { .Some(true) }
+                else { p.expect_kw(src, "LAST")?; .Some(false) }
+            } else { .None }
+            order_by.push(OrderItem { expr: e, desc, nulls_first: nf })
+            if !p.at(.Comma) { break }
+            p.pos += 1
+        }
+    }
+    let limit: Option<Expr> = if p.eat_kw(src, "LIMIT") {
+        if p.eat_kw(src, "ALL") { .None } else { .Some(p.parse_expr(src)?) }
+    } else { .None }
+    let offset: Option<Expr> = if p.eat_kw(src, "OFFSET") {
+        let e = p.parse_expr(src)?
+        let _ = p.eat_kw(src, "ROW") || p.eat_kw(src, "ROWS")
+        .Some(move e)
+    } else { .None }
+    SelectStmt { ctes, distinct, items, from, joins, where_expr, group_by, having, order_by, limit, offset, union_next, union_all }
+}
+
+priv fn Parser.parse_select_items(mut p: Parser, src: [u8]) -> Vec<SelectItem> fails { PgError } {
+    let items: Vec<SelectItem> = []
+    loop {
+        if p.at(.Star) {
+            p.pos += 1
+            items.push(.Star)
+        } else {
+            let e = p.parse_expr(src)?
+            let alias: Option<str> = if p.eat_kw(src, "AS") {
+                .Some(p.parse_ident_lower(src)?)
+            } else if p.is_alias_start(src) {
+                .Some(p.parse_ident_lower(src)?)
+            } else { .None }
+            items.push(.Expr { expr: e, alias })
+        }
+        if !p.at(.Comma) { break }
+        p.pos += 1
+    }
+    items
+}
+
+priv fn Parser.is_alias_start(p: Parser, src: [u8]) -> bool {
+    let t = p.cur()
+    if t.kind == .QuotedIdent { return true }
+    if t.kind != .Ident { return false }
+    let raw = src[t.start..t.end]
+    !(ascii_eq_ci(raw, "FROM") || ascii_eq_ci(raw, "WHERE") || ascii_eq_ci(raw, "GROUP")
+        || ascii_eq_ci(raw, "HAVING") || ascii_eq_ci(raw, "ORDER") || ascii_eq_ci(raw, "LIMIT")
+        || ascii_eq_ci(raw, "OFFSET") || ascii_eq_ci(raw, "JOIN") || ascii_eq_ci(raw, "INNER")
+        || ascii_eq_ci(raw, "LEFT") || ascii_eq_ci(raw, "RIGHT") || ascii_eq_ci(raw, "CROSS")
+        || ascii_eq_ci(raw, "ON") || ascii_eq_ci(raw, "UNION") || ascii_eq_ci(raw, "INTO")
+        || ascii_eq_ci(raw, "SET") || ascii_eq_ci(raw, "VALUES") || ascii_eq_ci(raw, "RETURNING"))
+}
+
+priv fn Parser.parse_table_ref(mut p: Parser, src: [u8]) -> TableRef fails { PgError } {
+    if p.at(.LParen) {
+        p.pos += 1
+        let q = p.parse_select(src)?
+        p.expect(.RParen)?
+        let _ = p.eat_kw(src, "AS")
+        let alias = p.parse_ident_lower(src)?
+        return .Subquery { query: Box.new(move q), alias }
+    }
+    let name = p.parse_table_name(src)?
+    let alias: Option<str> = if p.eat_kw(src, "AS") {
+        .Some(p.parse_ident_lower(src)?)
+    } else if p.is_alias_start(src) {
+        .Some(p.parse_ident_lower(src)?)
+    } else { .None }
+    .Name { name, alias }
+}
+
+// Pratt / precedence-climbing expression parser
+priv fn Parser.parse_expr(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
+    p.parse_or(src)?
+}
+
+priv fn Parser.parse_or(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
+    let left = p.parse_and(src)?
+    while p.eat_kw(src, "OR") {
+        let right = p.parse_and(src)?
+        left = .Bin { op: .Or, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn Parser.parse_and(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
+    let left = p.parse_not(src)?
+    while p.eat_kw(src, "AND") {
+        let right = p.parse_not(src)?
+        left = .Bin { op: .And, left: Box.new(move left), right: Box.new(move right) }
+    }
+    left
+}
+
+priv fn Parser.parse_not(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
+    if p.eat_kw(src, "NOT") {
+        let inner = p.parse_not(src)?
+        return .Unary { op: .Not, expr: Box.new(move inner) }
+    }
+    p.parse_cmp(src)?
+}
+
+priv fn Parser.parse_cmp(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
+    let left = p.parse_add(src)?
+    loop {
+        if p.at(.Eq) {
+            p.pos += 1
+            let right = p.parse_add(src)?
+            left = .Bin { op: .Eq, left: Box.new(move left), right: Box.new(move right) }
+        } else if p.at(.Ne) {
+            p.pos += 1
+            let right = p.parse_add(src)?
+            left = .Bin { op: .Ne, left: Box.new(move left), right: Box.new(move right) }
+        } else if p.at(.Lt) {
+            p.pos += 1
+            let right = p.parse_add(src)?
+            left = .Bin { op: .Lt, left: Box.new(move left), right: Box.new(move right) }
+        } else if p.at(.Le) {
+            p.pos += 1
+            let right = p.parse_add(src)?
+            left = .Bin { op: .Le, left: Box.new(move left), right: Box.new(move right) }
+        } else if p.at(.Gt) {
+            p.pos += 1
+            let right = p.parse_add(src)?
+            left = .Bin { op: .Gt, left: Box.new(move left), right: Box.new(move right) }
+        } else if p.at(.Ge) {
+            p.pos += 1
+            let right = p.parse_add(src)?
+            left = .Bin { op: .Ge, left: Box.new(move left), right: Box.new(move right) }
+        } else if p.eat_kw(src, "IS") {
+            let neg = p.eat_kw(src, "NOT")
+            p.expect_kw(src, "NULL")?
+            left = .IsNull { expr: Box.new(move left), negated: neg }
+        } else {
+            let neg = false
+            let saved = p.pos
+            if p.eat_kw(src, "NOT") { neg = true }
+            if p.eat_kw(src, "BETWEEN") {
+                let lo = p.parse_add(src)?
+                p.expect_kw(src, "AND")?
+                let hi = p.parse_add(src)?
+                left = .Between { expr: Box.new(move left), lo: Box.new(move lo), hi: Box.new(move hi), negated: neg }
+            } else if p.eat_kw(src, "LIKE") {
+                let pat = p.parse_add(src)?
+                left = .Like { expr: Box.new(move left), pat: Box.new(move pat), ci: false, negated: neg }
+            } else if p.eat_kw(src, "ILIKE") {
+                let pat = p.parse_add(src)?
+                left = .Like { expr: Box.new(move left), pat: Box.new(move pat), ci: true, negated: neg }
+            } else if p.eat_kw(src, "IN") {
+                p.expect(.LParen)?
+                if p.at_kw(src, "SELECT") {
+                    let q = p.parse_select(src)?
+                    p.expect(.RParen)?
+                    left = .InSubquery { expr: Box.new(move left), query: Box.new(move q), negated: neg }
+                } else {
+                    let items: Vec<Expr> = []
+                    if !p.at(.RParen) {
+                        loop {
+                            items.push(p.parse_expr(src)?)
+                            if !p.at(.Comma) { break }
+                            p.pos += 1
+                        }
+                    }
+                    p.expect(.RParen)?
+                    left = .InList { expr: Box.new(move left), items, negated: neg }
+                }
+            } else {
+                p.pos = saved
+                break
+            }
+        }
+    }
+    left
+}
+
+priv fn Parser.parse_add(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
+    let left = p.parse_mul(src)?
+    loop {
+        if p.at(.Plus) {
+            p.pos += 1
+            let right = p.parse_mul(src)?
+            left = .Bin { op: .Add, left: Box.new(move left), right: Box.new(move right) }
+        } else if p.at(.Minus) {
+            p.pos += 1
+            let right = p.parse_mul(src)?
+            left = .Bin { op: .Sub, left: Box.new(move left), right: Box.new(move right) }
+        } else if p.at(.Concat) {
+            p.pos += 1
+            let right = p.parse_mul(src)?
+            left = .Bin { op: .Concat, left: Box.new(move left), right: Box.new(move right) }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn Parser.parse_mul(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
+    let left = p.parse_unary(src)?
+    loop {
+        if p.at(.Star) {
+            p.pos += 1
+            let right = p.parse_unary(src)?
+            left = .Bin { op: .Mul, left: Box.new(move left), right: Box.new(move right) }
+        } else if p.at(.Slash) {
+            p.pos += 1
+            let right = p.parse_unary(src)?
+            left = .Bin { op: .Div, left: Box.new(move left), right: Box.new(move right) }
+        } else if p.at(.Percent) {
+            p.pos += 1
+            let right = p.parse_unary(src)?
+            left = .Bin { op: .Mod, left: Box.new(move left), right: Box.new(move right) }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn Parser.parse_unary(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
+    if p.at(.Minus) {
+        p.pos += 1
+        let e = p.parse_unary(src)?
+        if e is .Lit(.Int(n)) { return .Lit(.Int(-n)) }
+        if e is .Lit(.Float(f)) { return .Lit(.Float(-f)) }
+        return .Unary { op: .Neg, expr: Box.new(move e) }
+    }
+    if p.at(.Plus) {
+        p.pos += 1
+        return p.parse_unary(src)?
+    }
+    let expr = p.parse_primary(src)?
+    while p.at(.ColonColon) {
+        p.pos += 1
+        let (ty, _) = p.parse_type_name(src)?
+        expr = .Cast { expr: Box.new(move expr), ty }
+    }
+    expr
+}
+
+priv fn Parser.parse_primary(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
+    let t = p.cur()
+    match t.kind {
+        .IntLit => { p.pos += 1; .Lit(.Int(t.int_val)) }
+        .FloatLit => {
+            p.pos += 1
+            let s = p.tok_text(src, t)?
+            let f = std.num.parse_f64(s) catch { _ => fail pg_err("22P02", "invalid floating point literal") }
+            .Lit(.Float(f))
+        }
+        .StrLit => {
+            p.pos += 1
+            .Lit(.Text(unescape_sql_str(src[t.start..t.end])?))
+        }
+        .Param => {
+            p.pos += 1
+            if t.int_val <= 0 { fail pg_err("42601", "parameter index must be >= 1") }
+            .Param((t.int_val - 1).to_u64())
+        }
+        .Star => { p.pos += 1; .Star }
+        .LParen => {
+            p.pos += 1
+            if p.at_kw(src, "SELECT") {
+                let q = p.parse_select(src)?
+                p.expect(.RParen)?
+                .ScalarSubquery(Box.new(move q))
+            } else {
+                let e = p.parse_expr(src)?
+                p.expect(.RParen)?
+                e
+            }
+        }
+        .QuotedIdent => {
+            p.pos += 1
+            let name = p.tok_text(src, t)?
+            if p.at(.Dot) {
+                p.pos += 1
+                let col = p.parse_ident_lower(src)?
+                .Col { table: .Some(move name), name: move col }
+            } else {
+                .Col { table: .None, name }
+            }
+        }
+        .Ident => {
+            if p.eat_kw(src, "NULL") { return .Lit(.Null) }
+            if p.eat_kw(src, "TRUE") { return .Lit(.Bool(true)) }
+            if p.eat_kw(src, "FALSE") { return .Lit(.Bool(false)) }
+            if p.eat_kw(src, "DEFAULT") { return .Default }
+            if p.eat_kw(src, "CAST") {
+                p.expect(.LParen)?
+                let inner = p.parse_expr(src)?
+                p.expect_kw(src, "AS")?
+                let (ty, _) = p.parse_type_name(src)?
+                p.expect(.RParen)?
+                return .Cast { expr: Box.new(move inner), ty }
+            }
+            if p.eat_kw(src, "CASE") {
+                let operand: Option<Box<Expr>> = if !p.at_kw(src, "WHEN") {
+                    .Some(Box.new(p.parse_expr(src)?))
+                } else { .None }
+                let whens: Vec<(Expr, Expr)> = []
+                while p.eat_kw(src, "WHEN") {
+                    let cond = p.parse_expr(src)?
+                    p.expect_kw(src, "THEN")?
+                    let val = p.parse_expr(src)?
+                    whens.push((move cond, move val))
+                }
+                let else_e: Option<Box<Expr>> = if p.eat_kw(src, "ELSE") {
+                    .Some(Box.new(p.parse_expr(src)?))
+                } else { .None }
+                p.expect_kw(src, "END")?
+                return .Case { operand, whens, else_expr: else_e }
+            }
+            let name = p.parse_ident_lower(src)?
+            if p.at(.LParen) {
+                p.pos += 1
+                let distinct = p.eat_kw(src, "DISTINCT")
+                let star_arg = false
+                let args: Vec<Expr> = []
+                if p.at(.Star) {
+                    p.pos += 1
+                    star_arg = true
+                } else if !p.at(.RParen) {
+                    loop {
+                        args.push(p.parse_expr(src)?)
+                        if !p.at(.Comma) { break }
+                        p.pos += 1
+                    }
+                }
+                p.expect(.RParen)?
+                return .Call { name, args, distinct, star_arg }
+            }
+            if p.at(.Dot) {
+                p.pos += 1
+                let col = p.parse_ident_lower(src)?
+                return .Col { table: .Some(move name), name: move col }
+            }
+            .Col { table: .None, name }
+        }
+        _ => fail pg_err("42601", "syntax error in expression")
+    }
+}

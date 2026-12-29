@@ -1,0 +1,1763 @@
+namespace bloodpg
+
+/// Row-column metadata for resolving table-qualified and unqualified column references.
+pub struct RowEnv {
+    pub col_names: Vec<str>
+    pub col_tables: Vec<str>
+    pub col_oids: Vec<u32>
+}
+
+pub fn RowEnv.from_schema(s: TableSchema, alias: str) -> RowEnv {
+    let col_names: Vec<str> = Vec.with_capacity(s.cols.len())
+    let col_tables: Vec<str> = Vec.with_capacity(s.cols.len())
+    let col_oids: Vec<u32> = Vec.with_capacity(s.cols.len())
+    for c in s.cols {
+        col_names.push(c.name.clone())
+        col_tables.push(alias.clone())
+        col_oids.push(c.ty.oid())
+    }
+    RowEnv { col_names, col_tables, col_oids }
+}
+
+pub fn RowEnv.resolve(env: RowEnv, table: Option<str>, name: str) -> Option<u64> {
+    for i in 0..env.col_names.len() {
+        if ascii_eq_ci(env.col_names[i], name) {
+            if table is .Some(t) {
+                if ascii_eq_ci(env.col_tables[i], t) { return .Some(i) }
+            } else {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+pub fn RowEnv.append(mut env: RowEnv, other: RowEnv) {
+    for i in 0..other.col_names.len() {
+        env.col_names.push(other.col_names[i].clone())
+        env.col_tables.push(other.col_tables[i].clone())
+        env.col_oids.push(other.col_oids[i])
+    }
+}
+
+/// Evaluate a scalar expression against a TableSchema (used by INSERT/UPDATE/DELETE).
+pub fn eval_expr_simple(e: Expr, row: [Value], schema: TableSchema, params: [Value]) -> Value fails { PgError } {
+    let env = RowEnv.from_schema(schema, schema.name)
+    eval_expr_env(e, row, env, params)?
+}
+
+/// Evaluate a scalar expression against a general RowEnv.
+pub fn eval_expr_env(e: Expr, row: [Value], env: RowEnv, params: [Value]) -> Value fails { PgError } {
+    match e {
+        .Lit(v) => v.clone()
+        .Param(idx) => {
+            if idx < params.len() { params[idx].clone() }
+            else { .Null }
+        }
+        .Star => .Null
+        .Col { table, name } => {
+            if env.resolve(table, name) is .Some(idx) && idx < row.len() {
+                row[idx].clone()
+            } else {
+                if ascii_eq_ci(name, "current_timestamp") { .Text("2026-12-29 00:00:00+00") }
+                else if ascii_eq_ci(name, "current_date") { .Text("2026-12-29") }
+                else if ascii_eq_ci(name, "current_user") || ascii_eq_ci(name, "session_user") { .Text("postgres") }
+                else if ascii_eq_ci(name, "current_schema") { .Text("public") }
+                else { fail pg_err_owned("42703", "column \"$name\" does not exist") }
+            }
+        }
+        .Unary { op, expr } => {
+            let v = eval_expr_env(expr.view(), row, env, params)?
+            if v is .Null { return .Null }
+            match op {
+                .Neg => match v {
+                    .Int(n) => .Int(-n)
+                    .Float(f) => .Float(-f)
+                    _ => fail pg_err("22P02", "cannot negate non-numeric value")
+                }
+                .Not => .Bool(!(v.as_bool() ?? false))
+            }
+        }
+        .Bin { op, left, right } => {
+            match op {
+                .And => {
+                    let lv = eval_expr_env(left.view(), row, env, params)?
+                    if lv is .Bool(false) { return .Bool(false) }
+                    let rv = eval_expr_env(right.view(), row, env, params)?
+                    if rv is .Bool(false) { return .Bool(false) }
+                    if lv is .Null || rv is .Null { return .Null }
+                    .Bool(true)
+                }
+                .Or => {
+                    let lv = eval_expr_env(left.view(), row, env, params)?
+                    if lv is .Bool(true) { return .Bool(true) }
+                    let rv = eval_expr_env(right.view(), row, env, params)?
+                    if rv is .Bool(true) { return .Bool(true) }
+                    if lv is .Null || rv is .Null { return .Null }
+                    .Bool(false)
+                }
+                .Concat => {
+                    let lv = eval_expr_env(left.view(), row, env, params)?
+                    let rv = eval_expr_env(right.view(), row, env, params)?
+                    if lv is .Null || rv is .Null { return .Null }
+                    let out: str = lv.to_owned_str()
+                    out.push(rv.to_owned_str())
+                    .Text(move out)
+                }
+                _ => {
+                    let lv = eval_expr_env(left.view(), row, env, params)?
+                    let rv = eval_expr_env(right.view(), row, env, params)?
+                    if lv is .Null || rv is .Null { return .Null }
+                    eval_bin_nonnull(op, lv, rv)?
+                }
+            }
+        }
+        .IsNull { expr, negated } => {
+            let v = eval_expr_env(expr.view(), row, env, params)?
+            let is_n = v is .Null
+            .Bool(if negated { !is_n } else { is_n })
+        }
+        .Between { expr, lo, hi, negated } => {
+            let v = eval_expr_env(expr.view(), row, env, params)?
+            let l = eval_expr_env(lo.view(), row, env, params)?
+            let h = eval_expr_env(hi.view(), row, env, params)?
+            if v is .Null || l is .Null || h is .Null { return .Null }
+            let c1 = value_cmp_sql(v, l) ?? .Less
+            let c2 = value_cmp_sql(v, h) ?? .Greater
+            let inside = !(c1 is .Less) && !(c2 is .Greater)
+            .Bool(if negated { !inside } else { inside })
+        }
+        .InList { expr, items, negated } => {
+            let v = eval_expr_env(expr.view(), row, env, params)?
+            if v is .Null { return .Null }
+            let saw_null = false
+            for it in items {
+                let iv = eval_expr_env(it, row, env, params)?
+                if iv is .Null {
+                    saw_null = true
+                } else if v.eq_val(iv) {
+                    return .Bool(!negated)
+                }
+            }
+            if saw_null { .Null } else { .Bool(negated) }
+        }
+        .Like { expr, pat, ci, negated } => {
+            let v = eval_expr_env(expr.view(), row, env, params)?
+            let p = eval_expr_env(pat.view(), row, env, params)?
+            if v is .Null || p is .Null { return .Null }
+            let vs = v.to_owned_str()
+            let ps = p.to_owned_str()
+            let matched = sql_like(vs, ps, ci)
+            .Bool(if negated { !matched } else { matched })
+        }
+        .Cast { expr, ty } => {
+            let v = eval_expr_env(expr.view(), row, env, params)?
+            coerce_value(v, ty)?
+        }
+        .Case { operand, whens, else_expr } => {
+            let op_v: Option<Value> = if operand is .Some(oe) {
+                .Some(eval_expr_env(oe.view(), row, env, params)?)
+            } else { .None }
+            for (cond, val) in whens {
+                let matched = if op_v is .Some(ov) {
+                    let cv = eval_expr_env(cond, row, env, params)?
+                    !(ov is .Null) && !(cv is .Null) && ov.eq_val(cv)
+                } else {
+                    eval_expr_env(cond, row, env, params)?.as_bool() ?? false
+                }
+                if matched { return eval_expr_env(val, row, env, params)? }
+            }
+            if else_expr is .Some(ee) {
+                eval_expr_env(ee.view(), row, env, params)?
+            } else { .Null }
+        }
+        .Call { name, args, distinct: _, star_arg: _ } => {
+            eval_scalar_fn(name, args, row, env, params)?
+        }
+        _ => .Null
+    }
+}
+
+priv fn eval_bin_nonnull(op: BinOp, lv: Value, rv: Value) -> Value fails { PgError } {
+    match op {
+        .Eq => .Bool(lv.eq_val(rv))
+        .Ne => .Bool(!lv.eq_val(rv))
+        .Lt => .Bool((value_cmp_sql(lv, rv) ?? .Equal) is .Less)
+        .Le => .Bool(!((value_cmp_sql(lv, rv) ?? .Greater) is .Greater))
+        .Gt => .Bool((value_cmp_sql(lv, rv) ?? .Equal) is .Greater)
+        .Ge => .Bool(!((value_cmp_sql(lv, rv) ?? .Less) is .Less))
+        .Add => match lv {
+            .Int(a) => match rv {
+                .Int(b) => .Int(a + b)
+                .Float(b) => .Float(a.to_f64() + b)
+                _ => fail pg_err("42883", "invalid operand types for +")
+            }
+            .Float(a) => .Float(a + (rv.as_f64() ?? 0.0))
+            _ => fail pg_err("42883", "invalid operand types for +")
+        }
+        .Sub => match lv {
+            .Int(a) => match rv {
+                .Int(b) => .Int(a - b)
+                .Float(b) => .Float(a.to_f64() - b)
+                _ => fail pg_err("42883", "invalid operand types for -")
+            }
+            .Float(a) => .Float(a - (rv.as_f64() ?? 0.0))
+            _ => fail pg_err("42883", "invalid operand types for -")
+        }
+        .Mul => match lv {
+            .Int(a) => match rv {
+                .Int(b) => .Int(a * b)
+                .Float(b) => .Float(a.to_f64() * b)
+                _ => fail pg_err("42883", "invalid operand types for *")
+            }
+            .Float(a) => .Float(a * (rv.as_f64() ?? 0.0))
+            _ => fail pg_err("42883", "invalid operand types for *")
+        }
+        .Div => match lv {
+            .Int(a) => match rv {
+                .Int(b) => {
+                    if b == 0 { fail pg_err("22012", "division by zero") }
+                    .Int(a / b)
+                }
+                .Float(b) => {
+                    if b == 0.0 { fail pg_err("22012", "division by zero") }
+                    .Float(a.to_f64() / b)
+                }
+                _ => fail pg_err("42883", "invalid operand types for /")
+            }
+            .Float(a) => {
+                let b = rv.as_f64() ?? 0.0
+                if b == 0.0 { fail pg_err("22012", "division by zero") }
+                .Float(a / b)
+            }
+            _ => fail pg_err("42883", "invalid operand types for /")
+        }
+        .Mod => {
+            let a = lv.as_i64() ?? 0
+            let b = rv.as_i64() ?? 0
+            if b == 0 { fail pg_err("22012", "division by zero") }
+            .Int(a % b)
+        }
+        _ => .Null
+    }
+}
+
+priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, params: [Value]) -> Value fails { PgError } {
+    if name == "version" {
+        return .Text("PostgreSQL 17.2 (bloodpg 0.1.0, pure Blood PAX/MVCC engine)")
+    }
+    if name == "current_database" { return .Text("postgres") }
+    if name == "current_schema" { return .Text("public") }
+    if name == "pg_backend_pid" { return .Int(1) }
+    if name == "txid_current" || name == "pg_current_xact_id" { return .Int(1) }
+    if name == "current_timestamp" || name == "now" { return .Text("2026-12-29 00:00:00+00") }
+    if name == "coalesce" {
+        for a in args {
+            let v = eval_expr_env(a, row, env, params)?
+            if !(v is .Null) { return v }
+        }
+        return .Null
+    }
+    if name == "nullif" && args.len() == 2 {
+        let a = eval_expr_env(args[0], row, env, params)?
+        let b = eval_expr_env(args[1], row, env, params)?
+        return if a.eq_val(b) { .Null } else { a }
+    }
+    if (name == "length" || name == "char_length" || name == "character_length") && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Int(v.to_owned_str().len().to_i64())
+    }
+    if name == "upper" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Text(to_ascii_upper(v.to_owned_str()))
+    }
+    if name == "lower" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Text(to_ascii_lower(v.to_owned_str()))
+    }
+    if name == "trim" && args.len() >= 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Text(v.to_owned_str().trim())
+    }
+    if (name == "substr" || name == "substring") && args.len() >= 2 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        let start = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 1
+        if v is .Null { return .Null }
+        let s = v.to_owned_str()
+        let from: u64 = if start > 1 { (start - 1).to_u64() } else { 0 }
+        if from >= s.len() { return .Text("") }
+        let end: u64 = if args.len() >= 3 {
+            let l = eval_expr_env(args[2], row, env, params)?.as_i64() ?? 0
+            if l <= 0 { return .Text("") }
+            let e = from + l.to_u64()
+            if e > s.len() { s.len() } else { e }
+        } else { s.len() }
+        return .Text(s[from..end].clone())
+    }
+    if name == "concat" {
+        let out: str = ""
+        for a in args {
+            let v = eval_expr_env(a, row, env, params)?
+            if !(v is .Null) { out.push(v.to_owned_str()) }
+        }
+        return .Text(move out)
+    }
+    if name == "replace" && args.len() == 3 {
+        let s = eval_expr_env(args[0], row, env, params)?.to_owned_str()
+        let from = eval_expr_env(args[1], row, env, params)?.to_owned_str()
+        let to = eval_expr_env(args[2], row, env, params)?.to_owned_str()
+        return .Text(s.replace(from, to))
+    }
+    if name == "abs" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        return match v {
+            .Int(n) => .Int(if n < 0 { -n } else { n })
+            .Float(f) => .Float(if f < 0.0 { -f } else { f })
+            _ => .Null
+        }
+    }
+    if name == "floor" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        return match v {
+            .Int(n) => .Int(n)
+            .Float(f) => .Float(f.floor())
+            _ => .Null
+        }
+    }
+    if (name == "ceil" || name == "ceiling") && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        return match v {
+            .Int(n) => .Int(n)
+            .Float(f) => .Float(f.ceil())
+            _ => .Null
+        }
+    }
+    if name == "greatest" && args.len() > 0 {
+        let best: Value = .Null
+        for a in args {
+            let v = eval_expr_env(a, row, env, params)?
+            if v is .Null { continue }
+            if best is .Null || ((value_cmp_sql(v, best) ?? .Equal) is .Greater) {
+                best = move v
+            }
+        }
+        return best
+    }
+    if name == "least" && args.len() > 0 {
+        let best: Value = .Null
+        for a in args {
+            let v = eval_expr_env(a, row, env, params)?
+            if v is .Null { continue }
+            if best is .Null || ((value_cmp_sql(v, best) ?? .Equal) is .Less) {
+                best = move v
+            }
+        }
+        return best
+    }
+    if name == "pg_table_size" || name == "pg_relation_size" || name == "pg_database_size" {
+        return .Int(0)
+    }
+    if name == "mod" && args.len() == 2 {
+        let a = eval_expr_env(args[0], row, env, params)?.as_i64() ?? 0
+        let b = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 1
+        if b == 0 { fail pg_err("22012", "division by zero") }
+        return .Int(a % b)
+    }
+    if name == "now_ms" {
+        return .Int((std.perf.now_ns() / 1_000_000).to_i64())
+    }
+    .Null
+}
+
+priv fn is_agg_name(name: str) -> bool {
+    name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max"
+}
+
+priv fn expr_has_agg(e: Expr) -> bool {
+    match e {
+        .Call { name, args, distinct: _, star_arg: _ } => {
+            if is_agg_name(name) { return true }
+            for a in args {
+                if expr_has_agg(a) { return true }
+            }
+            false
+        }
+        .Bin { op: _, left, right } => expr_has_agg(left.view()) || expr_has_agg(right.view())
+        .Unary { op: _, expr } => expr_has_agg(expr.view())
+        .Cast { expr, ty: _ } => expr_has_agg(expr.view())
+        .IsNull { expr, negated: _ } => expr_has_agg(expr.view())
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && expr_has_agg(o.view()) { return true }
+            for (c, v) in whens {
+                if expr_has_agg(c) || expr_has_agg(v) { return true }
+            }
+            if else_expr is .Some(ee) && expr_has_agg(ee.view()) { return true }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Full SELECT execution with vectorized SIMD agg fast paths, zone-map pruning,
+/// PK hash lookup, B+Tree range scan, Hash Join, flat Hash Agg, DISTINCT, ORDER BY, LIMIT/OFFSET, UNION.
+pub fn exec_select(
+    db: Database,
+    mut sess: SessionState,
+    sel: SelectStmt,
+    params: [Value],
+) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+    let snap_ts = if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) {
+        sess.tx.snap_ts
+    } else { db.tx_mgr.snapshot_ts() }
+    let my_tx = if sess.tx.active { sess.tx.tx_id } else { 0 }
+    // Handle CTEs by materializing into a local map of (RowEnv, rows)
+    let cte_map: Map<str, (RowEnv, Vec<Vec<Value>>)> = Map.new()
+    for cte in sel.ctes {
+        let cr = exec_select(db, mut sess, cte.query, params)?
+        let names: Vec<str> = []
+        let tbls: Vec<str> = []
+        let oids: Vec<u32> = []
+        for (cn, oid) in cr.cols {
+            names.push(cn.clone())
+            tbls.push(cte.name.clone())
+            oids.push(oid)
+        }
+        cte_map.insert(cte.name.clone(), (RowEnv { col_names: names, col_tables: tbls, col_oids: oids }, cr.rows))
+    }
+
+    // 1. Constant SELECT (no FROM clause) e.g. SELECT 1, SELECT version(), SELECT (SELECT ...)
+    if sel.from.is_none() {
+        let empty_env = RowEnv { col_names: [], col_tables: [], col_oids: [] }
+        let empty_row: [Value] = []
+        let cols: Vec<(str, u32)> = []
+        let out_row: Vec<Value> = []
+        for item in sel.items {
+            match item {
+                .Expr { expr, alias } => {
+                    let v = eval_expr_with_db(db, mut sess, expr, empty_row, empty_env, params)?
+                    let oid: u32 = match v {
+                        .Bool(_) => 16
+                        .Int(_) => 20
+                        .Float(_) => 701
+                        .Bytes(_) => 17
+                        _ => 25
+                    }
+                    let cn = alias.clone() ?? match expr {
+                        .Call { name, args: _, distinct: _, star_arg: _ } => name.clone()
+                        .Col { table: _, name } => name.clone()
+                        _ => "?column?"
+                    }
+                    cols.push((cn, oid))
+                    out_row.push(move v)
+                }
+                _ => ()
+            }
+        }
+        let rows: Vec<Vec<Value>> = [move out_row]
+        if sel.union_next is .Some(un) {
+            let rhs = exec_select(db, mut sess, un.view().clone(), params)?
+            merge_union(mut rows, rhs.rows, sel.union_all)
+        }
+        let n = rows.len()
+        return QueryResult { cols, rows, tag: "SELECT $n", copy_out: std.bytes.Bytes.new() }
+    }
+
+    // 2. Check vectorized single-table fast paths (no joins, no group-by, no CTE match)
+    let .Some(from_ref) = sel.from else {
+        return QueryResult.empty("SELECT 0")
+    }
+    if sel.joins.len() == 1 && sel.group_by.len() == 0 && sel.having.is_none() && !sel.distinct && sel.union_next.is_none() {
+        if try_exec_fast_join_count(db, from_ref, sel, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
+    }
+    if sel.joins.len() == 0 && sel.group_by.len() == 0 && sel.having.is_none() && !sel.distinct && sel.union_next.is_none() {
+        if from_ref is .Name { name: tname, alias } && !cte_map.contains(tname) && !is_virtual_table(tname) {
+            if try_exec_fast_agg(db, mut sess, tname, sel, params, my_tx, snap_ts) is .Some(fast_res) {
+                return fast_res
+            }
+            if try_exec_fast_pk_select(db, mut sess, tname, alias.clone() ?? tname, sel, params, my_tx, snap_ts) is .Some(fast_res) {
+                return fast_res
+            }
+        }
+    }
+    if sel.joins.len() == 0 && sel.group_by.len() > 0 && sel.having.is_none() && !sel.distinct && sel.union_next.is_none() {
+        if from_ref is .Name { name: tname, alias: _ } && !cte_map.contains(tname) && !is_virtual_table(tname) {
+            if try_exec_fast_group_agg(db, tname, sel, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
+        }
+    }
+
+    // 3. Load base relation (with single-table filter pushdown!)
+    let (env, rows) = load_table_ref(db, mut sess, from_ref, cte_map, sel.where_expr, sel.joins.len() == 0, params, my_tx, snap_ts)?
+
+    // 4. Execute JOINs (Hash Join for equi-joins, nested loop fallback)
+    for j in sel.joins {
+        let (r_env, r_rows) = load_table_ref(db, mut sess, j.right, cte_map, .None, false, params, my_tx, snap_ts)?
+        rows = exec_join(j.kind, env, rows, r_env, r_rows, j.on, params, my_tx, snap_ts)?
+        env.append(r_env)
+    }
+
+    // 5. Apply WHERE filter (if joins prevented pushdown)
+    if sel.joins.len() > 0 && sel.where_expr is .Some(we) {
+        let kept: Vec<Vec<Value>> = []
+        for row in rows {
+            let ok = eval_expr_env(we, row.view_of(), env, params)?.as_bool() ?? false
+            if ok { kept.push(row.clone()) }
+        }
+        rows = kept
+    }
+
+    // 6. Check if aggregation (GROUP BY or aggregate functions in SELECT list)
+    let has_agg = sel.group_by.len() > 0
+    if !has_agg {
+        for item in sel.items {
+            if item is .Expr { expr, alias: _ } && expr_has_agg(expr) {
+                has_agg = true
+                break
+            }
+        }
+    }
+
+    let (cols, out_rows) = if has_agg {
+        exec_group_agg(sel.items, sel.group_by, sel.having, env, rows, params)?
+    } else {
+        project_rows(sel.items, env, rows, params)?
+    }
+
+    // 7. DISTINCT
+    if sel.distinct {
+        let seen: Set<str> = Set.new()
+        let uniq: Vec<Vec<Value>> = []
+        for row in out_rows {
+            let key = row_hash_key(row.view_of())
+            if seen.insert(move key) {
+                uniq.push(row.clone())
+            }
+        }
+        out_rows = uniq
+    }
+
+    // 8. UNION
+    if sel.union_next is .Some(un) {
+        let rhs = exec_select(db, mut sess, un.view().clone(), params)?
+        merge_union(mut out_rows, rhs.rows, sel.union_all)
+    }
+
+    // 9. ORDER BY
+    if sel.order_by.len() > 0 {
+        let sort_specs: Vec<(u64, bool, bool)> = []
+        for oi in sel.order_by {
+            let cidx: u64 = 0
+            match oi.expr {
+                .Lit(.Int(pos)) => {
+                    if pos >= 1 && pos.to_u64() <= cols.len() { cidx = (pos - 1).to_u64() }
+                }
+                .Col { table: _, name } => {
+                    for ci in 0..cols.len() {
+                        if ascii_eq_ci(cols[ci].0, name) { cidx = ci; break }
+                    }
+                }
+                _ => ()
+            }
+            let nf = oi.nulls_first ?? oi.desc
+            sort_specs.push((cidx, oi.desc, nf))
+        }
+        out_rows.sort_by { a, b =>
+            for (ci, desc, nf) in sort_specs {
+                if ci < a.len() && ci < b.len() {
+                    let ord = value_cmp_sort(a[ci], b[ci], nf)
+                    if !(ord is .Equal) {
+                        return if desc {
+                            match ord { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+                        } else { ord }
+                    }
+                }
+            }
+            .Equal
+        }
+    }
+
+    // 10. OFFSET and LIMIT
+    let empty_env2 = RowEnv { col_names: [], col_tables: [], col_oids: [] }
+    let empty_row2: [Value] = []
+    let off_n: u64 = if sel.offset is .Some(oe) {
+        let v = eval_expr_env(oe, empty_row2, empty_env2, params)?.as_i64() ?? 0
+        if v > 0 { v.to_u64() } else { 0 }
+    } else { 0 }
+    let lim_n: Option<u64> = if sel.limit is .Some(le) {
+        let v = eval_expr_env(le, empty_row2, empty_env2, params)?.as_i64() ?? 0
+        .Some(if v > 0 { v.to_u64() } else { 0 })
+    } else { .None }
+
+    if off_n > 0 || lim_n.is_some() {
+        let sliced: Vec<Vec<Value>> = []
+        let start = if off_n < out_rows.len() { off_n } else { out_rows.len() }
+        let end = if lim_n is .Some(ln) {
+            let e = start + ln
+            if e < out_rows.len() { e } else { out_rows.len() }
+        } else { out_rows.len() }
+        for i in start..end {
+            sliced.push(out_rows[i].clone())
+        }
+        out_rows = sliced
+    }
+
+    let n = out_rows.len()
+    QueryResult { cols, rows: out_rows, tag: "SELECT $n", copy_out: std.bytes.Bytes.new() }
+}
+
+priv fn merge_union(mut dst: Vec<Vec<Value>>, src: Vec<Vec<Value>>, union_all: bool) {
+    if union_all {
+        for r in src { dst.push(r.clone()) }
+        return
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<Vec<Value>> = []
+    for r in dst {
+        let k = row_hash_key(r.view_of())
+        if seen.insert(move k) { out.push(r.clone()) }
+    }
+    for r in src {
+        let k = row_hash_key(r.view_of())
+        if seen.insert(move k) { out.push(r.clone()) }
+    }
+    dst = out
+}
+
+priv fn try_exec_fast_group_agg(
+    db: Database,
+    tname: str,
+    sel: SelectStmt,
+    my_tx: u64,
+    snap_ts: u64,
+) -> Option<QueryResult> needs { std.tasks.Tasks } {
+    if sel.group_by.len() != 1 || sel.where_expr.is_some() || sel.items.len() == 0 || sel.limit.is_some() || sel.offset.is_some() { return .None }
+    let .Some(t) = db.get_table(tname) else { return .None }
+    let schema = t.schema_copy()
+    let .Col { table: _, name: gname } = sel.group_by[0] else { Table.release(move t); return .None }
+    let .Some(gcol) = schema.find_col(gname) else { Table.release(move t); return .None }
+    match schema.cols[gcol].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move t); return .None } }
+    for oi in sel.order_by {
+        if oi.expr is .Col { table: _, name } {
+            if !ascii_eq_ci(name, gname) { Table.release(move t); return .None }
+        } else if !(oi.expr is .Lit(.Int(1))) { Table.release(move t); return .None }
+    }
+    let val_col: Option<u64> = .None
+    let want_count = false
+    let want_sum = false
+    for item in sel.items {
+        let .Expr { expr, alias: _ } = item else { Table.release(move t); return .None }
+        match expr {
+            .Col { table: _, name } => {
+                let .Some(ci) = schema.find_col(name) else { Table.release(move t); return .None }
+                if ci != gcol { Table.release(move t); return .None }
+            }
+            .Call { name, args, distinct, star_arg } => {
+                if distinct { Table.release(move t); return .None }
+                if name == "count" && star_arg { want_count = true }
+                else if name == "sum" && args.len() == 1 {
+                    let .Col { table: _, name: vn } = args[0] else { Table.release(move t); return .None }
+                    let .Some(ci) = schema.find_col(vn) else { Table.release(move t); return .None }
+                    match schema.cols[ci].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move t); return .None } }
+                    if val_col is .Some(old) && old != ci { Table.release(move t); return .None }
+                    val_col = .Some(ci)
+                    want_sum = true
+                } else { Table.release(move t); return .None }
+            }
+            _ => { Table.release(move t); return .None }
+        }
+    }
+    if !want_count && !want_sum { Table.release(move t); return .None }
+    let vc = val_col ?? gcol
+    let sv = t.shards.view_linear()
+    let partials = std.tasks.par_map(sv) { sh =>
+        let local = I64HashAgg.new(64)
+        Shared.with_mutex(sh) { mut shard => shard.scan_i64_group_sum(gcol, vc, my_tx, snap_ts, mut local) }
+        local
+    }
+    Table.release(move t)
+    let merged = I64HashAgg.new(64)
+    for p in partials { merged.merge(p) }
+    let slots = merged.finish()
+    for i in 0..slots.len() {
+        if slots[i].used && slots[i].overflow { return .None }
+    }
+    let rows: Vec<Vec<Value>> = []
+    for slot in slots {
+        if !slot.used { continue }
+        let row: Vec<Value> = []
+        row.push(if slot.is_null { .Null } else { .Int(slot.key) })
+        for item in sel.items {
+            if item is .Expr { expr, alias: _ } {
+                if expr is .Call { name, args, distinct: _, star_arg: _ } {
+                    if name == "count" { row.push(.Int(slot.count.to_i64())) }
+                    else if name == "sum" { row.push(if slot.nonnull == 0 { .Null } else { .Int(slot.sum) }) }
+                }
+            }
+        }
+        rows.push(move row)
+    }
+    let desc = false
+    for oi in sel.order_by {
+        if oi.expr is .Col { table: _, name } && ascii_eq_ci(name, gname) { desc = oi.desc }
+    }
+    if sel.order_by.len() > 0 {
+        rows.sort_by { a, b =>
+            let av = a[0]
+            let bv = b[0]
+            let ord = value_cmp_sort(av, bv, false)
+            if desc { match ord { .Less => .Greater, .Greater => .Less, .Equal => .Equal } } else { ord }
+        }
+    }
+    let cols: Vec<(str, u32)> = []
+    for item in sel.items {
+        if item is .Expr { expr, alias } {
+            let cn = alias.clone() ?? match expr { .Col { table: _, name } => name.clone(), .Call { name, args: _, distinct: _, star_arg: _ } => name.clone(), _ => "?column?" }
+            let oid = if expr is .Col { schema.cols[gcol].ty.oid() } else { 20 }
+            cols.push((cn, oid))
+        }
+    }
+    .Some(QueryResult { cols, rows, tag: "SELECT ${rows.len()}", copy_out: std.bytes.Bytes.new() })
+}
+
+priv fn try_exec_fast_join_count(
+    db: Database,
+    left_ref: TableRef,
+    sel: SelectStmt,
+    my_tx: u64,
+    snap_ts: u64,
+) -> Option<QueryResult> needs { std.tasks.Tasks } {
+    if sel.where_expr.is_some() || sel.joins.len() != 1 || sel.items.len() != 1 { return .None }
+    let .Expr { expr, alias } = sel.items[0] else { return .None }
+    let .Call { name, args, distinct, star_arg } = expr else { return .None }
+    if name != "count" || !star_arg || distinct || args.len() != 0 { return .None }
+    let .Name { name: lname, alias: lalias } = left_ref else { return .None }
+    let j = sel.joins[0]
+    if !(j.kind is .Inner) { return .None }
+    let .Name { name: rname, alias: ralias } = j.right else { return .None }
+    let .Some(on) = j.on else { return .None }
+    let .Bin { op: .Eq, left, right } = on else { return .None }
+    let lt = lalias.clone() ?? lname.clone()
+    let rt = ralias.clone() ?? rname.clone()
+    let ls = match db.get_table(lname) { .Some(t) => t, .None => return .None }
+    let rs = match db.get_table(rname) { .Some(t) => t, .None => { Table.release(move ls); return .None } }
+    let lschema = ls.schema_copy()
+    let rschema = rs.schema_copy()
+    let lenv = RowEnv.from_schema(lschema, lt)
+    let renv = RowEnv.from_schema(rschema, rt)
+    let lcol: Option<u64> = .None
+    let rcol: Option<u64> = .None
+    if left.view() is .Col { table, name } && right.view() is .Col { table: rt2, name: rn } {
+        if lenv.resolve(table, name) is .Some(li) && renv.resolve(rt2, rn) is .Some(ri) { lcol = .Some(li); rcol = .Some(ri) }
+        else if renv.resolve(table, name) is .Some(ri) && lenv.resolve(rt2, rn) is .Some(li) { lcol = .Some(li); rcol = .Some(ri) }
+    }
+    let .Some(lc) = lcol else { Table.release(move ls); Table.release(move rs); return .None }
+    let .Some(rc) = rcol else { Table.release(move ls); Table.release(move rs); return .None }
+    match lschema.cols[lc].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move ls); Table.release(move rs); return .None } }
+    match rschema.cols[rc].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move ls); Table.release(move rs); return .None } }
+    let rsv = rs.shards.view_linear()
+    let rpartials = std.tasks.par_map(rsv) { sh =>
+        let local = I64JoinHash.new(1024)
+        Shared.with_mutex(sh) { mut shard => shard.scan_i64_join_build(rc, my_tx, snap_ts, mut local) }
+        local
+    }
+    let ht = I64JoinHash.new(1024)
+    for part in rpartials {
+        for i in 0..part.slots.len() {
+            if part.slots[i].used {
+                for _ in 0..part.slots[i].matches { ht.add(part.slots[i].key) }
+            }
+        }
+    }
+    let lsv = ls.shards.view_linear()
+    let counts = std.tasks.par_map(lsv) { sh =>
+        Shared.with_mutex(sh) { mut shard => shard.scan_i64_join_count(lc, ht, my_tx, snap_ts) }
+    }
+    let total: u64 = 0
+    for n in counts { total += n }
+    Table.release(move ls)
+    Table.release(move rs)
+    let cn = alias.clone() ?? "count"
+    .Some(QueryResult { cols: [(cn, 20)], rows: [[.Int(total.to_i64())]], tag: "SELECT 1", copy_out: std.bytes.Bytes.new() })
+}
+
+/// Vectorized AVX2 / zone-map / all-visible fast path for ungrouped aggregates:
+/// COUNT(*), SUM(col), AVG(col), MIN(col), MAX(col) with optional simple `col OP literal` filter!
+priv fn try_exec_fast_agg(
+    db: Database,
+    mut sess: SessionState,
+    tname: str,
+    sel: SelectStmt,
+    params: [Value],
+    my_tx: u64,
+    snap_ts: u64,
+) -> Option<QueryResult> needs { std.tasks.Tasks } {
+    let _ = sess
+    if sel.items.len() == 0 || sel.limit.is_some() || sel.offset.is_some() { return .None }
+    let .Some(t) = db.get_table(tname) else { return .None }
+    let schema = t.schema_copy()
+
+    // This path is intentionally limited to integer columns. Floating point
+    // aggregates continue through the exact general executor below.
+    let filter: I64Filter = .None
+    if sel.where_expr is .Some(we) {
+        match we {
+            .Between { expr, lo, hi, negated } if !negated => {
+                let .Col { table: _, name } = expr.view() else { Table.release(move t); return .None }
+                let .Some(ci) = schema.find_col(name) else { Table.release(move t); return .None }
+                let .Some(l) = eval_const_i64(lo.view(), params) else { Table.release(move t); return .None }
+                let .Some(h) = eval_const_i64(hi.view(), params) else { Table.release(move t); return .None }
+                match schema.cols[ci].ty {
+                    .Int2 | .Int4 | .Int8 => filter = .Range { col: ci, lo: l, lo_incl: true, hi: h, hi_incl: true }
+                    _ => { Table.release(move t); return .None }
+                }
+            }
+            .Bin { op, left, right } => {
+                let .Col { table: _, name } = left.view() else { Table.release(move t); return .None }
+                let .Some(ci) = schema.find_col(name) else { Table.release(move t); return .None }
+                let .Some(v) = eval_const_i64(right.view(), params) else { Table.release(move t); return .None }
+                match schema.cols[ci].ty {
+                    .Int2 | .Int4 | .Int8 => {
+                        let code: u8 = match op { .Eq => 0, .Ne => 1, .Lt => 2, .Le => 3, .Gt => 4, .Ge => 5, _ => 99 }
+                        if code == 99 { Table.release(move t); return .None }
+                        filter = .Op { col: ci, op: code, value: v }
+                    }
+                    _ => { Table.release(move t); return .None }
+                }
+            }
+            _ => { Table.release(move t); return .None }
+        }
+    }
+
+    let specs: Vec<(u8, u64, str, u32)> = []
+    let val_col: Option<u64> = .None
+    let mm_col: Option<u64> = .None
+    let count_col: Option<u64> = .None
+    for item in sel.items {
+        let .Expr { expr, alias } = item else { Table.release(move t); return .None }
+        let .Call { name, args, distinct, star_arg } = expr else { Table.release(move t); return .None }
+        if distinct { Table.release(move t); return .None }
+        if name == "count" {
+            if star_arg { specs.push((0, 0, alias.clone() ?? "count", 20)) }
+            else if args.len() == 1 {
+                if args[0] is .Lit(.Null) { specs.push((6, 0, alias.clone() ?? "count", 20)) }
+                else {
+                    let .Col { table: _, name: cn } = args[0] else { Table.release(move t); return .None }
+                    let .Some(ci) = schema.find_col(cn) else { Table.release(move t); return .None }
+                    match schema.cols[ci].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move t); return .None } }
+                    if count_col is .Some(old) && old != ci { Table.release(move t); return .None }
+                    count_col = .Some(ci)
+                    specs.push((5, ci, alias.clone() ?? "count", 20))
+                }
+            } else { Table.release(move t); return .None }
+        } else if args.len() == 1 {
+            let .Col { table: _, name: cn } = args[0] else { Table.release(move t); return .None }
+            let .Some(ci) = schema.find_col(cn) else { Table.release(move t); return .None }
+            match schema.cols[ci].ty {
+                .Int2 | .Int4 | .Int8 => (),
+                _ => { Table.release(move t); return .None }
+            }
+            let kind: u8 = if name == "sum" { 1 } else if name == "avg" { 2 } else if name == "min" { 3 } else if name == "max" { 4 } else { Table.release(move t); return .None }
+            if kind == 1 || kind == 2 {
+                if val_col is .Some(old) && old != ci { Table.release(move t); return .None }
+                val_col = .Some(ci)
+            } else {
+                if mm_col is .Some(old) && old != ci { Table.release(move t); return .None }
+                mm_col = .Some(ci)
+            }
+            let oid: u32 = if kind == 2 { 1700 } else if kind == 1 { 20 } else { schema.cols[ci].ty.oid() }
+            specs.push((kind, ci, alias.clone() ?? name.clone(), oid))
+        } else { Table.release(move t); return .None }
+    }
+    if count_col is .Some(cc) && mm_col is .Some(mc) && cc != mc { Table.release(move t); return .None }
+    if val_col is .None && mm_col is .None && count_col is .Some(ci) { val_col = .Some(ci) }
+    let scan_col = val_col ?? (mm_col ?? (count_col ?? 0))
+    let mm_scan = mm_col
+
+    let sv = t.shards.view_linear()
+    let partials = std.tasks.par_map(sv) { sh =>
+        Shared.with_mutex(sh) { mut shard => shard.scan_i64_agg(scan_col, mm_scan, filter, my_tx, snap_ts) }
+    }
+    Table.release(move t)
+
+    let va = I64AggPartial.empty()
+    let ma = I64AggPartial.empty()
+    for p in partials { va.merge(p.0); ma.merge(p.1) }
+    if va.overflow || ma.overflow { return .None }
+
+    let cols: Vec<(str, u32)> = Vec.with_capacity(specs.len())
+    let out_row: Vec<Value> = Vec.with_capacity(specs.len())
+    for spec in specs {
+        let (kind, ci, cname, oid) = spec
+        cols.push((cname.clone(), oid))
+        match kind {
+            0 => out_row.push(.Int(va.rows.to_i64()))
+            5 => out_row.push(.Int(va.nonnull.to_i64()))
+            6 => out_row.push(.Int(0))
+            1 => out_row.push(if va.nonnull == 0 { .Null } else { .Int(va.sum) })
+            2 => out_row.push(if va.nonnull == 0 { .Null } else { .Float(va.sum.to_f64() / va.nonnull.to_f64()) })
+            3 => out_row.push(if ma.has_value { .Int(ma.min) } else { .Null })
+            _ => out_row.push(if ma.has_value { .Int(ma.max) } else { .Null })
+        }
+        let _ = ci
+    }
+    .Some(QueryResult { cols, rows: [move out_row], tag: "SELECT 1", copy_out: std.bytes.Bytes.new() })
+}
+
+@inline
+priv fn accum_one(
+    kind: u8,
+    cb: ColumnBlock,
+    r: u64,
+    k: u64,
+    mut sums_i: Vec<i64>,
+    mut sums_f: Vec<f64>,
+    mut cnts: Vec<u64>,
+    mut mins_i: Vec<i64>,
+    mut maxs_i: Vec<i64>,
+    mut mins_f: Vec<f64>,
+    mut maxs_f: Vec<f64>,
+) {
+    cnts[k] += 1
+    if kind == 5 { return }
+    match cb.kind {
+        .F64 => {
+            let f = cb.f64s[r]
+            if kind == 1 || kind == 2 { sums_f[k] += f }
+            else if kind == 3 { if f < mins_f[k] { mins_f[k] = f } }
+            else if kind == 4 { if f > maxs_f[k] { maxs_f[k] = f } }
+        }
+        _ => {
+            let v = cb.get_i64_fast(r)
+            if kind == 1 { sums_i[k] += v }
+            else if kind == 2 { sums_f[k] += v.to_f64() }
+            else if kind == 3 { if v < mins_i[k] { mins_i[k] = v } }
+            else if kind == 4 { if v > maxs_i[k] { maxs_i[k] = v } }
+        }
+    }
+}
+
+priv fn try_exec_fast_pk_select(
+    db: Database,
+    mut sess: SessionState,
+    tname: str,
+    alias: str,
+    sel: SelectStmt,
+    params: [Value],
+    my_tx: u64,
+    snap_ts: u64,
+) -> Option<QueryResult> {
+    let _ = sess
+    let _ = alias
+    let .Some(we) = sel.where_expr else { return .None }
+    let .Some(t) = db.get_table(tname) else { return .None }
+    let schema = t.schema_copy()
+    let .Some(pk_c) = schema.pk_col else { Table.release(move t); return .None }
+    let .Some(raw_pk_v) = extract_eq_lookup(we, schema.cols[pk_c].name, params) else {
+        Table.release(move t)
+        return .None
+    }
+    let pk_v = match try coerce_value(raw_pk_v, schema.cols[pk_c].ty) {
+        .Ok(v) => v
+        .Err(_) => {
+            Table.release(move t)
+            return .None
+        }
+    }
+    let proj_cols: Vec<u64> = []
+    let cols: Vec<(str, u32)> = []
+    for item in sel.items {
+        match item {
+            .Star => {
+                for c in 0..schema.cols.len() {
+                    proj_cols.push(c)
+                    cols.push((schema.cols[c].name.clone(), schema.cols[c].ty.oid()))
+                }
+            }
+            .Expr { expr, alias: al } => {
+                if expr is .Col { table: _, name } {
+                    if schema.find_col(name) is .Some(ci) {
+                        proj_cols.push(ci)
+                        cols.push((al.clone() ?? schema.cols[ci].name.clone(), schema.cols[ci].ty.oid()))
+                    } else { Table.release(move t); return .None }
+                } else { Table.release(move t); return .None }
+            }
+            _ => { Table.release(move t); return .None }
+        }
+    }
+    let si = match pk_v {
+        .Int(k) => pk_shard_for_int(k)
+        .Text(s) => pk_shard_for_text(s)
+        _ => { Table.release(move t); return .None }
+    }
+    let rows: Vec<Vec<Value>> = []
+    Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        let found: Option<u64> = match pk_v {
+            .Int(k) => sh.pk_int.get(k)
+            .Text(s) => sh.pk_text.lookup(s)
+            _ => .None
+        }
+        if found is .Some(lr) {
+            let bi = row_block(lr)
+            let sl = row_slot(lr)
+            if sh.is_row_visible(bi, sl, my_tx, snap_ts) {
+                let r: Vec<Value> = Vec.with_capacity(proj_cols.len())
+                for ci in proj_cols {
+                    r.push(sh.read_col_mvcc(bi, sl, ci, my_tx, snap_ts))
+                }
+                rows.push(move r)
+            }
+        }
+    }
+    Table.release(move t)
+    let tag = if rows.len() == 1 { "SELECT 1" } else { "SELECT 0" }
+    .Some(QueryResult { cols, rows, tag, copy_out: std.bytes.Bytes.new() })
+}
+
+priv fn load_table_ref(
+    db: Database,
+    mut sess: SessionState,
+    tref: TableRef,
+    cte_map: Map<str, (RowEnv, Vec<Vec<Value>>)>,
+    where_pushdown: Option<Expr>,
+    use_pushdown: bool,
+    params: [Value],
+    my_tx: u64,
+    snap_ts: u64,
+) -> (RowEnv, Vec<Vec<Value>>) needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+    match tref {
+        .Subquery { query, alias } => {
+            let res = exec_select(db, mut sess, query.view().clone(), params)?
+            let names: Vec<str> = []
+            let tbls: Vec<str> = []
+            let oids: Vec<u32> = []
+            for (cn, oid) in res.cols {
+                names.push(cn.clone())
+                tbls.push(alias.clone())
+                oids.push(oid)
+            }
+            (RowEnv { col_names: names, col_tables: tbls, col_oids: oids }, res.rows)
+        }
+        .Name { name, alias } => {
+            let eff_alias = alias.clone() ?? name.clone()
+            if cte_map.get_view(name) is .Some(entry) {
+                let tbls: Vec<str> = Vec.filled(entry.0.col_names.len(), eff_alias.clone())
+                let env = RowEnv {
+                    col_names: entry.0.col_names.clone(),
+                    col_tables: tbls,
+                    col_oids: entry.0.col_oids.clone(),
+                }
+                return (env, entry.1.clone())
+            }
+            if is_virtual_table(name) {
+                return load_virtual_table(db, name, eff_alias)
+            }
+            let .Some(t) = db.get_table(name) else {
+                fail pg_err_owned("42P01", "relation \"$name\" does not exist")
+            }
+            let schema = t.schema_copy()
+            let env = RowEnv.from_schema(schema, eff_alias)
+            let rows: Vec<Vec<Value>> = []
+            let ncols = schema.cols.len()
+
+            // Try B+Tree index range scan if WHERE has a range predicate on an indexed column
+            let scan_res: Result<(), PgError> = try {
+                let used_index = false
+                if use_pushdown && where_pushdown is .Some(we) {
+                    if try_btree_range_ids(t, schema, we, params) is .Some(gids) {
+                        used_index = true
+                        let rbuf: Vec<Value> = []
+                        for gid in gids {
+                            let si = global_shard(gid)
+                            let lr = global_local(gid)
+                            Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+                                let bi = row_block(lr)
+                                let sl = row_slot(lr)
+                                    if bi < sh.blocks.len() && sl < sh.blocks[bi].row_count && sh.is_row_visible(bi, sl, my_tx, snap_ts) {
+                                    sh.read_row_mvcc(bi, sl, ncols, my_tx, snap_ts, mut rbuf)
+                                    let keep = eval_expr_env(we, rbuf.view_of(), env, params)?.as_bool() ?? false
+                                    if keep { rows.push(rbuf.clone()) }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !used_index {
+                    // Full sharded scan with optional filter pushdown & zone-map pruning
+                    let rbuf: Vec<Value> = []
+                    let sv = t.shards.view_linear()
+                    for si in 0..sv.len() {
+                        Shared.with_mutex(sv[si]) { mut sh =>
+                            for bi in 0..sh.blocks.len() {
+                                let rc = sh.blocks[bi].row_count
+                                let all_vis = sh.blocks[bi].is_all_visible(snap_ts)
+                                for r in 0..rc {
+                                    if !all_vis && !sh.is_row_visible(bi, r, my_tx, snap_ts) { continue }
+                                    sh.read_row_mvcc(bi, r, ncols, my_tx, snap_ts, mut rbuf)
+                                    if use_pushdown && where_pushdown is .Some(we) {
+                                        let keep = eval_expr_env(we, rbuf.view_of(), env, params)?.as_bool() ?? false
+                                        if !keep { continue }
+                                    }
+                                    rows.push(rbuf.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Table.release(move t)
+            scan_res?
+            (env, rows)
+        }
+    }
+}
+
+priv fn try_btree_range_ids(t: Table, schema: TableSchema, we: Expr, params: [Value]) -> Option<Vec<u64>> {
+    let lo: i64 = 0
+    let hi: i64 = 0
+    let has_lo = false
+    let has_hi = false
+    let lo_incl = true
+    let hi_incl = true
+    let target_col: str = ""
+    match we {
+        .Between { expr, lo: lo_e, hi: hi_e, negated } if !negated => {
+            if expr.view() is .Col { table: _, name } {
+                target_col = name.clone()
+                if eval_const_i64(lo_e.view(), params) is .Some(l) && eval_const_i64(hi_e.view(), params) is .Some(h) {
+                    lo = l; hi = h; has_lo = true; has_hi = true
+                } else { return .None }
+            } else { return .None }
+        }
+        .Bin { op, left, right } => {
+            if left.view() is .Col { table: _, name } {
+                if eval_const_i64(right.view(), params) is .Some(v) {
+                    target_col = name.clone()
+                    match op {
+                        .Eq => { lo = v; hi = v; has_lo = true; has_hi = true }
+                        .Ge => { lo = v; has_lo = true }
+                        .Gt => { lo = v; has_lo = true; lo_incl = false }
+                        .Le => { hi = v; has_hi = true }
+                        .Lt => { hi = v; has_hi = true; hi_incl = false }
+                        _ => return .None
+                    }
+                } else { return .None }
+            } else { return .None }
+        }
+        _ => return .None
+    }
+    let .Some(ci) = schema.find_col(target_col) else { return .None }
+    let iv = t.indexes.view_linear()
+    for i in 0..iv.len() {
+        let out: Vec<u64> = []
+        let matched = false
+        Shared.with_mutex(iv[i]) { mut idx =>
+            if idx.schema.col_idx == ci && idx.schema.kind is .BTree {
+                idx.btree.range_scan_ex(lo, has_lo, lo_incl, hi, has_hi, hi_incl, mut out)
+                matched = true
+            }
+        }
+        if matched { return .Some(move out) }
+    }
+    .None
+}
+
+priv fn eval_const_i64(e: Expr, params: [Value]) -> Option<i64> {
+    match e {
+        .Lit(.Int(n)) => .Some(n)
+        .Param(pi) if pi < params.len() => params[pi].as_i64()
+        _ => .None
+    }
+}
+
+/// Vectorized Hash Join for equi-join predicates (`left.a = right.b`), with nested-loop fallback.
+priv fn exec_join(
+    kind: JoinKind,
+    l_env: RowEnv,
+    l_rows: Vec<Vec<Value>>,
+    r_env: RowEnv,
+    r_rows: Vec<Vec<Value>>,
+    on_expr: Option<Expr>,
+    params: [Value],
+    my_tx: u64,
+    snap_ts: u64,
+) -> Vec<Vec<Value>> fails { PgError } {
+    let _ = my_tx
+    let _ = snap_ts
+    let combined = RowEnv {
+        col_names: l_env.col_names.clone(),
+        col_tables: l_env.col_tables.clone(),
+        col_oids: l_env.col_oids.clone(),
+    }
+    combined.append(r_env)
+    let out: Vec<Vec<Value>> = []
+    let r_ncols = r_env.col_names.len()
+    let l_ncols = l_env.col_names.len()
+
+    // Try fast Hash Join for equi-join ON colA = colB (INNER or LEFT)
+    if (kind is .Inner || kind is .Left) && on_expr is .Some(.Bin { op: .Eq, left, right }) {
+        let l_idx_opt: Option<u64> = .None
+        let r_idx_opt: Option<u64> = .None
+        if left.view() is .Col { table: lt, name: ln } && right.view() is .Col { table: rt, name: rn } {
+            if l_env.resolve(lt, ln) is .Some(li) && r_env.resolve(rt, rn) is .Some(ri) {
+                l_idx_opt = .Some(li); r_idx_opt = .Some(ri)
+            } else if r_env.resolve(lt, ln) is .Some(ri) && l_env.resolve(rt, rn) is .Some(li) {
+                l_idx_opt = .Some(li); r_idx_opt = .Some(ri)
+            }
+        }
+        if l_idx_opt is .Some(li) && r_idx_opt is .Some(ri) {
+            // Build hash table on right side (key -> list of row indices)
+            let hmap: Map<i64, Vec<u64>> = Map.new()
+            let smap: Map<str, Vec<u64>> = Map.new()
+            let use_int = r_rows.len() == 0 || r_rows[0][ri] is .Int(_)
+            for j in 0..r_rows.len() {
+                let rv = r_rows[j][ri]
+                if rv is .Null { continue }
+                if use_int && rv is .Int(k) {
+                    if hmap.get_view(k) is .Some(_) {
+                        hmap.push_entry(k, j)
+                    } else {
+                        hmap.insert(k, [j])
+                    }
+                } else {
+                    let ks = rv.to_owned_str()
+                    if smap.get_view(ks) is .Some(_) {
+                        smap.push_entry(ks, j)
+                    } else {
+                        smap.insert(move ks, [j])
+                    }
+                }
+            }
+            for lr in l_rows {
+                let lv = lr[li]
+                let matched = false
+                if !(lv is .Null) {
+                    if use_int && lv is .Int(k) {
+                        if hmap.get_view(k) is .Some(ridxs) {
+                            for ri_pos in ridxs {
+                                let merged = lr.clone()
+                                for c in 0..r_ncols { merged.push(r_rows[ri_pos][c].clone()) }
+                                out.push(move merged)
+                                matched = true
+                            }
+                        }
+                    } else {
+                        let ks = lv.to_owned_str()
+                        if smap.get_view(ks) is .Some(ridxs) {
+                            for ri_pos in ridxs {
+                                let merged = lr.clone()
+                                for c in 0..r_ncols { merged.push(r_rows[ri_pos][c].clone()) }
+                                out.push(move merged)
+                                matched = true
+                            }
+                        }
+                    }
+                }
+                if !matched && kind is .Left {
+                    let merged = lr.clone()
+                    for _ in 0..r_ncols { merged.push(.Null) }
+                    out.push(move merged)
+                }
+            }
+            return out
+        }
+    }
+
+    // General nested-loop join fallback
+    for lr in l_rows {
+        let matched = false
+        for rr in r_rows {
+            let merged = lr.clone()
+            for c in 0..r_ncols { merged.push(rr[c].clone()) }
+            let ok = if on_expr is .Some(oe) {
+                eval_expr_env(oe, merged.view_of(), combined, params)?.as_bool() ?? false
+            } else { true }
+            if ok {
+                out.push(move merged)
+                matched = true
+            }
+        }
+        if !matched && kind is .Left {
+            let merged = lr.clone()
+            for _ in 0..r_ncols { merged.push(.Null) }
+            out.push(move merged)
+        }
+    }
+    if kind is .Right {
+        for rr in r_rows {
+            let matched = false
+            for lr in l_rows {
+                let merged = lr.clone()
+                for c in 0..r_ncols { merged.push(rr[c].clone()) }
+                let ok = if on_expr is .Some(oe) {
+                    eval_expr_env(oe, merged.view_of(), combined, params)?.as_bool() ?? false
+                } else { true }
+                if ok { matched = true; break }
+            }
+            if !matched {
+                let merged: Vec<Value> = Vec.with_capacity(l_ncols + r_ncols)
+                for _ in 0..l_ncols { merged.push(.Null) }
+                for c in 0..r_ncols { merged.push(rr[c].clone()) }
+                out.push(move merged)
+            }
+        }
+    }
+    out
+}
+
+priv fn project_rows(
+    items: Vec<SelectItem>,
+    env: RowEnv,
+    rows: Vec<Vec<Value>>,
+    params: [Value],
+) -> (Vec<(str, u32)>, Vec<Vec<Value>>) fails { PgError } {
+    let cols: Vec<(str, u32)> = []
+    for item in items {
+        match item {
+            .Star => {
+                for i in 0..env.col_names.len() {
+                    cols.push((env.col_names[i].clone(), env.col_oids[i]))
+                }
+            }
+            .TableStar(t) => {
+                for i in 0..env.col_names.len() {
+                    if ascii_eq_ci(env.col_tables[i], t) {
+                        cols.push((env.col_names[i].clone(), env.col_oids[i]))
+                    }
+                }
+            }
+            .Expr { expr, alias } => {
+                let oid: u32 = match expr {
+                    .Col { table, name } => {
+                        if env.resolve(table, name) is .Some(i) { env.col_oids[i] } else { 25 }
+                    }
+                    _ => 25
+                }
+                let cn = alias.clone() ?? match expr {
+                    .Col { table: _, name } => name.clone()
+                    .Call { name, args: _, distinct: _, star_arg: _ } => name.clone()
+                    _ => "?column?"
+                }
+                cols.push((cn, oid))
+            }
+        }
+    }
+    let out: Vec<Vec<Value>> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let proj: Vec<Value> = Vec.with_capacity(cols.len())
+        for item in items {
+            match item {
+                .Star => {
+                    for v in row { proj.push(v.clone()) }
+                }
+                .TableStar(t) => {
+                    for i in 0..env.col_names.len() {
+                        if ascii_eq_ci(env.col_tables[i], t) {
+                            proj.push(row[i].clone())
+                        }
+                    }
+                }
+                .Expr { expr, alias: _ } => {
+                    proj.push(eval_expr_env(expr, row.view_of(), env, params)?)
+                }
+            }
+        }
+        out.push(move proj)
+    }
+    (cols, out)
+}
+
+/// Group-by & aggregation executor using flat key hash table.
+priv fn exec_group_agg(
+    items: Vec<SelectItem>,
+    group_by: Vec<Expr>,
+    having: Option<Expr>,
+    env: RowEnv,
+    rows: Vec<Vec<Value>>,
+    params: [Value],
+) -> (Vec<(str, u32)>, Vec<Vec<Value>>) fails { PgError } {
+    // Partition rows into groups keyed by group_by expression tuple
+    let groups: Map<str, Vec<u64>> = Map.new()
+    let group_keys: Vec<Vec<Value>> = []
+    let key_order: Vec<str> = []
+    if group_by.len() == 0 {
+        let all: Vec<u64> = Vec.with_capacity(rows.len())
+        for i in 0..rows.len() { all.push(i) }
+        groups.insert("", move all)
+        group_keys.push([])
+        key_order.push("")
+    } else {
+        for r_i in 0..rows.len() {
+            let kv: Vec<Value> = Vec.with_capacity(group_by.len())
+            for ge in group_by {
+                kv.push(eval_expr_env(ge, rows[r_i].view_of(), env, params)?)
+            }
+            let ks = row_hash_key(kv.view_of())
+            if groups.get_view(ks) is .Some(_) {
+                groups.push_entry(ks, r_i)
+            } else {
+                groups.insert(ks.clone(), [r_i])
+                group_keys.push(move kv)
+                key_order.push(move ks)
+            }
+        }
+    }
+    let cols: Vec<(str, u32)> = []
+    for item in items {
+        if item is .Expr { expr, alias } {
+            let cn = alias.clone() ?? match expr {
+                .Col { table: _, name } => name.clone()
+                .Call { name, args: _, distinct: _, star_arg: _ } => name.clone()
+                _ => "?column?"
+            }
+            let oid: u32 = match expr {
+                .Call { name, args: _, distinct: _, star_arg: _ } => {
+                    if name == "count" || name == "sum" { 20 } else if name == "avg" { 1700 } else { 25 }
+                }
+                .Col { table, name } => if env.resolve(table, name) is .Some(i) { env.col_oids[i] } else { 25 }
+                _ => 25
+            }
+            cols.push((cn, oid))
+        }
+    }
+    let out: Vec<Vec<Value>> = []
+    for gi in 0..key_order.len() {
+        let ks = key_order[gi]
+        let .Some(g_idxs) = groups.get_view(ks) else { continue }
+        if having is .Some(he) {
+            let hv = eval_agg_expr(he, g_idxs.view_of(), rows, env, params)?
+            if !(hv.as_bool() ?? false) { continue }
+        }
+        let out_row: Vec<Value> = Vec.with_capacity(cols.len())
+        for item in items {
+            if item is .Expr { expr, alias: _ } {
+                out_row.push(eval_agg_expr(expr, g_idxs.view_of(), rows, env, params)?)
+            }
+        }
+        out.push(move out_row)
+    }
+    (cols, out)
+}
+
+priv fn eval_expr_with_db(
+    db: Database,
+    mut sess: SessionState,
+    e: Expr,
+    row: [Value],
+    env: RowEnv,
+    params: [Value],
+) -> Value needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+    match e {
+        .ScalarSubquery(q) => {
+            let sub = exec_select(db, mut sess, q.view().clone(), params)?
+            if sub.rows.len() > 0 && sub.rows[0].len() > 0 { sub.rows[0][0].clone() } else { .Null }
+        }
+        .Call { name, args, distinct: _, star_arg: _ } => {
+            if name == "coalesce" {
+                for a in args {
+                    let v = eval_expr_with_db(db, mut sess, a, row, env, params)?
+                    if !(v is .Null) { return v }
+                }
+                return .Null
+            }
+            if name == "nullif" && args.len() == 2 {
+                let a = eval_expr_with_db(db, mut sess, args[0], row, env, params)?
+                let b = eval_expr_with_db(db, mut sess, args[1], row, env, params)?
+                return if a.eq_val(b) { .Null } else { a }
+            }
+            eval_scalar_fn(name, args, row, env, params)?
+        }
+        .Bin { op, left, right } => {
+            let lv = eval_expr_with_db(db, mut sess, left.view(), row, env, params)?
+            let rv = eval_expr_with_db(db, mut sess, right.view(), row, env, params)?
+            if op is .And {
+                if lv is .Bool(false) || rv is .Bool(false) { return .Bool(false) }
+                if lv is .Null || rv is .Null { return .Null }
+                return .Bool(true)
+            }
+            if op is .Or {
+                if lv is .Bool(true) || rv is .Bool(true) { return .Bool(true) }
+                if lv is .Null || rv is .Null { return .Null }
+                return .Bool(false)
+            }
+            if lv is .Null || rv is .Null { .Null } else { eval_bin_nonnull(op, lv, rv)? }
+        }
+        .Unary { op, expr } => {
+            let v = eval_expr_with_db(db, mut sess, expr.view(), row, env, params)?
+            if v is .Null { return .Null }
+            match op {
+                .Neg => match v { .Int(n) => .Int(-n), .Float(f) => .Float(-f), _ => fail pg_err("22P02", "cannot negate non-numeric value") }
+                .Not => .Bool(!(v.as_bool() ?? false))
+            }
+        }
+        .Cast { expr, ty } => {
+            let v = eval_expr_with_db(db, mut sess, expr.view(), row, env, params)?
+            coerce_value(v, ty)?
+        }
+        _ => eval_expr_env(e, row, env, params)?
+    }
+}
+
+priv fn eval_agg_expr(
+    e: Expr,
+    g_idxs: [u64],
+    rows: Vec<Vec<Value>>,
+    env: RowEnv,
+    params: [Value],
+) -> Value fails { PgError } {
+    match e {
+        .Call { name, args, distinct, star_arg } if is_agg_name(name) => {
+            if name == "count" && star_arg {
+                return .Int(g_idxs.len().to_i64())
+            }
+            let seen: Set<str> = Set.new()
+            let count: u64 = 0
+            let sum_i: i64 = 0
+            let sum_f: f64 = 0.0
+            let has_float = false
+            let min_v: Value = .Null
+            let max_v: Value = .Null
+            for r_i in g_idxs {
+                let v = if args.len() > 0 { eval_expr_env(args[0], rows[r_i].view_of(), env, params)? } else { Value.Int(1) }
+                if v is .Null { continue }
+                if distinct {
+                    let k = v.to_owned_str()
+                    if !seen.insert(move k) { continue }
+                }
+                if name == "sum" || name == "avg" {
+                    match v {
+                        .Int(n) => { count += 1; sum_i += n; sum_f += n.to_f64() }
+                        .Float(f) => { count += 1; has_float = true; sum_f += f }
+                        .Text(s) => {
+                            let parsed_i: Option<i64> = try std.num.parse_i64(s.trim())
+                            if parsed_i is .Some(n) {
+                                count += 1
+                                sum_i += n
+                                sum_f += n.to_f64()
+                            } else {
+                                let parsed_f: Option<f64> = try std.num.parse_f64(s.trim())
+                                if parsed_f is .Some(f) {
+                                    count += 1
+                                    has_float = true
+                                    sum_f += f
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                } else if name == "min" {
+                    count += 1
+                    if min_v is .Null || ((value_cmp_sql(v, min_v) ?? .Equal) is .Less) { min_v = move v }
+                } else if name == "max" {
+                    count += 1
+                    if max_v is .Null || ((value_cmp_sql(v, max_v) ?? .Equal) is .Greater) { max_v = move v }
+                } else {
+                    count += 1
+                }
+            }
+            if name == "count" { .Int(count.to_i64()) }
+            else if count == 0 { .Null }
+            else if name == "sum" { if has_float { .Float(sum_f) } else { .Int(sum_i) } }
+            else if name == "avg" { .Float(sum_f / count.to_f64()) }
+            else if name == "min" { min_v }
+            else { max_v }
+        }
+        .Call { name, args, distinct: _, star_arg: _ } => {
+            if name == "coalesce" {
+                for a in args {
+                    let v = eval_agg_expr(a, g_idxs, rows, env, params)?
+                    if !(v is .Null) { return v }
+                }
+                return .Null
+            }
+            if name == "nullif" && args.len() == 2 {
+                let a = eval_agg_expr(args[0], g_idxs, rows, env, params)?
+                let b = eval_agg_expr(args[1], g_idxs, rows, env, params)?
+                return if a.eq_val(b) { .Null } else { a }
+            }
+            if name == "abs" && args.len() == 1 {
+                let v = eval_agg_expr(args[0], g_idxs, rows, env, params)?
+                return match v { .Int(n) => .Int(if n < 0 { -n } else { n }), .Float(f) => .Float(if f < 0.0 { -f } else { f }), _ => .Null }
+            }
+            if name == "greatest" && args.len() > 0 {
+                let best: Value = .Null
+                for a in args {
+                    let v = eval_agg_expr(a, g_idxs, rows, env, params)?
+                    if v is .Null { continue }
+                    if best is .Null || ((value_cmp_sql(v, best) ?? .Equal) is .Greater) { best = move v }
+                }
+                return best
+            }
+            if name == "least" && args.len() > 0 {
+                let best: Value = .Null
+                for a in args {
+                    let v = eval_agg_expr(a, g_idxs, rows, env, params)?
+                    if v is .Null { continue }
+                    if best is .Null || ((value_cmp_sql(v, best) ?? .Equal) is .Less) { best = move v }
+                }
+                return best
+            }
+            if g_idxs.len() > 0 {
+                eval_expr_env(e, rows[g_idxs[0]].view_of(), env, params)?
+            } else {
+                .Null
+            }
+        }
+        .Unary { op, expr } => {
+            let v = eval_agg_expr(expr.view(), g_idxs, rows, env, params)?
+            if v is .Null { return .Null }
+            match op {
+                .Neg => match v { .Int(n) => .Int(-n), .Float(f) => .Float(-f), _ => fail pg_err("22P02", "cannot negate non-numeric value") }
+                .Not => .Bool(!(v.as_bool() ?? false))
+            }
+        }
+        .Cast { expr, ty } => {
+            let v = eval_agg_expr(expr.view(), g_idxs, rows, env, params)?
+            coerce_value(v, ty)?
+        }
+        .IsNull { expr, negated } => {
+            let v = eval_agg_expr(expr.view(), g_idxs, rows, env, params)?
+            let is_n = v is .Null
+            .Bool(if negated { !is_n } else { is_n })
+        }
+        .Bin { op, left, right } => {
+            let lv = eval_agg_expr(left.view(), g_idxs, rows, env, params)?
+            let rv = eval_agg_expr(right.view(), g_idxs, rows, env, params)?
+            if lv is .Null || rv is .Null { .Null } else { eval_bin_nonnull(op, lv, rv)? }
+        }
+        .Lit(v) => v.clone()
+        .Param(idx) => if idx < params.len() { params[idx].clone() } else { .Null }
+        _ => {
+            if g_idxs.len() > 0 {
+                eval_expr_env(e, rows[g_idxs[0]].view_of(), env, params)?
+            } else {
+                .Null
+            }
+        }
+    }
+}
+
+priv fn row_hash_key(row: [Value]) -> str {
+    let out: str = ""
+    for i in 0..row.len() {
+        if i > 0 { out.push("|") }
+        match row[i] {
+            .Null => out.push("N0:")
+            .Bool(v) => {
+                out.push("B1:")
+                out.push(if v { "1" } else { "0" })
+            }
+            .Int(v) => {
+                out.push("I:")
+                std.text.push_i64(mut out, v)
+                out.push(":")
+                out.push(row[i].to_owned_str())
+            }
+            .Float(v) => {
+                out.push("F")
+                std.text.push_u64(mut out, row[i].to_owned_str().len())
+                out.push(":")
+                out.push(row[i].to_owned_str())
+            }
+            .Text(v) => {
+                out.push("T")
+                std.text.push_u64(mut out, v.len())
+                out.push(":")
+                out.push(v)
+            }
+            .Bytes(v) => {
+                let s = row[i].to_owned_str()
+                out.push("X")
+                std.text.push_u64(mut out, s.len())
+                out.push(":")
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+priv fn is_virtual_table(name: str) -> bool {
+    name.starts_with("pg_catalog.") || name.starts_with("information_schema.")
+        || name == "pg_tables" || name == "pg_class" || name == "pg_attribute"
+        || name == "pg_namespace" || name == "pg_type" || name == "pg_database"
+        || name == "pg_settings"
+}
+
+priv fn load_virtual_table(db: Database, name: str, alias: str) -> (RowEnv, Vec<Vec<Value>>) {
+    let base = if name.starts_with("pg_catalog.") { name[11..] }
+        else if name.starts_with("information_schema.") { name[19..] }
+        else { name }
+    let schemas = db.list_table_schemas()
+    let rows: Vec<Vec<Value>> = []
+    if base == "pg_tables" || base == "tables" {
+        let env = RowEnv {
+            col_names: ["schemaname", "tablename", "tableowner", "table_schema", "table_name", "table_type"],
+            col_tables: Vec.filled(6, alias.clone()),
+            col_oids: [25, 25, 25, 25, 25, 25],
+        }
+        for s in schemas {
+            rows.push([.Text("public"), .Text(s.name.clone()), .Text("postgres"), .Text("public"), .Text(s.name.clone()), .Text("BASE TABLE")])
+        }
+        return (env, rows)
+    }
+    if base == "columns" || base == "pg_attribute" {
+        let env = RowEnv {
+            col_names: ["table_schema", "table_name", "column_name", "ordinal_position", "data_type", "is_nullable"],
+            col_tables: Vec.filled(6, alias.clone()),
+            col_oids: [25, 25, 25, 23, 25, 25],
+        }
+        for s in schemas {
+            for i in 0..s.cols.len() {
+                let c = s.cols[i]
+                rows.push([
+                    .Text("public"), .Text(s.name.clone()), .Text(c.name.clone()),
+                    .Int((i + 1).to_i64()), .Text(c.ty.name()),
+                    .Text(if c.nullable { "YES" } else { "NO" }),
+                ])
+            }
+        }
+        return (env, rows)
+    }
+    if base == "pg_database" {
+        let env = RowEnv {
+            col_names: ["datname", "oid", "encoding"],
+            col_tables: Vec.filled(3, alias.clone()),
+            col_oids: [25, 23, 23],
+        }
+        rows.push([.Text(db.db_name.clone()), .Int(16384), .Int(6)])
+        return (env, rows)
+    }
+    if base == "pg_namespace" {
+        let env = RowEnv {
+            col_names: ["oid", "nspname"],
+            col_tables: Vec.filled(2, alias.clone()),
+            col_oids: [23, 25],
+        }
+        rows.push([.Int(2200), .Text("public")])
+        rows.push([.Int(11), .Text("pg_catalog")])
+        return (env, rows)
+    }
+    if base == "pg_class" {
+        let env = RowEnv {
+            col_names: ["oid", "relname", "relkind", "relnamespace"],
+            col_tables: Vec.filled(4, alias.clone()),
+            col_oids: [23, 25, 25, 23],
+        }
+        for s in schemas {
+            rows.push([.Int(s.id.to_i64()), .Text(s.name.clone()), .Text("r"), .Int(2200)])
+        }
+        return (env, rows)
+    }
+    let env = RowEnv {
+        col_names: ["name", "setting"],
+        col_tables: Vec.filled(2, alias.clone()),
+        col_oids: [25, 25],
+    }
+    rows.push([.Text("server_version"), .Text("17.2")])
+    rows.push([.Text("client_encoding"), .Text("UTF8")])
+    (env, rows)
+}

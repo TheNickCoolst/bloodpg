@@ -1,0 +1,148 @@
+namespace bloodpg
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodpg 0.1.0 - pure Blood PostgreSQL-compatible database server")
+    std.sys.Stdio.eprintln("Usage: bloodpg [OPTIONS]")
+    std.sys.Stdio.eprintln("  --data DIR      Data directory for durable WAL & checkpoints (default: memory)")
+    std.sys.Stdio.eprintln("  --host IP       Listen IPv4 address (default: 127.0.0.1)")
+    std.sys.Stdio.eprintln("  --port PORT     Listen TCP port (default: 5433)")
+    std.sys.Stdio.eprintln("  --sync on|off   Default synchronous_commit mode (default: on)")
+    std.sys.Stdio.eprintln("  --exec SQL      Run SQL statement(s) and exit")
+    std.sys.Stdio.eprintln("  --version       Print version and exit")
+    std.sys.Stdio.eprintln("  --help          Show this help and exit")
+}
+
+priv fn format_results_tsv(results: [QueryResult]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    for r in results {
+        if r.cols.len() > 0 {
+            for i in 0..r.cols.len() {
+                if i > 0 { out.push_byte('\t') }
+                out.push_str(r.cols[i].0)
+            }
+            out.push_byte('\n')
+            for row in r.rows {
+                for i in 0..row.len() {
+                    if i > 0 { out.push_byte('\t') }
+                    if row[i] is .Null {
+                        out.push_str("\\N")
+                    } else {
+                        push_value_text(row[i], mut out)
+                    }
+                }
+                out.push_byte('\n')
+            }
+        } else if r.has_copy_out {
+            out.push_bytes(r.copy_out.view_of())
+        } else if r.tag.len() > 0 {
+            out.push_str(r.tag)
+            out.push_byte('\n')
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let data_dir = ""
+        let host = "127.0.0.1"
+        let port: u16 = 5433
+        let sync_on = true
+        let exec_sql_arg = ""
+        let has_exec = false
+        let i: u64 = 0
+        while i < args.len() {
+            let a = args[i]
+            if a == "--help" || a == "-h" {
+                print_usage()
+                return 0
+            }
+            if a == "--version" || a == "-V" {
+                let _ = try std.sys.Stdio.write_out(b"bloodpg 0.1.0 (PostgreSQL 17.2 wire v3)\n")
+                return 0
+            }
+            if a == "--data" && i + 1 < args.len() {
+                data_dir = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if a == "--host" && i + 1 < args.len() {
+                host = args[i + 1].clone()
+                i += 2
+                continue
+            }
+            if (a == "--port" || a == "-p") && i + 1 < args.len() {
+                let pv = std.num.parse_u64(args[i + 1]) ?? 5433
+                port = pv.to_u16()
+                i += 2
+                continue
+            }
+            if a == "--sync" && i + 1 < args.len() {
+                let sv = to_ascii_lower(args[i + 1])
+                sync_on = sv != "off" && sv != "false" && sv != "0" && sv != "no"
+                i += 2
+                continue
+            }
+            if (a == "--exec" || a == "-c") && i + 1 < args.len() {
+                exec_sql_arg = args[i + 1].clone()
+                has_exec = true
+                i += 2
+                continue
+            }
+            std.sys.Stdio.eprintln("bloodpg: unknown option: $a")
+            print_usage()
+            return 2
+        }
+
+        let db_res: Result<Database, PgError> = if data_dir.len() > 0 {
+            try {
+                Database.open(data_dir, "postgres", sync_on) catch {
+                    std.sys.IoError { .. } => fail pg_err("XX000", "failed to open data directory")
+                    PgError { code, message } => fail PgError { code, message }
+                }
+            }
+        } else {
+            try {
+                Database.memory("postgres") catch {
+                    std.sys.IoError { .. } => fail pg_err("XX000", "failed to initialize RNG for plan cache")
+                }
+            }
+        }
+        let db = match move db_res {
+            .Ok(d) => d
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodpg: startup error (${e.code}): ${e.message}")
+                return 1
+            }
+        }
+
+        if has_exec {
+            let sess = SessionState.new(sync_on, 1, "postgres")
+            let res = try exec_sql(db, mut sess, exec_sql_arg, [])
+            let exit_code: u8 = match move res {
+                .Ok(results) => {
+                    let text = format_results_tsv(results.view_of())
+                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())
+                    0
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("ERROR (${e.code}): ${e.message}")
+                    1
+                }
+            }
+            Database.release(move db)
+            return exit_code
+        }
+
+        let srv_res = try serve_tcp(db, host, port, sync_on)
+        Database.release(move db)
+        match move srv_res {
+            .Ok(()) => 0
+            .Err(_) => {
+                std.sys.Stdio.eprintln("bloodpg: TCP server failed to start or crashed")
+                1
+            }
+        }
+    }
+}

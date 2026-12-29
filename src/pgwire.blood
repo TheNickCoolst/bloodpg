@@ -1,0 +1,978 @@
+namespace bloodpg
+
+// PostgreSQL Wire Protocol v3 framing & connection handler.
+// Supports real `psql`, `pgbench` (-M simple / extended / prepared), COPY IN/OUT,
+// multi-statement simple queries, SSLRequest decline, Trust auth, and CancelRequest.
+
+pub struct PreparedStmt {
+    pub sql: str
+    pub param_oids: Vec<u32>
+    pub stmts: Vec<Stmt>
+    pub cached_schema_ver: u64 = 0
+    pub compiled: Option<CachedPlanKind> = .None
+}
+
+pub struct PortalState {
+    pub stmt_name: str
+    pub params: Vec<Value>
+    pub result_formats: Vec<i16>
+}
+
+/// Write a PostgreSQL v3 backend message frame into `out`.
+priv fn push_msg_hdr(mut out: std.bytes.Bytes, tag: u8) -> u64 {
+    out.push_byte(tag)
+    let len_at = out.len()
+    out.push_u32_be(0)
+    len_at
+}
+
+priv fn finish_msg(mut out: std.bytes.Bytes, len_at: u64) {
+    let total = out.len() - len_at
+    out.put_u32_be(len_at, total.to_u32())
+}
+
+priv fn push_cstr(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte(0)
+}
+
+pub fn encode_auth_ok(mut out: std.bytes.Bytes) {
+    let la = push_msg_hdr(mut out, 'R')
+    out.push_u32_be(0)
+    finish_msg(mut out, la)
+}
+
+pub fn encode_param_status(mut out: std.bytes.Bytes, k: str, v: str) {
+    let la = push_msg_hdr(mut out, 'S')
+    push_cstr(mut out, k)
+    push_cstr(mut out, v)
+    finish_msg(mut out, la)
+}
+
+pub fn encode_backend_key(mut out: std.bytes.Bytes, pid: i32, secret: i32) {
+    let la = push_msg_hdr(mut out, 'K')
+    out.push_u32_be(pid.to_u32())
+    out.push_u32_be(secret.to_u32())
+    finish_msg(mut out, la)
+}
+
+pub fn encode_ready(mut out: std.bytes.Bytes, tx: TxState) {
+    out.push_byte('Z')
+    out.push_u32_be(5)
+    let st: u8 = if tx.aborted { 'E' } else if tx.active { 'T' } else { 'I' }
+    out.push_byte(st)
+}
+
+pub fn encode_error(mut out: std.bytes.Bytes, code: str, msg: str) {
+    let la = push_msg_hdr(mut out, 'E')
+    out.push_byte('S')
+    push_cstr(mut out, "ERROR")
+    out.push_byte('V')
+    push_cstr(mut out, "ERROR")
+    out.push_byte('C')
+    push_cstr(mut out, code)
+    out.push_byte('M')
+    push_cstr(mut out, msg)
+    out.push_byte(0)
+    finish_msg(mut out, la)
+}
+
+pub fn encode_command_complete(mut out: std.bytes.Bytes, tag: str) {
+    let la = push_msg_hdr(mut out, 'C')
+    push_cstr(mut out, tag)
+    finish_msg(mut out, la)
+}
+
+pub fn encode_empty_query(mut out: std.bytes.Bytes) {
+    out.push_byte('I')
+    out.push_u32_be(4)
+}
+
+pub fn encode_parse_complete(mut out: std.bytes.Bytes) {
+    out.push_byte('1')
+    out.push_u32_be(4)
+}
+
+pub fn encode_bind_complete(mut out: std.bytes.Bytes) {
+    out.push_byte('2')
+    out.push_u32_be(4)
+}
+
+pub fn encode_close_complete(mut out: std.bytes.Bytes) {
+    out.push_byte('3')
+    out.push_u32_be(4)
+}
+
+pub fn encode_no_data(mut out: std.bytes.Bytes) {
+    out.push_byte('n')
+    out.push_u32_be(4)
+}
+
+pub fn encode_portal_suspended(mut out: std.bytes.Bytes) {
+    out.push_byte('s')
+    out.push_u32_be(4)
+}
+
+pub fn encode_row_desc(mut out: std.bytes.Bytes, cols: [(str, u32)], result_formats: [i16]) {
+    let la = push_msg_hdr(mut out, 'T')
+    out.push_u16_be(cols.len().to_u16())
+    for i in 0..cols.len() {
+        let (name, oid) = cols[i]
+        push_cstr(mut out, name)
+        // tableoid, attnum, typoid, typlen, typmod, format
+        out.push_u32_be(0)
+        out.push_u16_be(0)
+        out.push_u32_be(oid)
+        let ty = type_from_oid(oid)
+        out.push_u16_be(ty.typlen().to_u16())
+        out.push_u32_be(0xFFFF_FFFF)
+        let fmt: u16 = if result_formats.len() == 1 {
+            result_formats[0].to_u16()
+        } else if i < result_formats.len() {
+            result_formats[i].to_u16()
+        } else { 0 }
+        out.push_u16_be(fmt)
+    }
+    finish_msg(mut out, la)
+}
+
+pub fn encode_data_row(mut out: std.bytes.Bytes, row: [Value], col_oids: [(str, u32)], result_formats: [i16], mut cell_buf: std.bytes.Bytes) {
+    let la = push_msg_hdr(mut out, 'D')
+    out.push_u16_be(row.len().to_u16())
+    for i in 0..row.len() {
+        let v = row[i]
+        if v is .Null {
+            out.push_u32_be(0xFFFF_FFFF)
+            continue
+        }
+        let fmt: i16 = if result_formats.len() == 1 {
+            result_formats[0]
+        } else if i < result_formats.len() {
+            result_formats[i]
+        } else { 0 }
+        if fmt == 1 && i < col_oids.len() {
+            let oid = col_oids[i].1
+            match oid {
+                16 => {
+                    out.push_u32_be(1)
+                    out.push_byte(if v.as_bool() ?? false { 1 } else { 0 })
+                }
+                21 => {
+                    out.push_u32_be(2)
+                    out.push_u16_be((v.as_i64() ?? 0).to_u16())
+                }
+                23 | 1082 => {
+                    out.push_u32_be(4)
+                    out.push_u32_be((v.as_i64() ?? 0).to_u32())
+                }
+                20 | 1114 | 1184 => {
+                    out.push_u32_be(8)
+                    out.push_u64_be((v.as_i64() ?? 0).to_u64())
+                }
+                701 => {
+                    out.push_u32_be(8)
+                    out.push_u64_be((v.as_f64() ?? 0.0).to_bits())
+                }
+                700 => {
+                    out.push_u32_be(4)
+                    out.push_u32_be((v.as_f64() ?? 0.0).to_f32().to_bits())
+                }
+                _ => {
+                    cell_buf.clear()
+                    push_value_text(v, mut cell_buf)
+                    out.push_u32_be(cell_buf.len().to_u32())
+                    out.push_bytes(cell_buf.view_of())
+                }
+            }
+        } else {
+            cell_buf.clear()
+            push_value_text(v, mut cell_buf)
+            out.push_u32_be(cell_buf.len().to_u32())
+            out.push_bytes(cell_buf.view_of())
+        }
+    }
+    finish_msg(mut out, la)
+}
+
+pub fn encode_copy_in_response(mut out: std.bytes.Bytes, ncols: u16) {
+    let la = push_msg_hdr(mut out, 'G')
+    out.push_byte(0)
+    out.push_u16_be(ncols)
+    for _ in 0..ncols { out.push_u16_be(0) }
+    finish_msg(mut out, la)
+}
+
+pub fn encode_copy_out_response(mut out: std.bytes.Bytes, ncols: u16) {
+    let la = push_msg_hdr(mut out, 'H')
+    out.push_byte(0)
+    out.push_u16_be(ncols)
+    for _ in 0..ncols { out.push_u16_be(0) }
+    finish_msg(mut out, la)
+}
+
+priv fn encode_query_result_ex(
+    mut out: std.bytes.Bytes,
+    res: QueryResult,
+    result_formats: [i16],
+    mut cell_buf: std.bytes.Bytes,
+    emit_row_desc: bool,
+) {
+    if res.has_copy_out {
+        encode_copy_out_response(mut out, 0)
+        let la = push_msg_hdr(mut out, 'd')
+        out.push_bytes(res.copy_out.view_of())
+        finish_msg(mut out, la)
+        let ca = push_msg_hdr(mut out, 'c')
+        finish_msg(mut out, ca)
+        encode_command_complete(mut out, res.tag)
+        return
+    }
+    if res.cols.len() > 0 {
+        if emit_row_desc {
+            encode_row_desc(mut out, res.cols.view_of(), result_formats)
+        }
+        for row in res.rows {
+            encode_data_row(mut out, row.view_of(), res.cols.view_of(), result_formats, mut cell_buf)
+        }
+    }
+    if res.tag.len() > 0 {
+        encode_command_complete(mut out, res.tag)
+    } else {
+        encode_empty_query(mut out)
+    }
+}
+
+priv fn encode_query_result(
+    mut out: std.bytes.Bytes,
+    res: QueryResult,
+    result_formats: [i16],
+    mut cell_buf: std.bytes.Bytes,
+) {
+    encode_query_result_ex(mut out, res, result_formats, mut cell_buf, true)
+}
+
+priv fn send_all_buf(fd: std.os.Fd, mut out: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let sent: u64 = 0
+    while sent < out.len() {
+        let n = std.sys.Net.send_from(fd, out, sent)?
+        if n == 0 {
+            out.clear()
+            return
+        }
+        sent += n
+    }
+    out.clear()
+}
+
+priv fn ensure_bytes(fd: std.os.Fd, mut rx: std.bytes.Bytes, need: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while rx.len() < need {
+        let got = std.sys.Net.recv_upto(fd, mut rx, 65536)?
+        if got == 0 { return false }
+    }
+    true
+}
+
+priv fn read_cstr_from(src: [u8], mut pos: u64) -> str {
+    let start = pos
+    while pos < src.len() && src[pos] != 0 { pos += 1 }
+    let s = std.text.from_utf8_slice(src[start..pos]) ?? ""
+    if pos < src.len() { pos += 1 }
+    s
+}
+
+priv fn encode_describe_portal(mut out: std.bytes.Bytes, ps: PreparedStmt, result_formats: [i16]) {
+    if ps.compiled is .Some(.PointSelectPk { table_id: _, pk_col: _, pk_param_idx: _, proj_cols: _, out_names, out_oids, is_int_pk: _ }) {
+        let cols: Vec<(str, u32)> = Vec.with_capacity(out_names.len())
+        for i in 0..out_names.len() { cols.push((out_names[i].clone(), out_oids[i])) }
+        encode_row_desc(mut out, cols.view_of(), result_formats)
+    } else {
+        encode_no_data(mut out)
+    }
+}
+
+priv fn encode_describe_stmt(mut out: std.bytes.Bytes, ps: PreparedStmt, result_formats: [i16]) {
+    let la = push_msg_hdr(mut out, 't')
+    out.push_u16_be(ps.param_oids.len().to_u16())
+    for oid in ps.param_oids { out.push_u32_be(oid) }
+    finish_msg(mut out, la)
+    encode_describe_portal(mut out, ps, result_formats)
+}
+
+priv fn abort_copy_opt(move cs_opt: Option<CopyStreamState>) {
+    match move cs_opt {
+        .Some(cs) => CopyStreamState.abort(move cs)
+        .None => ()
+    }
+}
+
+priv fn cleanup_conn_state(
+    db: Database,
+    mut sess: SessionState,
+    move tcache: ConnTableCache,
+    move cs_opt: Option<CopyStreamState>,
+) {
+    abort_copy_opt(move cs_opt)
+    flush_local_queries(db, mut sess)
+    ConnTableCache.release(move tcache)
+    let _ = s_atomic_add_u64(db.active_conns, 0u64.wrapping_sub(1), .Relaxed)
+}
+
+/// Handle a single blocking PostgreSQL wire-protocol v3 client connection.
+pub fn handle_connection(
+    db: Database,
+    fd: std.os.Fd,
+    pid: i32,
+    default_sync: bool,
+) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let tx = std.bytes.Bytes.with_capacity(4096)
+    let cell_buf = std.bytes.Bytes.with_capacity(256)
+    let sess = SessionState.new(default_sync, pid, db.db_name)
+    let stmts_map: Map<str, PreparedStmt> = Map.new()
+    let portals: Map<str, PortalState> = Map.new()
+    let unnamed_portal = PortalState { stmt_name: "", params: [], result_formats: [] }
+    let has_unnamed_portal = false
+    let tcache = ConnTableCache.new()
+    let copy_stream: Option<CopyStreamState> = .None
+    let copy_failed_err: Option<PgError> = .None
+    let in_copy_in = false
+    let no_params: [Value] = []
+    let no_fmts: [i16] = []
+    let ignore_until_sync = false
+
+    // 1. Startup handshake loop (handles optional SSLRequest 'N' decline and CancelRequest)
+    let ok = true
+    let started = false
+    while !started {
+        let k1 = ensure_bytes(fd, mut rx, 8) ?? false
+        if !k1 { ok = false; break }
+        let msg_len = read_u32_be(rx.view_of(), 0).to_u64()
+        let code = read_u32_be(rx.view_of(), 4)
+        if msg_len < 8 || msg_len > 16384 { ok = false; break }
+        let k2 = ensure_bytes(fd, mut rx, msg_len) ?? false
+        if !k2 { ok = false; break }
+        if code == 80877103 {
+            // SSLRequest: decline gracefully with 'N'
+            rx.consume(msg_len)
+            tx.push_byte('N')
+            let _ = try send_all_buf(fd, mut tx)
+            continue
+        }
+        if code == 80877102 {
+            // CancelRequest: close cleanly
+            ok = false
+            break
+        }
+        // Parse startup key=value pairs
+        let pos: u64 = 8
+        let v = rx.view_range(0, msg_len)
+        while pos < msg_len && v[pos] != 0 {
+            let k = read_cstr_from(v, mut pos)
+            let val = read_cstr_from(v, mut pos)
+            if k == "user" { sess.user = val }
+            else if k == "database" { sess.database = val }
+            else if k == "application_name" { sess.app_name = val }
+        }
+        rx.consume(msg_len)
+        started = true
+    }
+    if !ok {
+        abort_copy_opt(move copy_stream)
+        ConnTableCache.release(move tcache)
+        return
+    }
+
+    // 2. Send Trust AuthenticationOk + ParameterStatus + BackendKeyData + ReadyForQuery
+    encode_auth_ok(mut tx)
+    encode_param_status(mut tx, "server_version", "17.2")
+    encode_param_status(mut tx, "client_encoding", "UTF8")
+    encode_param_status(mut tx, "server_encoding", "UTF8")
+    encode_param_status(mut tx, "DateStyle", "ISO, MDY")
+    encode_param_status(mut tx, "integer_datetimes", "on")
+    encode_param_status(mut tx, "standard_conforming_strings", "on")
+    encode_param_status(mut tx, "TimeZone", "UTC")
+    encode_backend_key(mut tx, pid, 1234567)
+    encode_ready(mut tx, sess.tx)
+    if (try send_all_buf(fd, mut tx)) is .Err(_) {
+        abort_copy_opt(move copy_stream)
+        ConnTableCache.release(move tcache)
+        return
+    }
+
+    // 3. Main message dispatch loop
+    let _ = s_atomic_add_u64(db.active_conns, 1, .Relaxed)
+    loop {
+        let ok = ensure_bytes(fd, mut rx, 5) ?? false
+        if !ok { break }
+        let tag = rx.view_of()[0]
+        let mlen = read_u32_be(rx.view_of(), 1).to_u64()
+        if mlen < 4 || mlen > 67108864 { break }
+        let total = 1 + mlen
+        let ok2 = ensure_bytes(fd, mut rx, total) ?? false
+        if !ok2 { break }
+
+        if ignore_until_sync && tag != 'S' && tag != 'X' {
+            rx.consume(total)
+            continue
+        }
+
+        // Handle COPY FROM STDIN mode messages (streaming line-by-line!)
+        if in_copy_in {
+            if tag == 'd' {
+                if copy_failed_err.is_none() {
+                    let prev_cs = std.mem.replace(mut copy_stream, .None)
+                    match move prev_cs {
+                        .Some(cs) => {
+                            let fr = try cs.feed(db, rx.view_range(5, total))
+                            if fr is .Err(e) {
+                                copy_failed_err = .Some(move e)
+                            }
+                            let leftover = std.mem.replace(mut copy_stream, .Some(move cs))
+                            abort_copy_opt(move leftover)
+                        }
+                        .None => ()
+                    }
+                }
+                rx.consume(total)
+                continue
+            } else if tag == 'c' {
+                rx.consume(total)
+                in_copy_in = false
+                let prev_cs = std.mem.replace(mut copy_stream, .None)
+                let fe_opt = std.mem.replace(mut copy_failed_err, .None)
+                if fe_opt is .Some(fe) {
+                    abort_copy_opt(move prev_cs)
+                    if sess.tx.active { sess.tx.aborted = true }
+                    encode_error(mut tx, fe.code, fe.message)
+                } else {
+                    match move prev_cs {
+                        .Some(cs) => {
+                            let cres = try CopyStreamState.finish(move cs, db, mut sess)
+                            match cres {
+                                .Ok(n) => encode_command_complete(mut tx, "COPY $n")
+                                .Err(e) => {
+                                    if sess.tx.active { sess.tx.aborted = true }
+                                    encode_error(mut tx, e.code, e.message)
+                                }
+                            }
+                        }
+                        .None => encode_command_complete(mut tx, "COPY 0")
+                    }
+                }
+                encode_ready(mut tx, sess.tx)
+                if (try send_all_buf(fd, mut tx)) is .Err(_) { break }
+                continue
+            } else if tag == 'f' {
+                rx.consume(total)
+                in_copy_in = false
+                copy_failed_err = .None
+                let prev_cs = std.mem.replace(mut copy_stream, .None)
+                abort_copy_opt(move prev_cs)
+                encode_error(mut tx, "57014", "COPY aborted by client")
+                encode_ready(mut tx, sess.tx)
+                if (try send_all_buf(fd, mut tx)) is .Err(_) { break }
+                continue
+            }
+        }
+
+        match tag {
+            'X' => {
+                // Terminate
+                rx.consume(total)
+                break
+            }
+            'Q' => {
+                // Simple Query (supports multi-statement SQL and COPY!)
+                let end = total
+                if end > 5 && rx.view_of()[end - 1] == 0 { end -= 1 }
+                let sql_slice = rx.view_range(5, end)
+                // Trim whitespace check for empty query
+                let only_ws = true
+                for b in sql_slice {
+                    if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != ';' {
+                        only_ws = false
+                        break
+                    }
+                }
+                if only_ws {
+                    encode_empty_query(mut tx)
+                } else if (try_exec_sql_wire(db, mut sess, mut tcache, sql_slice, mut tx, no_fmts) catch { PgError { .. } => false }) {
+                    // Direct wire fast path completed the query and wrote all frames.
+                } else {
+                    let qres = try exec_sql(db, mut sess, sql_slice, no_params)
+                    match move qres {
+                        .Ok(results) => {
+                            for r in results {
+                                if r.is_copy_in {
+                                    let cs_res = try CopyStreamState.start(db, mut sess, r.copy_table, r.copy_delim)
+                                    match move cs_res {
+                                        .Ok(cs) => {
+                                            let old_cs = std.mem.replace(mut copy_stream, .Some(move cs))
+                                            abort_copy_opt(move old_cs)
+                                            copy_failed_err = .None
+                                            in_copy_in = true
+                                            encode_copy_in_response(mut tx, 0)
+                                            let _ = try send_all_buf(fd, mut tx)
+                                        }
+                                        .Err(e) => {
+                                            if sess.tx.active { sess.tx.aborted = true }
+                                            encode_error(mut tx, e.code, e.message)
+                                        }
+                                    }
+                                    break
+                                } else {
+                                    let is_sd = r.tag == "SHUTDOWN"
+                                    encode_query_result(mut tx, r, no_fmts, mut cell_buf)
+                                    if is_sd {
+                                        encode_ready(mut tx, sess.tx)
+                                        let _ = try send_all_buf(fd, mut tx)
+                                        let lp = s_atomic_load_u64(db.listen_port, .Acquire).to_u16()
+                                        if lp > 0 {
+                                            let waddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: lp }
+                                            if (try std.sys.Net.connect(waddr, .None)) is .Ok(wfd) {
+                                                std.sys.Net.close_quiet(move wfd)
+                                            }
+                                        }
+                                        cleanup_conn_state(db, mut sess, move tcache, move copy_stream)
+                                        return
+                                    }
+                                }
+                            }
+                        }
+                        .Err(e) => {
+                            if sess.tx.active { sess.tx.aborted = true }
+                            encode_error(mut tx, e.code, e.message)
+                        }
+                    }
+                }
+                rx.consume(total)
+                if !in_copy_in {
+                    encode_ready(mut tx, sess.tx)
+                    if (try send_all_buf(fd, mut tx)) is .Err(_) { break }
+                }
+            }
+            'P' => {
+                // Extended Query: Parse
+                let payload = rx.view_range(5, total)
+                let pos: u64 = 0
+                let stmt_name = read_cstr_from(payload, mut pos)
+                let sql_str = read_cstr_from(payload, mut pos)
+                let nparams: u64 = if pos + 2 <= payload.len() {
+                    let np = read_u16_be(payload, pos).to_u64()
+                    pos += 2
+                    np
+                } else { 0 }
+                let poids: Vec<u32> = Vec.with_capacity(nparams)
+                for _ in 0..nparams {
+                    if pos + 4 <= payload.len() {
+                        poids.push(read_u32_be(payload, pos))
+                        pos += 4
+                    }
+                }
+                let pres = try parse_sql(sql_str)
+                match move pres {
+                    .Ok(parsed) => {
+                        let compiled: Option<CachedPlanKind> = if parsed.len() == 1 {
+                            compile_prepared_plan(db, parsed[0])
+                        } else { .None }
+                        let cached_ver = if compiled is .Some(_) {
+                            s_atomic_load_u64(db.tx_mgr.schema_version, .Acquire)
+                        } else { 0 }
+                        stmts_map.insert(move stmt_name, PreparedStmt {
+                            sql: sql_str,
+                            param_oids: poids,
+                            stmts: parsed,
+                            cached_schema_ver: cached_ver,
+                            compiled,
+                        })
+                        encode_parse_complete(mut tx)
+                    }
+                    .Err(e) => {
+                        if sess.tx.active { sess.tx.aborted = true }
+                        encode_error(mut tx, e.code, e.message)
+                        ignore_until_sync = true
+                    }
+                }
+                rx.consume(total)
+            }
+            'B' => {
+                // Extended Query: Bind
+                let payload = rx.view_range(5, total)
+                let pos: u64 = 0
+                let portal_name = read_cstr_from(payload, mut pos)
+                let stmt_name = read_cstr_from(payload, mut pos)
+                let bind_err: Option<PgError> = .None
+                let n_pfmts: u64 = if pos + 2 <= payload.len() {
+                    let n = read_u16_be(payload, pos).to_u64(); pos += 2; n
+                } else {
+                    bind_err = .Some(pg_err("08P01", "insufficient data left in message"))
+                    0
+                }
+                let pfmts: Vec<i16> = Vec.with_capacity(n_pfmts)
+                for _ in 0..n_pfmts {
+                    if pos + 2 > payload.len() {
+                        bind_err = .Some(pg_err("08P01", "insufficient data left in message"))
+                        break
+                    }
+                    let fmt = read_u16_be(payload, pos).to_i16(); pos += 2
+                    if fmt != 0 && fmt != 1 {
+                        bind_err = .Some(pg_err("08P01", "unsupported format code"))
+                    }
+                    pfmts.push(fmt)
+                }
+                let n_pvals: u64 = if pos + 2 <= payload.len() {
+                    let n = read_u16_be(payload, pos).to_u64(); pos += 2; n
+                } else {
+                    bind_err = .Some(pg_err("08P01", "insufficient data left in message"))
+                    0
+                }
+                if n_pfmts > 1 && n_pfmts != n_pvals {
+                    bind_err = .Some(pg_err("08P01", "bind message has incorrect format code count"))
+                }
+                let pvals: Vec<Value> = Vec.with_capacity(n_pvals)
+                for i in 0..n_pvals {
+                    if pos + 4 > payload.len() {
+                        bind_err = .Some(pg_err("08P01", "insufficient data left in message"))
+                        break
+                    }
+                    let plen_i = read_u32_be(payload, pos).to_i32()
+                    pos += 4
+                    if plen_i < -1 {
+                        bind_err = .Some(pg_err("08P01", "invalid parameter length"))
+                        break
+                    }
+                    if plen_i == -1 {
+                        pvals.push(.Null)
+                    } else {
+                        let plen = plen_i.to_u64()
+                        if pos + plen > payload.len() {
+                            bind_err = .Some(pg_err("08P01", "insufficient data left in message"))
+                            break
+                        }
+                        let raw = payload[pos..pos + plen]
+                        pos += plen
+                        let fmt: i16 = if pfmts.len() == 1 { pfmts[0] } else if i < pfmts.len() { pfmts[i] } else { 0 }
+                        let oid: u32 = if stmts_map.get_view(stmt_name) is .Some(ps) && i < ps.param_oids.len() {
+                            ps.param_oids[i]
+                        } else { 0 }
+                        let pv = try decode_wire_param(raw, fmt, oid)
+                        match move pv {
+                            .Ok(v) => pvals.push(move v)
+                            .Err(e) => { bind_err = .Some(move e); break }
+                        }
+                    }
+                }
+                let n_rfmts: u64 = if pos + 2 <= payload.len() {
+                    let n = read_u16_be(payload, pos).to_u64(); pos += 2; n
+                } else {
+                    bind_err = .Some(pg_err("08P01", "insufficient data left in message"))
+                    0
+                }
+                let rfmts: Vec<i16> = Vec.with_capacity(n_rfmts)
+                for _ in 0..n_rfmts {
+                    if pos + 2 > payload.len() {
+                        bind_err = .Some(pg_err("08P01", "insufficient data left in message"))
+                        break
+                    }
+                    let fmt = read_u16_be(payload, pos).to_i16(); pos += 2
+                    if fmt != 0 && fmt != 1 {
+                        bind_err = .Some(pg_err("08P01", "unsupported format code"))
+                    }
+                    rfmts.push(fmt)
+                }
+                if bind_err is .Some(e) {
+                    if sess.tx.active { sess.tx.aborted = true }
+                    encode_error(mut tx, e.code, e.message)
+                    ignore_until_sync = true
+                } else {
+                    if portal_name.len() == 0 {
+                        unnamed_portal.stmt_name = stmt_name
+                        unnamed_portal.params = pvals
+                        unnamed_portal.result_formats = rfmts
+                        has_unnamed_portal = true
+                    } else {
+                        portals.insert(move portal_name, PortalState { stmt_name, params: pvals, result_formats: rfmts })
+                    }
+                    encode_bind_complete(mut tx)
+                }
+                rx.consume(total)
+            }
+            'D' => {
+                // Extended Query: Describe ('S' statement or 'P' portal)
+                let payload = rx.view_range(5, total)
+                if payload.len() < 1 {
+                    encode_error(mut tx, "08P01", "malformed Describe message")
+                    ignore_until_sync = true
+                } else {
+                    let kind = payload[0]
+                    let pos: u64 = 1
+                    let name = read_cstr_from(payload, mut pos)
+                    if kind == 'S' {
+                        if stmts_map.get_view(name) is .Some(ps) {
+                            encode_describe_stmt(mut tx, ps, no_fmts)
+                        } else {
+                            encode_error(mut tx, "26000", "prepared statement does not exist")
+                            ignore_until_sync = true
+                        }
+                    } else if kind == 'P' {
+                        if name.len() == 0 {
+                            if has_unnamed_portal && stmts_map.get_view(unnamed_portal.stmt_name) is .Some(ps) {
+                                encode_describe_portal(mut tx, ps, unnamed_portal.result_formats.view_of())
+                            } else {
+                                encode_error(mut tx, "34000", "portal does not exist")
+                                ignore_until_sync = true
+                            }
+                        } else if portals.get_view(name) is .Some(portal) && stmts_map.get_view(portal.stmt_name) is .Some(ps) {
+                            encode_describe_portal(mut tx, ps, portal.result_formats.view_of())
+                        } else {
+                            encode_error(mut tx, "34000", "portal does not exist")
+                            ignore_until_sync = true
+                        }
+                    } else {
+                        encode_error(mut tx, "08P01", "invalid Describe target")
+                        ignore_until_sync = true
+                    }
+                }
+                rx.consume(total)
+            }
+            'E' => {
+                // Extended Query: Execute
+                let payload = rx.view_range(5, total)
+                let pos: u64 = 0
+                let portal_name = read_cstr_from(payload, mut pos)
+                let max_rows: u64 = if pos + 4 <= payload.len() { read_u32_be(payload, pos).to_u64() } else { 0 }
+                let pt_ok = if portal_name.len() == 0 { has_unnamed_portal } else { portals.contains(portal_name) }
+                if pt_ok {
+                    let pt_stmt = if portal_name.len() == 0 { unnamed_portal.stmt_name } else {
+                        if portals.get_view(portal_name) is .Some(pv) { pv.stmt_name } else { "" }
+                    }
+                    let pt_params = if portal_name.len() == 0 { unnamed_portal.params.view_of() } else {
+                        if portals.get_view(portal_name) is .Some(pv) { pv.params.view_of() } else { no_params }
+                    }
+                    let pt_fmts = if portal_name.len() == 0 { unnamed_portal.result_formats.view_of() } else {
+                        if portals.get_view(portal_name) is .Some(pv) { pv.result_formats.view_of() } else { no_fmts }
+                    }
+                    if stmts_map.get_view(pt_stmt) is .Some(ps) {
+                        if ps.stmts.len() == 0 {
+                            encode_empty_query(mut tx)
+                        } else {
+                            let cur_schema_ver = s_atomic_load_u64(db.tx_mgr.schema_version, .Acquire)
+                            let wire_done = false
+                            if ps.cached_schema_ver == cur_schema_ver {
+                                if ps.compiled is .Some(plan) && !sess.tx.aborted {
+                                    wire_done = exec_prepared_wire(db, mut sess, mut tcache, plan, ps.cached_schema_ver, pt_params, mut tx, pt_fmts, false) catch { PgError { .. } => false }
+                                }
+                            } else if ps.stmts.len() == 1 {
+                                if compile_prepared_plan(db, ps.stmts[0]) is .Some(plan) && !sess.tx.aborted {
+                                    wire_done = exec_prepared_wire(db, mut sess, mut tcache, plan, cur_schema_ver, pt_params, mut tx, pt_fmts, false) catch { PgError { .. } => false }
+                                }
+                            }
+                            if !wire_done {
+                                if ps.stmts.len() == 1 && !sess.tx.aborted && ps.stmts[0] is .Commit {
+                                    let cr = try commit_tx_cached(db, mut sess, mut tcache)
+                                    match cr {
+                                        .Ok(()) => encode_command_complete(mut tx, "COMMIT")
+                                        .Err(e) => {
+                                            if sess.tx.active { sess.tx.aborted = true }
+                                            encode_error(mut tx, e.code, e.message)
+                                            ignore_until_sync = true
+                                        }
+                                    }
+                                } else {
+                                    let eres = try exec_stmts_prepared(db, mut sess, ps.stmts.view_of(), pt_params)
+                                    match move eres {
+                                        .Ok(results) => {
+                                            for r in results {
+                                                encode_query_result_ex(mut tx, r, pt_fmts, mut cell_buf, false)
+                                            }
+                                        }
+                                        .Err(e) => {
+                                            if sess.tx.active { sess.tx.aborted = true }
+                                            encode_error(mut tx, e.code, e.message)
+                                            ignore_until_sync = true
+                                        }
+                                    }
+                                }
+                            }
+                            if max_rows > 0 { encode_portal_suspended(mut tx) }
+                        }
+                    } else {
+                        encode_error(mut tx, "26000", "prepared statement does not exist")
+                        ignore_until_sync = true
+                    }
+                } else {
+                    encode_error(mut tx, "34000", "portal does not exist")
+                    ignore_until_sync = true
+                }
+                rx.consume(total)
+            }
+            'C' => {
+                // Extended Query: Close
+                let payload = rx.view_range(5, total)
+                if payload.len() >= 1 {
+                    let kind = payload[0]
+                    let pos: u64 = 1
+                    let name = read_cstr_from(payload, mut pos)
+                    if kind == 'S' { let _ = stmts_map.remove(name) }
+                    else if name.len() == 0 { has_unnamed_portal = false }
+                    else { let _ = portals.remove(name) }
+                }
+                encode_close_complete(mut tx)
+                rx.consume(total)
+            }
+            'H' => {
+                // Flush
+                rx.consume(total)
+                if (try send_all_buf(fd, mut tx)) is .Err(_) { break }
+            }
+            'S' => {
+                // Sync
+                rx.consume(total)
+                ignore_until_sync = false
+                encode_ready(mut tx, sess.tx)
+                if (try send_all_buf(fd, mut tx)) is .Err(_) { break }
+            }
+            _ => {
+                rx.consume(total)
+                encode_error(mut tx, "08P01", "unsupported frontend message")
+                ignore_until_sync = true
+                if (try send_all_buf(fd, mut tx)) is .Err(_) { break }
+            }
+        }
+    }
+    if sess.tx.active {
+        rollback_tx(db, mut sess, 0)
+    }
+    cleanup_conn_state(db, mut sess, move tcache, move copy_stream)
+}
+
+priv fn decode_wire_param(raw: [u8], fmt: i16, oid: u32) -> Value fails { PgError } {
+    if fmt == 1 {
+        if (oid == 23 || oid == 1082) && raw.len() == 4 {
+            return .Int(read_u32_be(raw, 0).to_i32().to_i64())
+        }
+        if oid == 21 && raw.len() == 2 {
+            return .Int(read_u16_be(raw, 0).to_i16().to_i64())
+        }
+        if (oid == 20 || oid == 1114 || oid == 1184) && raw.len() == 8 {
+            let hi = read_u32_be(raw, 0).to_u64()
+            let lo = read_u32_be(raw, 4).to_u64()
+            return .Int(((hi << 32) | lo).to_i64())
+        }
+        if oid == 16 && raw.len() == 1 {
+            return .Bool(raw[0] != 0)
+        }
+        if oid == 701 && raw.len() == 8 {
+            let hi = read_u32_be(raw, 0).to_u64()
+            let lo = read_u32_be(raw, 4).to_u64()
+            return .Float(std.f64.from_bits((hi << 32) | lo))
+        }
+        let buf = std.bytes.Bytes.with_capacity(raw.len())
+        buf.push_bytes(raw)
+        return .Bytes(std.bytes.Bytes.into_vec(move buf))
+    }
+    // Text format parameter
+    if oid == 20 || oid == 21 || oid == 23 {
+        if parse_i64_slice(raw) is .Some(n) { return .Int(n) }
+    }
+    if oid == 700 || oid == 701 {
+        let s = std.text.from_utf8_slice(raw) catch { _ => fail pg_err("22021", "bad utf8") }
+        if (try std.num.parse_f64(s)) is .Ok(f) { return .Float(f) }
+    }
+    // Auto-detect integer for untyped extended-query parameters (oid == 0, e.g. pgbench -M extended)
+    if oid == 0 {
+        if parse_i64_slice(raw) is .Some(n) { return .Int(n) }
+    }
+    let s = std.text.from_utf8_slice(raw) catch { _ => fail pg_err("22021", "bad utf8 in param") }
+    .Text(move s)
+}
+
+/// Start a multi-threaded PostgreSQL v3 TCP server accepting concurrent clients via PoolTasks.
+pub fn serve_tcp(
+    db: Database,
+    host: str,
+    port: u16,
+    default_sync: bool,
+) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let ip = parse_ipv4(host)
+    let addr = std.sys.SocketAddr.V4 { ip, port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024 }
+    let listener = std.sys.Net.listen(addr, opts)?
+    let actual_port = std.sys.Net.local_port(listener) ?? port
+    s_atomic_store_u64(db.listen_port, actual_port.to_u64(), .Release)
+    std.sys.Stdio.eprintln("bloodpg 0.1.0 listening on $host:$actual_port (PostgreSQL 17.2 wire v3, sync=${default_sync})")
+    let pid_counter = Shared.new_atomic(1000i32)
+    let worker_count: u64 = 64
+    let accept_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(256)
+    let db_ch: std.sync.Channel<Database> = std.sync.Channel.new(worker_count)
+    for _ in 0..worker_count {
+        match move db_ch.try_send(db.share()) {
+            .Ok(()) => ()
+            .Err(.Closed { item }) => Database.release(move item)
+            .Err(.Full { item }) => Database.release(move item)
+        }
+    }
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..worker_count {
+            tasks.push_linear(fork {
+                let db_res = try db_ch.recv()
+                match move db_res {
+                    .Ok(db_w) => {
+                        loop {
+                            let fd_res = try accept_ch.recv()
+                            let .Ok(client_fd) = fd_res else {
+                                break
+                            }
+                            let pid = Shared.with(pid_counter) { a => a.fetch_add(1, .Relaxed) }
+                            handle_connection(db_w, client_fd, pid, default_sync)
+                            std.sys.Net.close_quiet(move client_fd)
+                        }
+                        Database.release(move db_w)
+                    }
+                    .Err(_) => ()
+                }
+            })
+        }
+        loop {
+            let acc_res = try std.sys.Net.accept(listener)
+            let .Ok(client_fd) = acc_res else {
+                break
+            }
+            if s_atomic_load_u64(db.shutdown_flag, .Acquire) != 0 {
+                std.sys.Net.close_quiet(move client_fd)
+                break
+            }
+            match move accept_ch.send(move client_fd) {
+                .Ok(()) => ()
+                .Err(.Closed { item }) => {
+                    std.sys.Net.close_quiet(move item)
+                    break
+                }
+                .Err(.Full { item }) => {
+                    std.sys.Net.close_quiet(move item)
+                }
+            }
+        }
+        accept_ch.close()
+        db_ch.close()
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+    std.sync.Channel.close_drain(move accept_ch) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sync.Channel.close_drain(move db_ch) { move d => Database.release(move d) }
+    Shared.release_atomic(move pid_counter)
+    std.sys.Net.close_quiet(move listener)
+}
+
+pub fn parse_ipv4(s: str) -> std.sys.Ipv4Addr {
+    let parts = s.split(".")
+    if parts.len() == 4 {
+        let a = std.num.parse_u64(parts[0]) ?? 127
+        let b = std.num.parse_u64(parts[1]) ?? 0
+        let c = std.num.parse_u64(parts[2]) ?? 0
+        let d = std.num.parse_u64(parts[3]) ?? 1
+        let raw = (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+        return std.sys.Ipv4Addr { addr: raw }
+    }
+    std.sys.Ipv4Addr { addr: 0x7f00_0001 }
+}

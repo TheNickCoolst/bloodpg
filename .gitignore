@@ -1,0 +1,7 @@
+bench/ref-pg/
+bench/data/
+bloodpg
+*.db
+.blood/
+*.profdata
+*.profraw

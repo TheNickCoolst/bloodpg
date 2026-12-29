@@ -1,0 +1,134 @@
+namespace bloodpg
+
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Concat
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Neg
+    Not
+}
+
+pub enum Expr {
+    Lit(Value)
+    Param(u64)
+    Default
+    Col { table: Option<str>, name: str }
+    Star
+    Bin { op: BinOp, left: Box<Expr>, right: Box<Expr> }
+    Unary { op: UnaryOp, expr: Box<Expr> }
+    IsNull { expr: Box<Expr>, negated: bool }
+    Between { expr: Box<Expr>, lo: Box<Expr>, hi: Box<Expr>, negated: bool }
+    InList { expr: Box<Expr>, items: Vec<Expr>, negated: bool }
+    InSubquery { expr: Box<Expr>, query: Box<SelectStmt>, negated: bool }
+    Like { expr: Box<Expr>, pat: Box<Expr>, ci: bool, negated: bool }
+    Cast { expr: Box<Expr>, ty: TypeId }
+    Case { operand: Option<Box<Expr>>, whens: Vec<(Expr, Expr)>, else_expr: Option<Box<Expr>> }
+    Call { name: str, args: Vec<Expr>, distinct: bool, star_arg: bool }
+    ScalarSubquery(Box<SelectStmt>)
+}
+
+pub enum SelectItem {
+    Star
+    TableStar(str)
+    Expr { expr: Expr, alias: Option<str> }
+}
+
+@derive(Copy, Eq, Show)
+pub enum JoinKind {
+    Inner
+    Left
+    Right
+    Cross
+}
+
+pub enum TableRef {
+    Name { name: str, alias: Option<str> }
+    Subquery { query: Box<SelectStmt>, alias: str }
+}
+
+pub struct JoinClause {
+    pub kind: JoinKind
+    pub right: TableRef
+    pub on: Option<Expr>
+}
+
+pub struct OrderItem {
+    pub expr: Expr
+    pub desc: bool = false
+    pub nulls_first: Option<bool> = .None
+}
+
+pub struct CteItem {
+    pub name: str
+    pub query: SelectStmt
+}
+
+pub struct SelectStmt {
+    pub ctes: Vec<CteItem> = []
+    pub distinct: bool = false
+    pub items: Vec<SelectItem> = []
+    pub from: Option<TableRef> = .None
+    pub joins: Vec<JoinClause> = []
+    pub where_expr: Option<Expr> = .None
+    pub group_by: Vec<Expr> = []
+    pub having: Option<Expr> = .None
+    pub order_by: Vec<OrderItem> = []
+    pub limit: Option<Expr> = .None
+    pub offset: Option<Expr> = .None
+    pub union_next: Option<Box<SelectStmt>> = .None
+    pub union_all: bool = false
+}
+
+pub enum OnConflict {
+    None
+    DoNothing
+    DoUpdate { target_col: Option<str>, sets: Vec<(str, Expr)> }
+}
+
+pub enum Stmt {
+    Select(SelectStmt)
+    CreateTable { name: str, if_not_exists: bool, is_temp: bool, cols: Vec<ColDef> }
+    DropTable { names: Vec<str>, if_exists: bool }
+    TruncateTable { names: Vec<str> }
+    AlterAddColumn { table: str, col: ColDef }
+    AlterAddPrimaryKey { table: str, col_name: str }
+    CreateIndex { name: str, if_not_exists: bool, unique: bool, table: str, col_name: str, kind: IndexKind }
+    DropIndex { name: str, if_exists: bool }
+    Insert { table: str, cols: Option<Vec<str>>, values: Vec<Vec<Expr>>, on_conflict: OnConflict, returning: Vec<SelectItem> }
+    Update { table: str, sets: Vec<(str, Expr)>, where_expr: Option<Expr>, returning: Vec<SelectItem> }
+    Delete { table: str, where_expr: Option<Expr>, returning: Vec<SelectItem> }
+    CopyFrom { table: str, cols: Option<Vec<str>>, from_stdin: bool, path: Option<str>, delimiter: u8 }
+    CopyTo { table: str, cols: Option<Vec<str>>, to_stdout: bool, path: Option<str>, delimiter: u8 }
+    Begin { isolation: Option<IsolationLevel> }
+    Commit
+    Rollback
+    Savepoint(str)
+    RollbackTo(str)
+    ReleaseSavepoint(str)
+    Set { name: str, value: str }
+    Show(str)
+    Reset(str)
+    Vacuum { table: Option<str> }
+    Checkpoint
+    Explain { analyze: bool, inner: Box<Stmt> }
+    Analyze
+    Discard
+    Shutdown
+    Empty
+}

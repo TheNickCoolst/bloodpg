@@ -1,0 +1,417 @@
+namespace bloodpg
+
+@derive(Copy, Eq, Show)
+pub enum TokKind {
+    Ident
+    QuotedIdent
+    IntLit
+    FloatLit
+    StrLit
+    Param
+    LParen
+    RParen
+    Comma
+    Dot
+    Semi
+    Star
+    Plus
+    Minus
+    Slash
+    Percent
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    ColonColon
+    Concat
+    Eof
+}
+
+@derive(Copy)
+pub struct Token {
+    pub kind: TokKind
+    pub start: u64
+    pub end: u64
+    pub int_val: i64 = 0
+}
+
+/// Fast zero-copy SQL lexer: tokens store byte offsets into the source slice!
+pub fn lex_sql(src: [u8]) -> Vec<Token> fails { PgError } {
+    let tokens: Vec<Token> = Vec.with_capacity(src.len() / 4 + 4)
+    let i: u64 = 0
+    let n = src.len()
+    while i < n {
+        let c = src[i]
+        // Fast whitespace skip
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            i += 1
+            continue
+        }
+        // Line comment --
+        if c == '-' && i + 1 < n && src[i + 1] == '-' {
+            i += 2
+            while i < n && src[i] != '\n' { i += 1 }
+            continue
+        }
+        // Block comment /* ... */
+        if c == '/' && i + 1 < n && src[i + 1] == '*' {
+            i += 2
+            while i + 1 < n && !(src[i] == '*' && src[i + 1] == '/') { i += 1 }
+            if i + 1 >= n { fail pg_err("42601", "unterminated /* comment") }
+            i += 2
+            continue
+        }
+        // Identifier or keyword
+        if is_ident_start(c) {
+            let start = i
+            i += 1
+            while i < n && is_ident_cont(src[i]) { i += 1 }
+            tokens.push(Token { kind: .Ident, start, end: i })
+            continue
+        }
+        // Double-quoted identifier
+        if c == '"' {
+            let start = i + 1
+            i += 1
+            while i < n {
+                if src[i] == '"' {
+                    if i + 1 < n && src[i + 1] == '"' {
+                        i += 2
+                        continue
+                    }
+                    break
+                }
+                i += 1
+            }
+            if i >= n { fail pg_err("42601", "unterminated quoted identifier") }
+            tokens.push(Token { kind: .QuotedIdent, start, end: i })
+            i += 1
+            continue
+        }
+        // Single-quoted string literal (handles '' escapes)
+        if c == '\'' {
+            let start = i + 1
+            i += 1
+            while i < n {
+                if src[i] == '\'' {
+                    if i + 1 < n && src[i + 1] == '\'' {
+                        i += 2
+                        continue
+                    }
+                    break
+                }
+                i += 1
+            }
+            if i >= n { fail pg_err("42601", "unterminated string literal") }
+            tokens.push(Token { kind: .StrLit, start, end: i })
+            i += 1
+            continue
+        }
+        // E'...' escaped string literal
+        if (c == 'E' || c == 'e') && i + 1 < n && src[i + 1] == '\'' {
+            let start = i + 2
+            i += 2
+            while i < n {
+                if src[i] == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if src[i] == '\'' {
+                    if i + 1 < n && src[i + 1] == '\'' {
+                        i += 2
+                        continue
+                    }
+                    break
+                }
+                i += 1
+            }
+            if i >= n { fail pg_err("42601", "unterminated string literal") }
+            tokens.push(Token { kind: .StrLit, start, end: i })
+            i += 1
+            continue
+        }
+        // Numeric literal
+        if c >= '0' && c <= '9' {
+            let start = i
+            let is_float = false
+            let acc: i64 = (c - '0').to_i64()
+            let overflow = false
+            i += 1
+            while i < n && src[i] >= '0' && src[i] <= '9' {
+                let d = (src[i] - '0').to_i64()
+                if acc > (std.i64.MAX - d) / 10 {
+                    overflow = true
+                } else {
+                    acc = acc * 10 + d
+                }
+                i += 1
+            }
+            if i < n && src[i] == '.' && i + 1 < n && src[i + 1] >= '0' && src[i + 1] <= '9' {
+                is_float = true
+                i += 1
+                while i < n && src[i] >= '0' && src[i] <= '9' { i += 1 }
+            }
+            if i < n && (src[i] == 'e' || src[i] == 'E') {
+                is_float = true
+                i += 1
+                if i < n && (src[i] == '+' || src[i] == '-') { i += 1 }
+                while i < n && src[i] >= '0' && src[i] <= '9' { i += 1 }
+            }
+            if is_float || overflow {
+                tokens.push(Token { kind: .FloatLit, start, end: i })
+            } else {
+                tokens.push(Token { kind: .IntLit, start, end: i, int_val: acc })
+            }
+            continue
+        }
+        // Positional parameter $1, $2, ...
+        if c == '$' && i + 1 < n && src[i + 1] >= '0' && src[i + 1] <= '9' {
+            let start = i
+            i += 1
+            let num: i64 = 0
+            while i < n && src[i] >= '0' && src[i] <= '9' {
+                num = num * 10 + (src[i] - '0').to_i64()
+                i += 1
+            }
+            tokens.push(Token { kind: .Param, start, end: i, int_val: num })
+            continue
+        }
+        // Punctuation & operators
+        match c {
+            '(' => { tokens.push(Token { kind: .LParen, start: i, end: i + 1 }); i += 1 }
+            ')' => { tokens.push(Token { kind: .RParen, start: i, end: i + 1 }); i += 1 }
+            ',' => { tokens.push(Token { kind: .Comma, start: i, end: i + 1 }); i += 1 }
+            '.' => { tokens.push(Token { kind: .Dot, start: i, end: i + 1 }); i += 1 }
+            ';' => { tokens.push(Token { kind: .Semi, start: i, end: i + 1 }); i += 1 }
+            '*' => { tokens.push(Token { kind: .Star, start: i, end: i + 1 }); i += 1 }
+            '+' => { tokens.push(Token { kind: .Plus, start: i, end: i + 1 }); i += 1 }
+            '-' => { tokens.push(Token { kind: .Minus, start: i, end: i + 1 }); i += 1 }
+            '/' => { tokens.push(Token { kind: .Slash, start: i, end: i + 1 }); i += 1 }
+            '%' => { tokens.push(Token { kind: .Percent, start: i, end: i + 1 }); i += 1 }
+            '=' => { tokens.push(Token { kind: .Eq, start: i, end: i + 1 }); i += 1 }
+            '<' => {
+                if i + 1 < n && src[i + 1] == '=' {
+                    tokens.push(Token { kind: .Le, start: i, end: i + 2 }); i += 2
+                } else if i + 1 < n && src[i + 1] == '>' {
+                    tokens.push(Token { kind: .Ne, start: i, end: i + 2 }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Lt, start: i, end: i + 1 }); i += 1
+                }
+            }
+            '>' => {
+                if i + 1 < n && src[i + 1] == '=' {
+                    tokens.push(Token { kind: .Ge, start: i, end: i + 2 }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Gt, start: i, end: i + 1 }); i += 1
+                }
+            }
+            '!' => {
+                if i + 1 < n && src[i + 1] == '=' {
+                    tokens.push(Token { kind: .Ne, start: i, end: i + 2 }); i += 2
+                } else {
+                    fail pg_err("42601", "unexpected character '!'")
+                }
+            }
+            ':' => {
+                if i + 1 < n && src[i + 1] == ':' {
+                    tokens.push(Token { kind: .ColonColon, start: i, end: i + 2 }); i += 2
+                } else {
+                    fail pg_err("42601", "unexpected character ':'")
+                }
+            }
+            '|' => {
+                if i + 1 < n && src[i + 1] == '|' {
+                    tokens.push(Token { kind: .Concat, start: i, end: i + 2 }); i += 2
+                } else {
+                    fail pg_err("42601", "unexpected character '|'")
+                }
+            }
+            _ => fail pg_err("42601", "unexpected character in SQL input")
+        }
+    }
+    tokens.push(Token { kind: .Eof, start: n, end: n })
+    tokens
+}
+
+@inline
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+@inline
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9') || c == '$'
+}
+
+/// Unescape a single-quoted SQL string literal slice (`''` -> `'`).
+pub fn unescape_sql_str(raw: [u8]) -> str fails { PgError } {
+    let has_quote = false
+    for b in raw {
+        if b == '\'' {
+            has_quote = true
+            break
+        }
+    }
+    if !has_quote {
+        return std.text.from_utf8_slice(raw) catch {
+            _ => fail pg_err("22021", "invalid byte sequence for encoding UTF8")
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        out.push_byte(raw[i])
+        if raw[i] == '\'' && i + 1 < raw.len() && raw[i + 1] == '\'' {
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    out.to_str() catch {
+        _ => fail pg_err("22021", "invalid byte sequence for encoding UTF8")
+    }
+}
+
+/// Normalize SQL by replacing standalone integer & string literals with typed placeholders.
+/// Integer literals use `\x01` and string literals use `\x02` so their cache keys cannot collide,
+/// while their Values are collected into `params`. Returns false if the query contains DDL or
+/// constructs that shouldn't be template-cached (e.g. mixed comments or $N params).
+pub fn parameterize_sql_template(src: [u8], mut template: std.bytes.Bytes, mut params: Vec<Value>) -> bool {
+    template.clear()
+    params.clear()
+    let i: u64 = 0
+    let n = src.len()
+    let allow_unary_minus = true
+    // Fast skip leading whitespace
+    while i < n && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') { i += 1 }
+    if i >= n { return false }
+    // Only parameterize SELECT, UPDATE, DELETE, INSERT statements
+    let first = src[i]
+    let fc = if first >= 'a' && first <= 'z' { first - 32 } else { first }
+    if fc != 'S' && fc != 'U' && fc != 'D' && fc != 'I' { return false }
+    while i < n {
+        let c = src[i]
+        // Bail on $N params or comments
+        if c == '$' { return false }
+        if c == '-' && i + 1 < n && src[i + 1] == '-' { return false }
+        if c == '/' && i + 1 < n && src[i + 1] == '*' { return false }
+        // Don't parameterize identifiers (skip whole ident including trailing digits like col1!)
+        if is_ident_start(c) {
+            let start = i
+            i += 1
+            while i < n && is_ident_cont(src[i]) { i += 1 }
+            // Preserve ASCII-lowercase normalized keyword/ident bytes
+            for j in start..i {
+                let b = src[j]
+                template.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+            }
+            allow_unary_minus = false
+            continue
+        }
+        // Quoted identifier: preserve verbatim
+        if c == '"' {
+            let start = i
+            i += 1
+            while i < n {
+                if src[i] == '"' {
+                    i += 1
+                    if i < n && src[i] == '"' { i += 1; continue }
+                    break
+                }
+                i += 1
+            }
+            template.push_bytes(src[start..i])
+            allow_unary_minus = false
+            continue
+        }
+        // String literal -> placeholder
+        if c == '\'' {
+            let start = i + 1
+            i += 1
+            while i < n {
+                if src[i] == '\'' {
+                    if i + 1 < n && src[i + 1] == '\'' { i += 2; continue }
+                    break
+                }
+                i += 1
+            }
+            if i >= n { return false }
+            let s = unescape_sql_str(src[start..i]) catch { _ => return false }
+            params.push(.Text(move s))
+            // Keep text literals distinct from integer literals in the cache key.
+            template.push_byte(2)
+            allow_unary_minus = false
+            i += 1
+            continue
+        }
+        // Signed negative integer literal when `-` is in unary position (e.g. `bal + -30`, `= -5`, `(-7)`)
+        if c == '-' && allow_unary_minus {
+            if i + 1 < n && src[i + 1] >= '0' && src[i + 1] <= '9' {
+                i += 1
+                // Accumulate negatively so -9223372036854775808 remains representable.
+                let acc: i64 = 0
+                let min_prefix: i64 = -922337203685477580
+                let ok = true
+                while i < n && src[i] >= '0' && src[i] <= '9' {
+                    let d = (src[i] - '0').to_i64()
+                    if acc < min_prefix || (acc == min_prefix && d > 8) {
+                        ok = false
+                    } else {
+                        acc = acc * 10 - d
+                    }
+                    i += 1
+                }
+                if i < n && (src[i] == '.' || src[i] == 'e' || src[i] == 'E') { return false }
+                if !ok { return false }
+                params.push(.Int(acc))
+                template.push_byte(1)
+                allow_unary_minus = false
+                continue
+            }
+            // Bail on unusual unary minus forms (e.g. `- 30`, `-col`, `-(expr)`) so cache stays 100% sound
+            return false
+        }
+        // Integer literal -> placeholder (skip floats so precision/types stay exact)
+        if c >= '0' && c <= '9' {
+            let acc: i64 = (c - '0').to_i64()
+            let ok = true
+            i += 1
+            while i < n && src[i] >= '0' && src[i] <= '9' {
+                let d = (src[i] - '0').to_i64()
+                if acc > (std.i64.MAX - d) / 10 { ok = false } else { acc = acc * 10 + d }
+                i += 1
+            }
+            if i < n && (src[i] == '.' || src[i] == 'e' || src[i] == 'E') { return false }
+            if !ok { return false }
+            params.push(.Int(acc))
+            template.push_byte(1)
+            allow_unary_minus = false
+            continue
+        }
+        // Collapse runs of whitespace to single space
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if template.len() > 0 && template.view_of()[template.len() - 1] != ' ' {
+                template.push_byte(' ')
+            }
+            i += 1
+            continue
+        }
+        // Skip one trailing semicolon, but reject another statement immediately.
+        if c == ';' {
+            i += 1
+            while i < n && (src[i] == ' ' || src[i] == '\t' || src[i] == '\n' || src[i] == '\r') { i += 1 }
+            if i < n { return false }
+            continue
+        }
+        allow_unary_minus = c == '(' || c == ',' || c == '=' || c == '+' || c == '-' || c == '*' || c == '/' || c == '<' || c == '>' || c == '!' || c == '%'
+        template.push_byte(c)
+        i += 1
+    }
+    // Trim trailing space
+    if template.len() > 0 && template.view_of()[template.len() - 1] == ' ' {
+        template.truncate(template.len() - 1)
+    }
+    template.len() > 0
+}

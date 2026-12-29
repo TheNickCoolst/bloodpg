@@ -1,0 +1,605 @@
+namespace bloodpg
+
+/// PostgreSQL-compatible column type identifiers.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TypeId {
+    Bool
+    Int2
+    Int4
+    Int8
+    Float4
+    Float8
+    Text
+    Bytea
+    Date
+    Timestamp
+    Numeric
+}
+
+/// PostgreSQL OIDs matching real pg_type entries.
+pub fn TypeId.oid(t: TypeId) -> u32 {
+    match t {
+        .Bool => 16
+        .Bytea => 17
+        .Int8 => 20
+        .Int2 => 21
+        .Int4 => 23
+        .Text => 25
+        .Float4 => 700
+        .Float8 => 701
+        .Date => 1082
+        .Timestamp => 1114
+        .Numeric => 1700
+    }
+}
+
+/// PostgreSQL typlen (-1 for varlena).
+pub fn TypeId.typlen(t: TypeId) -> i16 {
+    match t {
+        .Bool => 1
+        .Int2 => 2
+        .Int4 => 4
+        .Int8 => 8
+        .Float4 => 4
+        .Float8 => 8
+        .Date => 4
+        .Timestamp => 8
+        .Text => -1
+        .Bytea => -1
+        .Numeric => -1
+    }
+}
+
+pub fn TypeId.name(t: TypeId) -> str {
+    match t {
+        .Bool => "bool"
+        .Int2 => "int2"
+        .Int4 => "int4"
+        .Int8 => "int8"
+        .Float4 => "float4"
+        .Float8 => "float8"
+        .Text => "text"
+        .Bytea => "bytea"
+        .Date => "date"
+        .Timestamp => "timestamp"
+        .Numeric => "numeric"
+    }
+}
+
+pub fn TypeId.tag(t: TypeId) -> u8 {
+    match t {
+        .Bool => 1
+        .Int2 => 2
+        .Int4 => 3
+        .Int8 => 4
+        .Float4 => 5
+        .Float8 => 6
+        .Text => 7
+        .Bytea => 8
+        .Date => 9
+        .Timestamp => 10
+        .Numeric => 11
+    }
+}
+
+pub fn type_from_tag(tag: u8) -> Option<TypeId> {
+    match tag {
+        1 => .Some(.Bool)
+        2 => .Some(.Int2)
+        3 => .Some(.Int4)
+        4 => .Some(.Int8)
+        5 => .Some(.Float4)
+        6 => .Some(.Float8)
+        7 => .Some(.Text)
+        8 => .Some(.Bytea)
+        9 => .Some(.Date)
+        10 => .Some(.Timestamp)
+        11 => .Some(.Numeric)
+        _ => .None
+    }
+}
+
+pub fn type_from_oid(oid: u32) -> TypeId {
+    match oid {
+        16 => .Bool
+        17 => .Bytea
+        20 => .Int8
+        21 => .Int2
+        23 => .Int4
+        25 | 1042 | 1043 | 19 => .Text
+        700 => .Float4
+        701 => .Float8
+        1082 => .Date
+        1114 | 1184 => .Timestamp
+        1700 => .Numeric
+        _ => .Text
+    }
+}
+
+/// Scalar database value. Numeric stores a scaled i64 (default scale 2 or col scale).
+@derive(Show)
+pub enum Value {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Bytes(Vec<u8>)
+}
+
+pub fn Value.is_null(v: Value) -> bool {
+    v is .Null
+}
+
+pub fn Value.as_i64(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        .Float(f) => .Some(f.to_i64())
+        .Bool(b) => if b { .Some(1) } else { .Some(0) }
+        .Text(s) => (try std.num.parse_i64(s.trim())).ok()
+        _ => .None
+    }
+}
+
+pub fn Value.as_f64(v: Value) -> Option<f64> {
+    match v {
+        .Float(f) => .Some(f)
+        .Int(n) => .Some(n.to_f64())
+        .Text(s) => (try std.num.parse_f64(s.trim())).ok()
+        _ => .None
+    }
+}
+
+pub fn Value.as_bool(v: Value) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b)
+        .Int(n) => .Some(n != 0)
+        .Text(s) => {
+            let t = s.trim()
+            if ascii_eq_ci(t, "true") || t == "t" || t == "1" || ascii_eq_ci(t, "yes") || ascii_eq_ci(t, "on") {
+                .Some(true)
+            } else if ascii_eq_ci(t, "false") || t == "f" || t == "0" || ascii_eq_ci(t, "no") || ascii_eq_ci(t, "off") {
+                .Some(false)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn Value.to_owned_str(v: Value) -> str {
+    match v {
+        .Null => ""
+        .Bool(b) => if b { "t" } else { "f" }
+        .Int(n) => {
+            let b = std.bytes.Bytes.with_capacity(24)
+            push_i64_fast(mut b, n)
+            b.to_str() ?? ""
+        }
+        .Float(f) => std.text.show(f)
+        .Text(s) => s.clone()
+        .Bytes(raw) => {
+            let b = std.bytes.Bytes.with_capacity(raw.len() * 2 + 2)
+            b.push_str("\\x")
+            push_hex_lower(mut b, raw.view_of())
+            b.to_str() ?? "\\x"
+        }
+    }
+}
+
+pub fn Value.eq_val(a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false }
+        .Int(x) => match b {
+            .Int(y) => x == y
+            .Float(y) => x.to_f64() == y
+            _ => false
+        }
+        .Float(x) => match b {
+            .Float(y) => x == y
+            .Int(y) => x == y.to_f64()
+            _ => false
+        }
+        .Text(x) => match b { .Text(y) => x == y, _ => false }
+        .Bytes(x) => match b { .Bytes(y) => x.view_of() == y.view_of(), _ => false }
+    }
+}
+
+/// Three-valued SQL comparison; returns None if either operand is NULL.
+pub fn value_cmp_sql(a: Value, b: Value) -> Option<Ordering> {
+    match a {
+        .Null => .None
+        .Bool(x) => match b {
+            .Null => .None
+            .Bool(y) => .Some(x.cmp(y))
+            _ => .None
+        }
+        .Int(x) => match b {
+            .Null => .None
+            .Int(y) => .Some(x.cmp(y))
+            .Float(y) => .Some(f64_cmp(x.to_f64(), y))
+            _ => .None
+        }
+        .Float(x) => match b {
+            .Null => .None
+            .Float(y) => .Some(f64_cmp(x, y))
+            .Int(y) => .Some(f64_cmp(x, y.to_f64()))
+            _ => .None
+        }
+        .Text(x) => match b {
+            .Null => .None
+            .Text(y) => .Some(std.bytes.cmp(x, y))
+            _ => .None
+        }
+        .Bytes(x) => match b {
+            .Null => .None
+            .Bytes(y) => .Some(std.bytes.cmp(x.view_of(), y.view_of()))
+            _ => .None
+        }
+    }
+}
+
+pub fn f64_cmp(a: f64, b: f64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Sort ordering treating NULLs last (PostgreSQL ASC default) or first.
+pub fn value_cmp_sort(a: Value, b: Value, nulls_first: bool) -> Ordering {
+    let a_null = a is .Null
+    let b_null = b is .Null
+    if a_null && b_null { return .Equal }
+    if a_null { return if nulls_first { .Less } else { .Greater } }
+    if b_null { return if nulls_first { .Greater } else { .Less } }
+    value_cmp_sql(a, b) ?? .Equal
+}
+
+pub fn hash_value(v: Value) -> u64 {
+    match v {
+        .Null => 0x9e3779b97f4a7c15
+        .Bool(b) => if b { 0x100000001b3 } else { 0x200000001b3 }
+        .Int(n) => hash_i64(n)
+        .Float(f) => hash_u64(f64_to_bits(f))
+        .Text(s) => hash_bytes(s)
+        .Bytes(raw) => hash_bytes(raw.view_of())
+    }
+}
+
+pub fn f64_to_bits(f: f64) -> u64 {
+    if f == 0.0 { 0 } else { f.to_bits() }
+}
+
+priv fn parse_iso_digits(s: [u8], pos: u64, count: u64) -> i64 {
+    let acc: i64 = 0
+    for i in 0..count {
+        if pos + i >= s.len() { return acc }
+        let b = s[pos + i]
+        if b < '0' || b > '9' { return acc }
+        acc = acc * 10 + (b - '0').to_i64()
+    }
+    acc
+}
+
+/// Parse ISO date/timestamp `YYYY-MM-DD[ HH:MM:SS]` to Unix epoch microseconds.
+pub fn parse_iso_timestamp_us(s: str) -> i64 {
+    let b = s.trim()
+    if b.len() < 10 { return 0 }
+    let y = parse_iso_digits(b, 0, 4)
+    let m = parse_iso_digits(b, 5, 2)
+    let d = parse_iso_digits(b, 8, 2)
+    let yr = if m <= 2 { y - 1 } else { y }
+    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
+    let yoe = yr - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    let secs = days * 86400
+    if b.len() >= 19 {
+        let hh = parse_iso_digits(b, 11, 2)
+        let mm = parse_iso_digits(b, 14, 2)
+        let ss = parse_iso_digits(b, 17, 2)
+        secs += hh * 3600 + mm * 60 + ss
+    }
+    secs * 1_000_000
+}
+
+/// Coerce a Value into the target column TypeId.
+pub fn coerce_value(v: Value, ty: TypeId) -> Value fails { PgError } {
+    if v is .Null { return .Null }
+    match ty {
+        .Bool => {
+            let .Some(b) = v.as_bool() else { fail pg_err("22P02", "invalid input syntax for type boolean") }
+            .Bool(b)
+        }
+        .Int2 => {
+            let .Some(n) = v.as_i64() else { fail pg_err("22P02", "invalid input syntax for type smallint") }
+            if n < -32768 || n > 32767 { fail pg_err("22003", "smallint out of range") }
+            .Int(n)
+        }
+        .Int4 => {
+            let .Some(n) = v.as_i64() else { fail pg_err("22P02", "invalid input syntax for type integer") }
+            if n < -2147483648 || n > 2147483647 { fail pg_err("22003", "integer out of range") }
+            .Int(n)
+        }
+        .Int8 => {
+            let .Some(n) = v.as_i64() else { fail pg_err("22P02", "invalid input syntax for type bigint") }
+            .Int(n)
+        }
+        .Date | .Timestamp => {
+            if v.as_i64() is .Some(n) {
+                .Int(n)
+            } else if v is .Text(s) {
+                .Int(parse_iso_timestamp_us(s))
+            } else {
+                fail pg_err("22P02", "invalid input syntax for type timestamp")
+            }
+        }
+        .Float4 | .Float8 => {
+            let .Some(f) = v.as_f64() else { fail pg_err("22P02", "invalid input syntax for type double precision") }
+            .Float(f)
+        }
+        .Text => match v {
+            .Text(_) => v.clone()
+            _ => .Text(v.to_owned_str())
+        }
+        .Numeric => match v {
+            .Text(_) => v.clone()
+            .Int(_) => v.clone()
+            .Float(_) => v.clone()
+            _ => .Text(v.to_owned_str())
+        }
+        .Bytea => match v {
+            .Bytes(_) => v.clone()
+            .Text(s) => {
+                if s.starts_with("\\x") || s.starts_with("\\X") {
+                    .Bytes(decode_hex(s[2..])?)
+                } else {
+                    .Bytes(std.bytes.of_str(s))
+                }
+            }
+            _ => fail pg_err("22P02", "invalid input syntax for type bytea")
+        }
+    }
+}
+
+/// PostgreSQL error with 5-char SQLSTATE code and message.
+@derive(Show)
+pub struct PgError {
+    pub code: str
+    pub message: str
+}
+
+pub fn pg_err(code: str, message: str) -> PgError {
+    PgError { code: code.clone(), message: message.clone() }
+}
+
+pub fn pg_err_owned(code: str, move message: str) -> PgError {
+    PgError { code: code.clone(), message }
+}
+
+@derive(Copy, Eq, Show)
+pub enum IsolationLevel {
+    ReadCommitted
+    RepeatableRead
+    Serializable
+}
+
+pub struct ColDef {
+    pub name: str
+    pub ty: TypeId
+    pub nullable: bool = true
+    pub is_pk: bool = false
+    pub is_unique: bool = false
+    pub is_serial: bool = false
+    pub has_default_int: bool = false
+    pub default_int: i64 = 0
+    pub has_default_text: bool = false
+    pub default_text: str = ""
+    pub has_default_float: bool = false
+    pub default_float: f64 = 0.0
+    pub has_default_bool: bool = false
+    pub default_bool: bool = false
+}
+
+pub fn ColDef.default_value(c: ColDef) -> Value {
+    if c.has_default_int { .Int(c.default_int) }
+    else if c.has_default_text { .Text(c.default_text.clone()) }
+    else if c.has_default_float { .Float(c.default_float) }
+    else if c.has_default_bool { .Bool(c.default_bool) }
+    else { .Null }
+}
+
+pub fn ColDef.has_default(c: ColDef) -> bool {
+    c.has_default_int || c.has_default_text || c.has_default_float || c.has_default_bool || c.is_serial
+}
+
+pub struct TableSchema {
+    pub id: u32
+    pub name: str
+    pub cols: Vec<ColDef>
+    pub pk_col: Option<u64> = .None
+    pub is_temp: bool = false
+}
+
+pub fn TableSchema.find_col(s: TableSchema, name: str) -> Option<u64> {
+    let lower = to_ascii_lower(name)
+    for i in 0..s.cols.len() {
+        if ascii_eq_ci(s.cols[i].name, lower) { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum IndexKind {
+    BTree
+    Hash
+}
+
+pub struct IndexSchema {
+    pub id: u32
+    pub name: str
+    pub table_id: u32
+    pub table_name: str
+    pub col_idx: u64
+    pub unique: bool
+    pub kind: IndexKind
+}
+
+/// Encode a Value into a binary buffer (used by WAL and checkpoint persistence).
+pub fn encode_value(v: Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_byte(0)
+        .Bool(b) => {
+            out.push_byte(1)
+            out.push_byte(if b { 1 } else { 0 })
+        }
+        .Int(n) => {
+            out.push_byte(2)
+            out.push_u64_le(n.to_u64())
+        }
+        .Float(f) => {
+            out.push_byte(3)
+            out.push_u64_le(f.to_bits())
+        }
+        .Text(s) => {
+            out.push_byte(4)
+            out.push_u32_le(s.len().to_u32())
+            out.push_str(s)
+        }
+        .Bytes(raw) => {
+            out.push_byte(5)
+            out.push_u32_le(raw.len().to_u32())
+            out.push_bytes(raw.view_of())
+        }
+    }
+}
+
+pub fn decode_value(src: [u8], mut pos: u64) -> Value fails { PgError } {
+    if pos >= src.len() { fail pg_err("XX000", "truncated WAL value tag") }
+    let tag = src[pos]
+    pos += 1
+    match tag {
+        0 => .Null
+        1 => {
+            if pos >= src.len() { fail pg_err("XX000", "truncated WAL bool") }
+            let b = src[pos] != 0
+            pos += 1
+            .Bool(b)
+        }
+        2 => {
+            let u = read_u64_le(src, mut pos)?
+            .Int(u.to_i64())
+        }
+        3 => {
+            let u = read_u64_le(src, mut pos)?
+            .Float(std.f64.from_bits(u))
+        }
+        4 => {
+            let n = read_u32_le(src, mut pos)?.to_u64()
+            if pos + n > src.len() { fail pg_err("XX000", "truncated WAL text") }
+            let s = std.text.from_utf8_slice(src[pos..pos + n]) catch {
+                _ => fail pg_err("XX000", "invalid UTF-8 in WAL text")
+            }
+            pos += n
+            .Text(s)
+        }
+        5 => {
+            let n = read_u32_le(src, mut pos)?.to_u64()
+            if pos + n > src.len() { fail pg_err("XX000", "truncated WAL bytes") }
+            let buf = std.bytes.Bytes.with_capacity(n)
+            buf.push_bytes(src[pos..pos + n])
+            pos += n
+            .Bytes(std.bytes.Bytes.into_vec(move buf))
+        }
+        _ => fail pg_err("XX000", "unknown WAL value tag")
+    }
+}
+
+pub fn encode_col_def(c: ColDef, mut out: std.bytes.Bytes) {
+    out.push_u32_le(c.name.len().to_u32())
+    out.push_str(c.name)
+    out.push_byte(c.ty.tag())
+    let flags: u8 = (if c.nullable { 1 } else { 0 })
+        | (if c.is_pk { 2 } else { 0 })
+        | (if c.is_unique { 4 } else { 0 })
+        | (if c.is_serial { 8 } else { 0 })
+        | (if c.has_default_int { 16 } else { 0 })
+        | (if c.has_default_text { 32 } else { 0 })
+        | (if c.has_default_float { 64 } else { 0 })
+        | (if c.has_default_bool { 128 } else { 0 })
+    out.push_byte(flags)
+    if c.has_default_int { out.push_u64_le(c.default_int.to_u64()) }
+    if c.has_default_text {
+        out.push_u32_le(c.default_text.len().to_u32())
+        out.push_str(c.default_text)
+    }
+    if c.has_default_float { out.push_u64_le(c.default_float.to_bits()) }
+    if c.has_default_bool { out.push_byte(if c.default_bool { 1 } else { 0 }) }
+}
+
+pub fn decode_col_def(src: [u8], mut pos: u64) -> ColDef fails { PgError } {
+    let name = read_str_u32(src, mut pos)?
+    if pos + 2 > src.len() { fail pg_err("XX000", "truncated column def") }
+    let ty_tag = src[pos]
+    let flags = src[pos + 1]
+    pos += 2
+    let .Some(ty) = type_from_tag(ty_tag) else { fail pg_err("XX000", "bad column type tag") }
+    let has_di = (flags & 16) != 0
+    let has_dt = (flags & 32) != 0
+    let has_df = (flags & 64) != 0
+    let has_db = (flags & 128) != 0
+    let di: i64 = if has_di { read_u64_le(src, mut pos)?.to_i64() } else { 0 }
+    let dt: str = if has_dt { read_str_u32(src, mut pos)? } else { "" }
+    let df: f64 = if has_df { std.f64.from_bits(read_u64_le(src, mut pos)?) } else { 0.0 }
+    let db: bool = if has_db {
+        if pos >= src.len() { fail pg_err("XX000", "truncated default bool") }
+        let v = src[pos] != 0
+        pos += 1
+        v
+    } else { false }
+    ColDef {
+        name,
+        ty,
+        nullable: (flags & 1) != 0,
+        is_pk: (flags & 2) != 0,
+        is_unique: (flags & 4) != 0,
+        is_serial: (flags & 8) != 0,
+        has_default_int: has_di,
+        default_int: di,
+        has_default_text: has_dt,
+        default_text: dt,
+        has_default_float: has_df,
+        default_float: df,
+        has_default_bool: has_db,
+        default_bool: db,
+    }
+}
+
+pub fn encode_schema(s: TableSchema, mut out: std.bytes.Bytes) {
+    out.push_u32_le(s.id)
+    out.push_u32_le(s.name.len().to_u32())
+    out.push_str(s.name)
+    match s.pk_col {
+        .Some(c) => out.push_u32_le(c.to_u32() + 1)
+        .None => out.push_u32_le(0)
+    }
+    out.push_u32_le(s.cols.len().to_u32())
+    for c in s.cols {
+        encode_col_def(c, mut out)
+    }
+}
+
+pub fn decode_schema(src: [u8], mut pos: u64) -> TableSchema fails { PgError } {
+    let id = read_u32_le(src, mut pos)?
+    let name = read_str_u32(src, mut pos)?
+    let pk_enc = read_u32_le(src, mut pos)?
+    let pk_col: Option<u64> = if pk_enc == 0 { .None } else { .Some((pk_enc - 1).to_u64()) }
+    let ncols = read_u32_le(src, mut pos)?.to_u64()
+    let cols: Vec<ColDef> = Vec.with_capacity(ncols)
+    for _ in 0..ncols {
+        cols.push(decode_col_def(src, mut pos)?)
+    }
+    TableSchema { id, name, cols, pk_col }
+}

@@ -1,0 +1,544 @@
+namespace bloodpg
+
+/// WAL record opcodes (framed with magic, LSN, tx_id, op, len, CRC32C, payload).
+pub const WAL_MAGIC: u32 = 0x42504731
+pub const WAL_HDR_LEN: u64 = 29
+
+pub const WAL_BEGIN: u8 = 1
+pub const WAL_COMMIT: u8 = 2
+pub const WAL_ABORT: u8 = 3
+pub const WAL_INSERT: u8 = 4
+pub const WAL_UPDATE: u8 = 5
+pub const WAL_DELETE: u8 = 6
+pub const WAL_CREATE_TABLE: u8 = 7
+pub const WAL_DROP_TABLE: u8 = 8
+pub const WAL_TRUNCATE: u8 = 9
+pub const WAL_ADD_COLUMN: u8 = 10
+pub const WAL_CREATE_INDEX: u8 = 11
+pub const WAL_DROP_INDEX: u8 = 12
+pub const WAL_CHECKPOINT: u8 = 13
+pub const WAL_ADD_PK: u8 = 14
+
+/// Frame one WAL record into `out`:
+/// [magic:u32le][lsn:u64le][tx_id:u64le][op:u8][len:u32le][crc32c:u32le][payload]
+/// Wait: LSN is patched by WalWriter when appended to the shared WAL stream.
+pub fn frame_wal_record(
+    mut out: std.bytes.Bytes,
+    tx_id: u64,
+    op: u8,
+    payload: [u8],
+) -> u64 {
+    let start = out.len()
+    out.push_u32_le(WAL_MAGIC)
+    out.push_u64_le(0)
+    out.push_u64_le(tx_id)
+    out.push_byte(op)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_u32_le(0)
+    out.push_bytes(payload)
+    start
+}
+
+/// Patch LSN and compute CRC32C over [lsn..end] skipping the 4-byte crc field.
+pub fn finalize_wal_record(mut buf: std.bytes.Bytes, start: u64, lsn: u64) {
+    buf.put_u64_le(start + 4, lsn)
+    let end = buf.len()
+    let crc = std.hash.crc32c_from(0, buf.view_range(start, start + 25))
+    let crc2 = std.hash.crc32c_from(crc, buf.view_range(start + 29, end))
+    buf.put_u32_le(start + 25, crc2)
+}
+
+/// Compute and patch LSNs for a contiguous batch of framed records starting at `base_lsn`.
+/// Returns the new end LSN.
+pub fn patch_wal_batch(mut buf: std.bytes.Bytes, base_lsn: u64) -> u64 {
+    let pos: u64 = 0
+    let cur = base_lsn
+    let total = buf.len()
+    while pos + WAL_HDR_LEN <= total {
+        let len_off = pos + 21
+        let v = buf.view_range(len_off, len_off + 4)
+        let plen = (v[0].to_u32()
+            | (v[1].to_u32() << 8)
+            | (v[2].to_u32() << 16)
+            | (v[3].to_u32() << 24)).to_u64()
+        let rec_len = WAL_HDR_LEN + plen
+        if pos + rec_len > total { break }
+        buf.put_u64_le(pos + 4, cur)
+        let c1 = std.hash.crc32c_from(0, buf.view_range(pos, pos + 25))
+        let c2 = std.hash.crc32c_from(c1, buf.view_range(pos + 29, pos + rec_len))
+        buf.put_u32_le(pos + 25, c2)
+        cur += rec_len
+        pos += rec_len
+    }
+    cur
+}
+
+@derive(Copy)
+pub struct WalRecord {
+    pub lsn: u64
+    pub tx_id: u64
+    pub op: u8
+    pub payload_start: u64
+    pub payload_len: u64
+}
+
+/// Scan valid CRC-verified WAL records and return the exact valid byte prefix.
+pub fn scan_wal_records_offset(raw: [u8]) -> (Vec<WalRecord>, u64) {
+    let out: Vec<WalRecord> = []
+    let pos: u64 = 0
+    while pos + WAL_HDR_LEN <= raw.len() {
+        let p = pos
+        let magic = read_u32_le(raw, mut p) ?? 0
+        if magic != WAL_MAGIC { break }
+        let lsn = read_u64_le(raw, mut p) ?? 0
+        let tx_id = read_u64_le(raw, mut p) ?? 0
+        let op = raw[p]
+        p += 1
+        let plen = (read_u32_le(raw, mut p) ?? 0).to_u64()
+        let stored_crc = read_u32_le(raw, mut p) ?? 0
+        let rec_len = WAL_HDR_LEN + plen
+        if pos + rec_len > raw.len() { break }
+        let c1 = std.hash.crc32c_from(0, raw[pos..pos + 25])
+        let calc_crc = std.hash.crc32c_from(c1, raw[pos + 29..pos + rec_len])
+        if calc_crc != stored_crc { break }
+        out.push(WalRecord {
+            lsn,
+            tx_id,
+            op,
+            payload_start: pos + WAL_HDR_LEN,
+            payload_len: plen,
+        })
+        pos += rec_len
+    }
+    (out, pos)
+}
+
+/// Group-commit WAL state protected by `wal_mu`.
+/// File I/O and `fdatasync` execute OUTSIDE `wal_mu` so concurrent writers keep batching!
+pub struct WalCore {
+    pub path: str
+    pub next_lsn: u64 = 0
+    pub pending: std.bytes.Bytes
+    pub spare: std.bytes.Bytes
+    pub flushing: bool = false
+    pub sync_mode: std.os.SyncMode
+    pub default_sync: bool = true
+    pub wait_flag: Shared<std.sync.WaitFlag>
+    pub commits_total: u64 = 0
+    pub flushes_total: u64 = 0
+    pub bytes_written: u64 = 0
+    pub enabled: bool = true
+    pub flush_generation: u64 = 0
+    pub err_epoch: u64 = 0
+}
+
+/// Thread-safe handle to the WAL group-commit coordinator.
+/// Each thread holds its own append handle OR opens the WAL file descriptor per flush / via WalIo.
+/// Wait: we hold the live `std.os.Fd` inside a dedicated `linear` mutex cell so zero reopen overhead!
+pub struct WalFdCell {
+    pub fd: Option<std.os.Fd>
+}
+
+pub linear struct WalWriter {
+    pub core: Shared<Mutex<WalCore>>
+    pub io_lock: Shared<Mutex<WalFdCell>>
+    pub durable_lsn: Shared<Atomic<u64>>
+    pub written_lsn: Shared<Atomic<u64>>
+}
+
+pub fn WalWriter.share(w: WalWriter) -> WalWriter {
+    WalWriter {
+        core: w.core.share(),
+        io_lock: w.io_lock.share(),
+        durable_lsn: w.durable_lsn.share(),
+        written_lsn: w.written_lsn.share(),
+    }
+}
+
+pub fn WalWriter.open(path: str, initial_lsn: u64, sync_on: bool) -> WalWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let core = WalCore {
+        path: path.clone(),
+        next_lsn: initial_lsn,
+        pending: std.bytes.Bytes.with_capacity(65536),
+        spare: std.bytes.Bytes.with_capacity(65536),
+        flushing: false,
+        sync_mode: .Ordered,
+        default_sync: sync_on,
+        wait_flag: Shared.new(std.sync.WaitFlag.new()),
+        commits_total: 0,
+        flushes_total: 0,
+        bytes_written: 0,
+        enabled: true,
+        flush_generation: 0,
+        err_epoch: 0,
+    }
+    WalWriter {
+        core: Shared.new_mutex(move core),
+        io_lock: Shared.new_mutex(WalFdCell { fd: .Some(move fd) }),
+        durable_lsn: Shared.new_atomic(initial_lsn),
+        written_lsn: Shared.new_atomic(initial_lsn),
+    }
+}
+
+/// In-memory no-op WAL writer for temporary/test databases that don't persist to disk.
+pub fn WalWriter.memory() -> WalWriter {
+    let core = WalCore {
+        path: "",
+        next_lsn: 0,
+        pending: std.bytes.Bytes.new(),
+        spare: std.bytes.Bytes.new(),
+        flushing: false,
+        sync_mode: .Ordered,
+        default_sync: false,
+        wait_flag: Shared.new(std.sync.WaitFlag.new()),
+        commits_total: 0,
+        flushes_total: 0,
+        bytes_written: 0,
+        enabled: false,
+        flush_generation: 0,
+        err_epoch: 0,
+    }
+    WalWriter {
+        core: Shared.new_mutex(move core),
+        io_lock: Shared.new_mutex(WalFdCell { fd: .None }),
+        durable_lsn: Shared.new_atomic(0),
+        written_lsn: Shared.new_atomic(0),
+    }
+}
+
+pub fn WalWriter.is_enabled(w: WalWriter) -> bool {
+    let en = false
+    Shared.with_mutex(w.core) { c => en = c.enabled }
+    en
+}
+
+pub fn WalWriter.release(move w: WalWriter) needs { std.sys.Fs } {
+    let _ = try w.flush_all()
+    let WalWriter { core, io_lock, durable_lsn, written_lsn } = w
+    Shared.release_mutex_with(move core) { move c =>
+        Shared.release_with(move c.wait_flag) { move f => std.sync.WaitFlag.close(move f) }
+    }
+    Shared.release_mutex_with(move io_lock) { move cell =>
+        let WalFdCell { fd } = cell
+        match move fd {
+            .Some(raw_fd) => std.sys.Fs.close_quiet(move raw_fd)
+            .None => ()
+        }
+    }
+    Shared.release_atomic(move durable_lsn)
+    Shared.release_atomic(move written_lsn)
+}
+
+@inline
+pub fn s_atomic_load_u64(s: Shared<Atomic<u64>>, order: std.sync.Ordering) -> u64 {
+    Shared.with(s) { a => a.load(order) }
+}
+
+@inline
+pub fn s_atomic_store_u64(s: Shared<Atomic<u64>>, val: u64, order: std.sync.Ordering) {
+    Shared.with(s) { a => a.store(val, order) }
+}
+
+@inline
+pub fn s_atomic_add_u64(s: Shared<Atomic<u64>>, val: u64, order: std.sync.Ordering) -> u64 {
+    Shared.with(s) { a => a.fetch_add(val, order) }
+}
+
+@inline
+pub fn s_atomic_add_u32(s: Shared<Atomic<u32>>, val: u32, order: std.sync.Ordering) -> u32 {
+    Shared.with(s) { a => a.fetch_add(val, order) }
+}
+
+/// Append a batch of framed WAL records (LSNs patched automatically) and optionally group-commit fsync.
+/// Returns the end LSN of the appended batch.
+pub fn WalWriter.append(
+    w: WalWriter,
+    mut batch: std.bytes.Bytes,
+    sync_override: Option<bool>,
+) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if batch.len() == 0 {
+        return s_atomic_load_u64(w.durable_lsn, .Acquire)
+    }
+
+    let enabled = false
+    let target_lsn: u64 = 0
+    let do_sync = false
+    let become_leader = false
+    let leader_buf = std.bytes.Bytes.new()
+    let sync_mode: std.os.SyncMode = .Ordered
+
+    Shared.with_mutex(w.core) { mut c =>
+        if !c.enabled {
+            enabled = false
+            return
+        }
+        enabled = true
+        let base = c.next_lsn
+        let end_lsn = patch_wal_batch(mut batch, base)
+        c.pending.push_bytes(batch.view_of())
+        c.next_lsn = end_lsn
+        c.commits_total += 1
+        target_lsn = end_lsn
+        do_sync = sync_override ?? c.default_sync
+        sync_mode = c.sync_mode
+
+        // Flush immediately if sync requested, or if async buffer exceeded 64KB
+        let want_flush = do_sync || c.pending.len() >= 65536
+        if want_flush && !c.flushing {
+            become_leader = true
+            c.flushing = true
+            leader_buf = std.mem.replace(mut c.pending, std.mem.replace(mut c.spare, std.bytes.Bytes.new()))
+        }
+    }
+
+    if !enabled { return 0 }
+
+    if become_leader {
+        w.flush_as_leader(mut leader_buf, target_lsn, do_sync, sync_mode)?
+        return target_lsn
+    }
+
+    if !do_sync {
+        return target_lsn
+    }
+
+    // Follower waits for current leader to finish; if leader finished without covering target_lsn, elect self.
+    loop {
+        if s_atomic_load_u64(w.durable_lsn, .Acquire) >= target_lsn {
+            return target_lsn
+        }
+        let my_flags: Vec<Shared<std.sync.WaitFlag>> = Vec.new_linear()
+        let take_lead = false
+        let lbuf = std.bytes.Bytes.new()
+        let ltarget: u64 = 0
+        let sm: std.os.SyncMode = .Ordered
+        Shared.with_mutex(w.core) { mut c =>
+            if s_atomic_load_u64(w.durable_lsn, .Acquire) >= target_lsn { return }
+            if !c.flushing && c.pending.len() > 0 {
+                take_lead = true
+                c.flushing = true
+                ltarget = c.next_lsn
+                sm = c.sync_mode
+                lbuf = std.mem.replace(mut c.pending, std.mem.replace(mut c.spare, std.bytes.Bytes.new()))
+            } else if !c.flushing {
+                take_lead = false
+            } else {
+                my_flags.push_linear(c.wait_flag.share())
+            }
+        }
+        if take_lead {
+            Vec.drain_with(move my_flags) { move wf =>
+                Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+            }
+            w.flush_as_leader(mut lbuf, ltarget, true, sm)?
+            continue
+        }
+        if !my_flags.is_empty_linear() {
+            Vec.drain_with(move my_flags) { move wf =>
+                Shared.with(wf) { f =>
+                    let _ = f.wait_timeout(2_000_000)
+                }
+                Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+            }
+        } else {
+            Vec.drain_with(move my_flags) { move wf =>
+                Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+            }
+            if s_atomic_load_u64(w.durable_lsn, .Acquire) < target_lsn {
+                w.sync_only(target_lsn, sync_mode)?
+            }
+            return target_lsn
+        }
+    }
+}
+
+priv fn WalWriter.flush_as_leader(
+    w: WalWriter,
+    mut buf: std.bytes.Bytes,
+    batch_end_lsn: u64,
+    do_sync: bool,
+    sync_mode: std.os.SyncMode,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written_bytes = buf.len()
+    let io_res: Result<(), std.sys.IoError> = try {
+        Shared.with_mutex(w.io_lock) { mut cell =>
+            if cell.fd is .Some(fd) {
+                if written_bytes > 0 {
+                    std.sys.Fs.write_all(fd, buf.view_of())?
+                }
+                if do_sync {
+                    std.sys.Fs.sync(fd, sync_mode)?
+                }
+            }
+        }
+    }
+    let wait_slot: Shared<std.sync.WaitFlag> = Shared.new(std.sync.WaitFlag.new())
+    let has_old_flag = false
+    Shared.with_mutex(w.core) { mut c =>
+        c.flushing = false
+        if io_res.is_ok() {
+            buf.clear()
+            c.spare = std.mem.replace(mut buf, std.bytes.Bytes.new())
+            c.flushes_total += 1
+            c.bytes_written += written_bytes
+            if batch_end_lsn > s_atomic_load_u64(w.written_lsn, .Relaxed) {
+                s_atomic_store_u64(w.written_lsn, batch_end_lsn, .Release)
+            }
+            if do_sync && batch_end_lsn > s_atomic_load_u64(w.durable_lsn, .Relaxed) {
+                s_atomic_store_u64(w.durable_lsn, batch_end_lsn, .Release)
+            }
+        } else {
+            // Preserve the failed bytes ahead of anything appended while the
+            // write was in flight. They must be retried by a later leader.
+            let retry = std.bytes.Bytes.with_capacity(buf.len() + c.pending.len())
+            retry.push_bytes(buf.view_of())
+            retry.push_bytes(c.pending.view_of())
+            buf.clear()
+            let old_pending = std.mem.replace(mut c.pending, move retry)
+            c.spare = std.mem.replace(mut buf, old_pending)
+            c.err_epoch += 1
+        }
+        c.flush_generation += 1
+        let fresh = Shared.new(std.sync.WaitFlag.new())
+        let prev = std.mem.replace(mut c.wait_flag, move fresh)
+        let discarded = std.mem.replace(mut wait_slot, move prev)
+        Shared.release_with(move discarded) { move f => std.sync.WaitFlag.close(move f) }
+        has_old_flag = true
+    }
+    if has_old_flag {
+        Shared.with(wait_slot) { f => f.notify_all() }
+    }
+    Shared.release_with(move wait_slot) { move f => std.sync.WaitFlag.close(move f) }
+    io_res?
+}
+
+priv fn WalWriter.sync_only(
+    w: WalWriter,
+    target_lsn: u64,
+    sync_mode: std.os.SyncMode,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prev_written: u64 = 0
+    Shared.with_mutex(w.io_lock) { mut cell =>
+        if cell.fd is .Some(fd) {
+            std.sys.Fs.sync(fd, sync_mode)?
+            prev_written = s_atomic_load_u64(w.written_lsn, .Acquire)
+        }
+    }
+    if prev_written >= target_lsn {
+        s_atomic_store_u64(w.durable_lsn, prev_written, .Release)
+    }
+}
+
+/// Flush any buffered async WAL bytes to disk and fsync them.
+pub fn WalWriter.flush_all(w: WalWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        let enabled = false
+        let become_leader = false
+        let waiting = false
+        let buf = std.bytes.Bytes.new()
+        let end_lsn: u64 = 0
+        let sm: std.os.SyncMode = .Ordered
+        let waiters: Vec<Shared<std.sync.WaitFlag>> = Vec.new_linear()
+        Shared.with_mutex(w.core) { mut c =>
+            enabled = c.enabled
+            if !enabled { return }
+            if c.flushing {
+                waiting = true
+                waiters.push_linear(c.wait_flag.share())
+            } else if c.pending.len() > 0 {
+                become_leader = true
+                c.flushing = true
+                end_lsn = c.next_lsn
+                sm = c.sync_mode
+                buf = std.mem.replace(mut c.pending, std.mem.replace(mut c.spare, std.bytes.Bytes.new()))
+            }
+        }
+        if !enabled {
+            Vec.drain_with(move waiters) { move flag =>
+                Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) }
+            }
+            return
+        }
+        if become_leader {
+            Vec.drain_with(move waiters) { move flag =>
+                Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) }
+            }
+            w.flush_as_leader(mut buf, end_lsn, true, sm)?
+            continue
+        }
+        if waiting {
+            Vec.drain_with(move waiters) { move flag =>
+                Shared.with(flag) { f => let _ = f.wait_timeout(2_000_000) }
+                Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) }
+            }
+            continue
+        }
+        Vec.drain_with(move waiters) { move flag =>
+            Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) }
+        }
+        return
+    }
+}
+
+/// Reset and truncate the WAL file after a completed durable checkpoint.
+pub fn WalWriter.truncate_after_checkpoint(w: WalWriter, new_lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    loop {
+        w.flush_all()?
+        let busy = false
+        Shared.with_mutex(w.core) { c =>
+            busy = c.flushing || c.pending.len() > 0
+        }
+        if !busy { break }
+    }
+    let path: str = ""
+    let enabled = false
+    Shared.with_mutex(w.core) { mut c =>
+        enabled = c.enabled
+        path = c.path.clone()
+        c.next_lsn = new_lsn
+    }
+    if !enabled { return }
+    Shared.with_mutex(w.io_lock) { mut cell =>
+        let prev = std.mem.replace(mut cell.fd, .None)
+        match move prev {
+            .Some(old_fd) => std.sys.Fs.close_quiet(move old_fd)
+            .None => ()
+        }
+        let fresh = std.sys.Fs.open(path, .Truncate)?
+        let sync_res = try std.sys.Fs.sync(fresh, .Ordered)
+        if sync_res is .Err(e) {
+            std.sys.Fs.close_quiet(move fresh)
+            fail e
+        }
+        let empty = std.mem.replace(mut cell.fd, .Some(move fresh))
+        match move empty {
+            .Some(e_fd) => std.sys.Fs.close_quiet(move e_fd)
+            .None => ()
+        }
+    }
+    s_atomic_store_u64(w.written_lsn, new_lsn, .Release)
+    s_atomic_store_u64(w.durable_lsn, new_lsn, .Release)
+}
+
+pub fn WalWriter.set_sync(w: WalWriter, sync_on: bool) {
+    Shared.with_mutex(w.core) { mut c =>
+        c.default_sync = sync_on
+    }
+}
+
+pub fn WalWriter.get_sync(w: WalWriter) -> bool {
+    let on = true
+    Shared.with_mutex(w.core) { mut c =>
+        on = c.default_sync
+    }
+    on
+}
+
+pub fn WalWriter.stats(w: WalWriter) -> (u64, u64, u64) {
+    let res = (0u64, 0u64, 0u64)
+    Shared.with_mutex(w.core) { mut c =>
+        res = (c.commits_total, c.flushes_total, c.bytes_written)
+    }
+    res
+}

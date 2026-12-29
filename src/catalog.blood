@@ -1,0 +1,982 @@
+namespace bloodpg
+
+pub struct CatalogCore {
+    pub tables_by_name: Map<str, u32>
+    pub tables: Vec<Table>
+    pub indexes_by_name: Map<str, (u32, u64)>
+    pub db_name: str
+    pub data_dir: str
+}
+
+pub struct PlanCacheEntry {
+    pub schema_ver: u64
+    pub kind: CachedPlanKind
+}
+
+pub enum CachedPlanKind {
+    PointSelectPk {
+        table_id: u32
+        pk_col: u64
+        pk_param_idx: u64
+        proj_cols: Vec<u64>
+        out_names: Vec<str>
+        out_oids: Vec<u32>
+        is_int_pk: bool
+    }
+    PointUpdateAdd {
+        table_id: u32
+        pk_col: u64
+        target_col: u64
+        val_param_idx: u64
+        has_val_const: bool
+        val_const: i64
+        pk_param_idx: u64
+        has_pk_const: bool
+        pk_const: i64
+        is_add: bool
+        is_sub: bool
+    }
+    FastInsert {
+        table_id: u32
+        col_count: u64
+        slot_param: Vec<i64>
+        slot_const: Vec<Value>
+    }
+    General
+}
+
+pub struct PlanCache {
+    pub entries: std.SecureMap<str, PlanCacheEntry>
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+}
+
+pub linear struct Database {
+    pub catalog: Shared<Mutex<CatalogCore>>
+    pub wal: WalWriter
+    pub tx_mgr: TxManager
+    pub plan_cache: Shared<Mutex<PlanCache>>
+    pub data_dir: str
+    pub db_name: str
+    pub active_conns: Shared<Atomic<u64>>
+    pub total_queries: Shared<Atomic<u64>>
+    pub shutdown_flag: Shared<Atomic<u64>>
+    pub listen_port: Shared<Atomic<u64>>
+}
+
+pub fn Database.share(db: Database) -> Database {
+    Database {
+        catalog: db.catalog.share(),
+        wal: db.wal.share(),
+        tx_mgr: db.tx_mgr.share(),
+        plan_cache: db.plan_cache.share(),
+        data_dir: db.data_dir.clone(),
+        db_name: db.db_name.clone(),
+        active_conns: db.active_conns.share(),
+        total_queries: db.total_queries.share(),
+        shutdown_flag: db.shutdown_flag.share(),
+        listen_port: db.listen_port.share(),
+    }
+}
+
+pub fn Database.release(move db: Database) needs { std.sys.Fs } {
+    let Database { catalog, wal, tx_mgr, plan_cache, data_dir: _, db_name: _, active_conns, total_queries, shutdown_flag, listen_port } = db
+    Shared.release_mutex_with(move catalog) { move core =>
+        let CatalogCore { tables_by_name: _, tables, indexes_by_name: _, db_name: _, data_dir: _ } = core
+        Vec.drain_with(move tables) { move t => Table.release(move t) }
+    }
+    WalWriter.release(move wal)
+    TxManager.release(move tx_mgr)
+    Shared.release_mutex(move plan_cache)
+    Shared.release_atomic(move active_conns)
+    Shared.release_atomic(move total_queries)
+    Shared.release_atomic(move shutdown_flag)
+    Shared.release_atomic(move listen_port)
+}
+
+/// Create a pure in-memory database (no disk I/O).
+pub fn Database.memory(db_name: str) -> Database needs { std.sys.Random } fails { std.sys.IoError } {
+    let core = CatalogCore {
+        tables_by_name: Map.new(),
+        tables: Vec.new_linear(),
+        indexes_by_name: Map.new(),
+        db_name: db_name.clone(),
+        data_dir: "",
+    }
+    Database {
+        catalog: Shared.new_mutex(move core),
+        wal: WalWriter.memory(),
+        tx_mgr: TxManager.new(),
+        plan_cache: Shared.new_mutex(PlanCache { entries: std.SecureMap.new()? }),
+        data_dir: "",
+        db_name: db_name.clone(),
+        active_conns: Shared.new_atomic(0),
+        total_queries: Shared.new_atomic(0),
+        shutdown_flag: Shared.new_atomic(0),
+        listen_port: Shared.new_atomic(0),
+    }
+}
+
+/// Open or initialize a durable database directory, loading checkpoint + replaying committed WAL records.
+pub fn Database.open(data_dir: str, db_name: str, sync_on: bool) -> Database needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, PgError } {
+    std.sys.Fs.make_dir_all(data_dir)?
+    let wal_path = std.path.join(data_dir, "pg_wal.log")
+    let ckpt_path = std.path.join(data_dir, "checkpoint.bpg")
+    let start_lsn: u64 = 0
+    let max_tid: u32 = 0
+    let max_iid: u32 = 0
+    // 1. Load durable checkpoint snapshot if present
+    let has_ckpt = std.sys.Fs.exists(ckpt_path) ?? false
+    let ckpt_raw: Vec<u8> = if has_ckpt { std.sys.Fs.read(ckpt_path)? } else { [] }
+    // 2. Read WAL if present
+    let has_wal = std.sys.Fs.exists(wal_path) ?? false
+    let wal_raw: Vec<u8> = if has_wal { std.sys.Fs.read(wal_path)? } else { [] }
+    let db = Database {
+        catalog: Shared.new_mutex(CatalogCore {
+            tables_by_name: Map.new(),
+            tables: Vec.new_linear(),
+            indexes_by_name: Map.new(),
+            db_name: db_name.clone(),
+            data_dir: data_dir.clone(),
+        }),
+        wal: WalWriter.memory(),
+        tx_mgr: TxManager.new(),
+        plan_cache: Shared.new_mutex(PlanCache { entries: std.SecureMap.new()? }),
+        data_dir: data_dir.clone(),
+        db_name: db_name.clone(),
+        active_conns: Shared.new_atomic(0),
+        total_queries: Shared.new_atomic(0),
+        shutdown_flag: Shared.new_atomic(0),
+        listen_port: Shared.new_atomic(0),
+    }
+    if has_ckpt {
+        let cr = try db.load_checkpoint(ckpt_raw.view_of())
+        match move cr {
+            .Ok((lsn, mt, mi)) => {
+                start_lsn = lsn
+                max_tid = mt
+                max_iid = mi
+            }
+            .Err(e) => {
+                Database.release(move db)
+                fail e
+            }
+        }
+    }
+    if has_wal {
+        let (recs, valid_end) = scan_wal_records_offset(wal_raw.view_of())
+        let wal_max_lsn: u64 = if recs.len() > 0 {
+            let last = recs[recs.len() - 1]
+            last.lsn + WAL_HDR_LEN + last.payload_len
+        } else { 0 }
+        if valid_end < wal_raw.len() {
+            let trimmed = wal_raw.slice(0, valid_end)
+            let tw = try std.sys.Fs.write(wal_path, trimmed)
+            if tw is .Err(e) {
+                Database.release(move db)
+                fail e
+            }
+        }
+        let rr = try db.replay_wal(wal_raw.view_of(), recs, start_lsn, mut max_tid, mut max_iid)
+        match move rr {
+            .Ok((mt, mi)) => {
+                max_tid = mt
+                max_iid = mi
+            }
+            .Err(e) => {
+                Database.release(move db)
+                fail e
+            }
+        }
+        if wal_max_lsn > start_lsn { start_lsn = wal_max_lsn }
+    }
+    s_atomic_store_u32(db.tx_mgr.next_table_id, max_tid + 1, .Release)
+    s_atomic_store_u32(db.tx_mgr.next_index_id, max_iid + 1, .Release)
+    // Open live WAL writer
+    let live_wal_res = try WalWriter.open(wal_path, start_lsn, sync_on)
+    let live_wal = match move live_wal_res {
+        .Ok(lw) => lw
+        .Err(e) => {
+            Database.release(move db)
+            fail e
+        }
+    }
+    let old_wal = std.mem.replace(mut db.wal, move live_wal)
+    WalWriter.release(move old_wal)
+    db
+}
+
+priv fn s_atomic_store_u32(s: Shared<Atomic<u32>>, val: u32, order: std.sync.Ordering) {
+    Shared.with(s) { a => a.store(val, order) }
+}
+
+priv fn s_atomic_load_u32(s: Shared<Atomic<u32>>, order: std.sync.Ordering) -> u32 {
+    Shared.with(s) { a => a.load(order) }
+}
+
+/// Find a table by name and return a shared handle (releases catalog lock immediately).
+pub fn Database.get_table(db: Database, name: str) -> Option<Table> {
+    let lower = to_ascii_lower(name)
+    // Return directly from the catalog scan. The old temporary Vec caused one heap
+    // allocation per lookup and then released all shard/index handles again.
+    Shared.with_mutex(db.catalog) { core =>
+        if core.tables_by_name.lookup(lower) is .Some(tid) {
+            let tv = core.tables.view_linear()
+            for i in 0..tv.len() {
+                if tv[i].id == tid {
+                    return .Some(tv[i].share())
+                }
+            }
+        }
+        .None
+    }
+}
+
+pub fn Database.get_table_by_id(db: Database, tid: u32) -> Option<Table> {
+    // Keep this compatibility API intact. New OLTP callers should use the
+    // one-shard helpers below to avoid cloning all 64 shard handles.
+    Shared.with_mutex(db.catalog) { core =>
+        let tv = core.tables.view_linear()
+        for i in 0..tv.len() {
+            if tv[i].id == tid {
+                return .Some(tv[i].share())
+            }
+        }
+        .None
+    }
+}
+
+pub fn Database.gc_all_undo(db: Database) {
+    let safe_ts = db.tx_mgr.safe_undo_ts()
+    let schemas = db.list_table_schemas()
+    for schema in schemas {
+        if db.get_table_by_id(schema.id) is .Some(t) {
+            for si in 0..t.shards.view_linear().len() {
+                Shared.with_mutex(t.shards.view_linear()[si]) { mut sh => sh.gc_undo(safe_ts) }
+            }
+            Table.release(move t)
+        }
+    }
+}
+
+pub fn Database.list_table_schemas(db: Database) -> Vec<TableSchema> {
+    let schemas: Vec<TableSchema> = []
+    Shared.with_mutex(db.catalog) { mut core =>
+        let tv = core.tables.view_linear()
+        for i in 0..tv.len() {
+            schemas.push(tv[i].schema_copy())
+        }
+    }
+    schemas
+}
+
+pub fn Database.create_table(db: Database, name: str, cols: [ColDef], if_not_exists: bool, is_temp: bool) -> u32 needs { std.sys.Fs } fails { PgError } {
+    let lower = to_ascii_lower(name)
+    match move db.get_table(lower) {
+        .Some(t) => {
+            Table.release(move t)
+            if if_not_exists { return 0 }
+            fail pg_err_owned("42P07", "relation \"$lower\" already exists")
+        }
+        .None => ()
+    }
+    if cols.len() == 0 {
+        fail pg_err("42601", "table must have at least one column")
+    }
+    let pk_col: Option<u64> = .None
+    let col_vec: Vec<ColDef> = Vec.with_capacity(cols.len())
+    for i in 0..cols.len() {
+        let c = cols[i].clone()
+        if c.is_pk && pk_col.is_none() { pk_col = .Some(i) }
+        col_vec.push(move c)
+    }
+    let tid = s_atomic_add_u32(db.tx_mgr.next_table_id, 1, .Relaxed)
+    let schema = TableSchema { id: tid, name: lower.clone(), cols: col_vec, pk_col, is_temp }
+    if !is_temp {
+        let payload = std.bytes.Bytes.with_capacity(128)
+        encode_schema(schema, mut payload)
+        let wal_buf = std.bytes.Bytes.with_capacity(payload.len() + 32)
+        let _ = frame_wal_record(mut wal_buf, 0, WAL_CREATE_TABLE, payload.view_of())
+        let _ = db.wal.append(mut wal_buf, .Some(true)) catch { _ => fail pg_err("XX000", "failed to write WAL for CREATE TABLE") }
+    }
+    let tbl = Table.new(schema)
+    Shared.with_mutex(db.catalog) { mut core =>
+        core.tables_by_name.insert(lower, tid)
+        core.tables.push_linear(move tbl)
+    }
+    let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
+    tid
+}
+
+pub fn Database.drop_table(db: Database, name: str, if_exists: bool) needs { std.sys.Fs } fails { PgError } {
+    let lower = to_ascii_lower(name)
+    let dropped_id: u32 = 0
+    let is_temp = false
+    Shared.with_mutex(db.catalog) { mut core =>
+        let opt_id = core.tables_by_name.remove(lower)
+        if opt_id is .Some(tid) {
+            dropped_id = tid
+            // Remove table from linear Vec by draining into a fresh Vec
+            let old = std.mem.replace(mut core.tables, Vec.new_linear())
+            let kept: Vec<Table> = Vec.new_linear()
+            Vec.drain_with(move old) { move t =>
+                if t.id == tid {
+                    let s = t.schema_copy()
+                    is_temp = s.is_temp
+                    Table.release(move t)
+                } else {
+                    kept.push_linear(move t)
+                }
+            }
+            let empty_old = std.mem.replace(mut core.tables, move kept)
+            Vec.drain_with(move empty_old) { move t => Table.release(move t) }
+        }
+    }
+    if dropped_id == 0 {
+        if if_exists { return }
+        fail pg_err_owned("42P01", "table \"$lower\" does not exist")
+    }
+    if !is_temp {
+        let p = std.bytes.Bytes.with_capacity(8)
+        p.push_u32_le(dropped_id)
+        let wb = std.bytes.Bytes.with_capacity(40)
+        let _ = frame_wal_record(mut wb, 0, WAL_DROP_TABLE, p.view_of())
+        let _ = db.wal.append(mut wb, .Some(true)) catch { _ => fail pg_err("XX000", "failed to write WAL for DROP TABLE") }
+    }
+    let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
+}
+
+pub fn Database.truncate_table(db: Database, name: str) needs { std.sys.Fs } fails { PgError } {
+    let .Some(t) = db.get_table(name) else {
+        fail pg_err_owned("42P01", "relation \"$name\" does not exist")
+    }
+    let tid = t.id
+    let s = t.schema_copy()
+    t.clear_all()
+    Table.release(move t)
+    if !s.is_temp {
+        let p = std.bytes.Bytes.with_capacity(8)
+        p.push_u32_le(tid)
+        let wb = std.bytes.Bytes.with_capacity(40)
+        let _ = frame_wal_record(mut wb, 0, WAL_TRUNCATE, p.view_of())
+        let _ = db.wal.append(mut wb, .Some(true)) catch { _ => fail pg_err("XX000", "failed to write WAL for TRUNCATE") }
+    }
+    let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
+}
+
+pub fn Database.create_index(
+    db: Database,
+    name: str,
+    table_name: str,
+    col_name: str,
+    unique: bool,
+    kind: IndexKind,
+    if_not_exists: bool,
+) needs { std.sys.Fs } fails { PgError } {
+    let lower_idx = to_ascii_lower(name)
+    let .Some(t) = db.get_table(table_name) else {
+        fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
+    }
+    let schema = t.schema_copy()
+    let .Some(col_idx) = schema.find_col(col_name) else {
+        Table.release(move t)
+        fail pg_err_owned("42703", "column \"$col_name\" does not exist")
+    }
+    // If this matches the existing PK column, mark/reuse PK hash index cleanly
+    if schema.pk_col is .Some(pk) && pk == col_idx {
+        Table.release(move t)
+        return
+    }
+    // If table has no PK yet and this is unique on an int/text column (e.g. pgbench ALTER TABLE ... ADD PRIMARY KEY)
+    if unique && schema.pk_col.is_none() {
+        let seen_i = IntHashIndex.new()
+        let seen_t: Map<str, u64> = Map.new()
+        let valid = true
+        for si in 0..t.shards.view_linear().len() {
+            Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+                for bi in 0..sh.blocks.len() {
+                    for r in 0..sh.blocks[bi].row_count {
+                        if (sh.blocks[bi].flags[r] & ROW_DELETED) != 0 { continue }
+                        let v = sh.blocks[bi].cols[col_idx].get_value(r)
+                        match v {
+                            .Null => valid = false
+                            .Int(k) => { if seen_i.get(k) is .Some(_) { valid = false } else { let _ = seen_i.insert(k, pack_local_row(bi, r)) } }
+                            .Text(txt) => { if seen_t.lookup(txt) is .Some(_) { valid = false } else { seen_t.insert(txt, pack_local_row(bi, r)) } }
+                            _ => valid = false
+                        }
+                    }
+                }
+            }
+        }
+        if !valid {
+            Table.release(move t)
+            fail pg_err("23505", "cannot create unique index: duplicate or null key")
+        }
+        if !schema.is_temp {
+            let p = std.bytes.Bytes.with_capacity(16)
+            p.push_u32_le(t.id)
+            p.push_u32_le(col_idx.to_u32())
+            let wb = std.bytes.Bytes.with_capacity(48)
+            let _ = frame_wal_record(mut wb, 0, WAL_ADD_PK, p.view_of())
+            let _ = db.wal.append(mut wb, .Some(true)) catch { _ => {
+                Table.release(move t)
+                fail pg_err("XX000", "failed to write WAL for primary key")
+            } }
+        }
+        Shared.with_mutex(t.meta) { mut m =>
+            m.schema.pk_col = .Some(col_idx)
+            m.schema.cols[col_idx].is_pk = true
+            m.schema.cols[col_idx].is_unique = true
+            m.schema.cols[col_idx].nullable = false
+        }
+        // Populate shard PK hash indexes from existing rows
+        let col_ty = schema.cols[col_idx].ty
+        let sv = t.shards.view_linear()
+        for si in 0..sv.len() {
+            Shared.with_mutex(sv[si]) { mut sh =>
+                for bi in 0..sh.blocks.len() {
+                    let rc = sh.blocks[bi].row_count
+                    for r in 0..rc {
+                        if (sh.blocks[bi].flags[r] & ROW_DELETED) == 0 {
+                            let lr = pack_local_row(bi, r)
+                            let v = sh.blocks[bi].cols[col_idx].get_value(r)
+                            match col_ty {
+                                .Int2 | .Int4 | .Int8 | .Date | .Timestamp => {
+                                    if v is .Int(k) { let _ = sh.pk_int.insert(k, lr) }
+                                }
+                                .Text => {
+                                    if v is .Text(txt) { sh.pk_text.insert(txt, lr) }
+                                }
+                                _ => ()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Table.release(move t)
+        let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
+        return
+    }
+    let _ = if_not_exists
+    let iid = s_atomic_add_u32(db.tx_mgr.next_index_id, 1, .Relaxed)
+    let ischema = IndexSchema {
+        id: iid,
+        name: lower_idx.clone(),
+        table_id: t.id,
+        table_name: schema.name.clone(),
+        col_idx,
+        unique,
+        kind,
+    }
+    let sec = SecondaryIndex { schema: ischema, btree: BPlusTree.new(), hash: IntHashIndex.new() }
+    // Backfill existing rows
+    let snap = db.tx_mgr.snapshot_ts()
+    let sv = t.shards.view_linear()
+    for si in 0..sv.len() {
+        Shared.with_mutex(sv[si]) { mut sh =>
+            for bi in 0..sh.blocks.len() {
+                let rc = sh.blocks[bi].row_count
+                for r in 0..rc {
+                    if sh.is_row_visible(bi, r, 0, snap) {
+                        let gid = pack_global_row(si, pack_local_row(bi, r))
+                        let v = sh.blocks[bi].cols[col_idx].get_value(r)
+                        let key_opt: Option<i64> = match v {
+                            .Int(k) => .Some(k)
+                            .Text(txt) => .Some(hash_bytes(txt).to_i64())
+                            _ => .None
+                        }
+                        if key_opt is .Some(k) {
+                            match kind {
+                                .BTree => sec.btree.insert(k, gid)
+                                .Hash => { let _ = sec.hash.insert(k, gid) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !schema.is_temp {
+        let p = std.bytes.Bytes.with_capacity(64)
+        p.push_u32_le(iid)
+        p.push_u32_le(t.id)
+        p.push_u32_le(col_idx.to_u32())
+        p.push_byte(if unique { 1 } else { 0 })
+        p.push_byte(if kind is .Hash { 1 } else { 0 })
+        p.push_u32_le(lower_idx.len().to_u32())
+        p.push_str(lower_idx)
+        let wb = std.bytes.Bytes.with_capacity(p.len() + 32)
+        let _ = frame_wal_record(mut wb, 0, WAL_CREATE_INDEX, p.view_of())
+        let wr = try db.wal.append(mut wb, .Some(true))
+        if wr is .Err(_) {
+            Table.release(move t)
+            fail pg_err("XX000", "failed to write WAL for CREATE INDEX")
+        }
+    }
+    let idx_slot = t.indexes.len_linear()
+    t.indexes.push_linear(Shared.new_mutex(move sec))
+    Shared.with_mutex(db.catalog) { mut core =>
+        core.indexes_by_name.insert(lower_idx, (t.id, idx_slot))
+    }
+    Table.release(move t)
+    let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
+}
+
+/// Write a durable checkpoint file atomically and truncate the WAL.
+pub fn Database.checkpoint(db: Database) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if db.data_dir.len() == 0 { return }
+    db.wal.flush_all()?
+    let ckpt_lsn = s_atomic_load_u64(db.wal.durable_lsn, .Acquire)
+    let commit_ts = db.tx_mgr.snapshot_ts()
+    let out = std.bytes.Bytes.with_capacity(65536)
+    // Header: magic "BPGCKPT2" + lsn + commit_ts + table_count
+    // Version 2 adds durable secondary-index metadata after the table rows.
+    // The loader still accepts the original BPGCKPT1 format.
+    out.push_bytes(b"BPGCKPT2")
+    out.push_u64_le(ckpt_lsn)
+    out.push_u64_le(commit_ts)
+    let schemas = db.list_table_schemas()
+    let persist_count: u32 = 0
+    for s in schemas.view_of() {
+        if !s.is_temp { persist_count += 1 }
+    }
+    out.push_u32_le(persist_count)
+    for s in schemas.view_of() {
+        if s.is_temp { continue }
+        encode_schema(s, mut out)
+        if db.get_table_by_id(s.id) is .Some(t) {
+            let serial: i64 = 1
+            Shared.with_mutex(t.meta) { mut m => serial = m.next_serial }
+            out.push_u64_le(serial.to_u64())
+            let count_at = out.len()
+            out.push_u64_le(0)
+            let written_rows: u64 = 0
+            let sv = t.shards.view_linear()
+            for si in 0..sv.len() {
+                Shared.with_mutex(sv[si]) { mut sh =>
+                    for bi in 0..sh.blocks.len() {
+                        let rc = sh.blocks[bi].row_count
+                        for r in 0..rc {
+                            if sh.is_row_visible(bi, r, 0, commit_ts) {
+                                for c in 0..s.cols.len() {
+                                    encode_value(sh.blocks[bi].cols[c].get_value(r), mut out)
+                                }
+                                written_rows += 1
+                            }
+                        }
+                    }
+                }
+            }
+            out.put_u64_le(count_at, written_rows)
+            Table.release(move t)
+        }
+    }
+    // Persist index definitions as metadata. Index contents are rebuilt from
+    // checkpoint rows, so this section stays compact and deterministic.
+    let index_defs: Vec<IndexSchema> = []
+    for s in schemas.view_of() {
+        if s.is_temp { continue }
+        if db.get_table_by_id(s.id) is .Some(t) {
+            let iv = t.indexes.view_linear()
+            for ii in 0..iv.len() {
+                Shared.with_mutex(iv[ii]) { idx =>
+                    index_defs.push(IndexSchema {
+                        id: idx.schema.id,
+                        name: idx.schema.name.clone(),
+                        table_id: idx.schema.table_id,
+                        table_name: idx.schema.table_name.clone(),
+                        col_idx: idx.schema.col_idx,
+                        unique: idx.schema.unique,
+                        kind: idx.schema.kind,
+                    })
+                }
+            }
+            Table.release(move t)
+        }
+    }
+    out.push_u32_le(index_defs.len().to_u32())
+    for idx in index_defs {
+        out.push_u32_le(idx.id)
+        out.push_u32_le(idx.table_id)
+        out.push_u32_le(idx.col_idx.to_u32())
+        out.push_byte(if idx.unique { 1 } else { 0 })
+        out.push_byte(if idx.kind is .Hash { 1 } else { 0 })
+        out.push_u32_le(idx.name.len().to_u32())
+        out.push_str(idx.name)
+    }
+    let crc = std.hash.crc32c(out.view_of())
+    out.push_u32_le(crc)
+    let ckpt_path = std.path.join(db.data_dir, "checkpoint.bpg")
+    std.sys.Fs.write_durable(ckpt_path, out.view_of(), .Ordered)?
+    db.wal.truncate_after_checkpoint(ckpt_lsn)?
+}
+
+priv fn Database.load_checkpoint(db: Database, raw: [u8]) -> (u64, u32, u32) fails { PgError } {
+    if raw.len() < 32 { fail pg_err("XX000", "corrupt checkpoint file") }
+    let is_v2 = raw[0..8] == b"BPGCKPT2"
+    if raw[0..8] != b"BPGCKPT1" && !is_v2 { fail pg_err("XX000", "bad checkpoint magic") }
+    let body_len = raw.len() - 4
+    let stored_crc = (raw[body_len].to_u32())
+        | (raw[body_len + 1].to_u32() << 8)
+        | (raw[body_len + 2].to_u32() << 16)
+        | (raw[body_len + 3].to_u32() << 24)
+    if std.hash.crc32c(raw[0..body_len]) != stored_crc {
+        fail pg_err("XX000", "checkpoint checksum mismatch")
+    }
+    let pos: u64 = 8
+    let ckpt_lsn = read_u64_le(raw, mut pos)?
+    let commit_ts = read_u64_le(raw, mut pos)?
+    let ntables = read_u32_le(raw, mut pos)?.to_u64()
+    let max_tid: u32 = 0
+    let max_iid: u32 = 0
+    let row_buf: Vec<Value> = []
+    for _ in 0..ntables {
+        let schema = decode_schema(raw, mut pos)?
+        if schema.id > max_tid { max_tid = schema.id }
+        let serial = read_u64_le(raw, mut pos)?.to_i64()
+        let nrows = read_u64_le(raw, mut pos)?
+        let tbl = Table.new(schema)
+        Shared.with_mutex(tbl.meta) { mut m => m.next_serial = serial }
+        let load_res: Result<(), PgError> = try {
+            for r in 0..nrows {
+                row_buf.clear()
+                for _ in 0..schema.cols.len() {
+                    row_buf.push(decode_value(raw, mut pos)?)
+                }
+                let shard_idx = choose_insert_shard(schema, row_buf.view_of(), r)
+                Shared.with_mutex(tbl.shards.view_linear()[shard_idx]) { mut sh =>
+                    let _ = sh.insert_row(schema, row_buf.view_of(), 0, commit_ts)
+                }
+            }
+        }
+        if load_res is .Err(e) {
+            Table.release(move tbl)
+            fail e
+        }
+        s_atomic_store_u64(tbl.row_count, nrows, .Release)
+        Shared.with_mutex(db.catalog) { mut core =>
+            core.tables_by_name.insert(schema.name.clone(), schema.id)
+            core.tables.push_linear(move tbl)
+        }
+    }
+    if is_v2 {
+        let nindexes = read_u32_le(raw, mut pos)?.to_u64()
+        for _ in 0..nindexes {
+            let iid = read_u32_le(raw, mut pos)?
+            let tid = read_u32_le(raw, mut pos)?
+            let col_idx = read_u32_le(raw, mut pos)?.to_u64()
+            let unique = raw[pos] != 0
+            pos += 1
+            let kind = if raw[pos] != 0 { IndexKind.Hash } else { IndexKind.BTree }
+            pos += 1
+            let name = read_str_u32(raw, mut pos)?
+            if iid > max_iid { max_iid = iid }
+            if db.get_table_by_id(tid) is .Some(t) {
+                let schema = t.schema_copy()
+                if col_idx < schema.cols.len() {
+                    let already = false
+                    let iv = t.indexes.view_linear()
+                    for ii in 0..iv.len() {
+                        Shared.with_mutex(iv[ii]) { idx =>
+                            if idx.schema.id == iid || idx.schema.name == name { already = true }
+                        }
+                    }
+                    if !already {
+                        let ischema = IndexSchema { id: iid, name: name.clone(), table_id: tid, table_name: schema.name.clone(), col_idx, unique, kind }
+                        let sec = SecondaryIndex { schema: ischema, btree: BPlusTree.new(), hash: IntHashIndex.new() }
+                        for si in 0..t.shards.view_linear().len() {
+                            Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+                                for bi in 0..sh.blocks.len() {
+                                    for r in 0..sh.blocks[bi].row_count {
+                                        if (sh.blocks[bi].flags[r] & ROW_DELETED) != 0 { continue }
+                                        let v = sh.blocks[bi].cols[col_idx].get_value(r)
+                                        let key_opt: Option<i64> = match v {
+                                            .Int(k) => .Some(k)
+                                            .Text(txt) => .Some(hash_bytes(txt).to_i64())
+                                            _ => .None
+                                        }
+                                        if key_opt is .Some(k) {
+                                            let gid = pack_global_row(si, pack_local_row(bi, r))
+                                            match kind { .BTree => sec.btree.insert(k, gid), .Hash => { let _ = sec.hash.insert(k, gid) } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let slot = t.indexes.len_linear()
+                        t.indexes.push_linear(Shared.new_mutex(move sec))
+                        Shared.with_mutex(db.catalog) { mut core => core.indexes_by_name.insert(name.clone(), (tid, slot)) }
+                    }
+                }
+                Table.release(move t)
+            }
+        }
+    }
+    s_atomic_store_u64(db.tx_mgr.commit_ts, commit_ts, .Release)
+    (ckpt_lsn, max_tid, max_iid)
+}
+
+/// Replay committed WAL records onto the in-memory database state.
+priv fn Database.replay_wal(
+    db: Database,
+    raw: [u8],
+    recs: Vec<WalRecord>,
+    min_lsn: u64,
+    mut max_tid: u32,
+    mut max_iid: u32,
+) -> (u32, u32) fails { PgError } {
+    // Pass 1: find all committed tx_ids
+    let committed: Set<u64> = Set.new()
+    for r in recs {
+        if r.lsn < min_lsn { continue }
+        if r.op == WAL_COMMIT {
+            let _ = committed.insert(r.tx_id)
+        }
+    }
+    let replay_ts = db.tx_mgr.alloc_commit_ts()
+    // Pass 2: redo DDL (tx_id == 0) and committed DML records in LSN order
+    for r in recs {
+        if r.lsn < min_lsn { continue }
+        if r.tx_id != 0 && !committed.contains(r.tx_id) { continue }
+        let p = r.payload_start
+        let end = r.payload_start + r.payload_len
+        let slice = raw[p..end]
+        let pos: u64 = 0
+        match r.op {
+            WAL_CREATE_TABLE => {
+                let schema = decode_schema(slice, mut pos)?
+                if schema.id > max_tid { max_tid = schema.id }
+                if db.get_table_by_id(schema.id) is .Some(existing) {
+                    Table.release(move existing)
+                } else {
+                    let tbl = Table.new(schema)
+                    Shared.with_mutex(db.catalog) { mut core =>
+                        core.tables_by_name.insert(schema.name.clone(), schema.id)
+                        core.tables.push_linear(move tbl)
+                    }
+                }
+            }
+            WAL_DROP_TABLE => {
+                let tid = read_u32_le(slice, mut pos)?
+                Shared.with_mutex(db.catalog) { mut core =>
+                    let old = std.mem.replace(mut core.tables, Vec.new_linear())
+                    let kept: Vec<Table> = Vec.new_linear()
+                    Vec.drain_with(move old) { move t =>
+                        if t.id == tid {
+                            let s = t.schema_copy()
+                            let _ = core.tables_by_name.remove(s.name)
+                            Table.release(move t)
+                        } else {
+                            kept.push_linear(move t)
+                        }
+                    }
+                    let eo = std.mem.replace(mut core.tables, move kept)
+                    Vec.drain_with(move eo) { move t => Table.release(move t) }
+                }
+            }
+            WAL_TRUNCATE => {
+                let tid = read_u32_le(slice, mut pos)?
+                if db.get_table_by_id(tid) is .Some(t) {
+                    t.clear_all()
+                    Table.release(move t)
+                }
+            }
+            WAL_INSERT => {
+                let tid = read_u32_le(slice, mut pos)?
+                let shard_idx = read_u64_le(slice, mut pos)?
+                let ncols = read_u32_le(slice, mut pos)?.to_u64()
+                let vals: Vec<Value> = Vec.with_capacity(ncols)
+                for _ in 0..ncols { vals.push(decode_value(slice, mut pos)?) }
+                if db.get_table_by_id(tid) is .Some(t) {
+                    let s = t.schema_copy()
+                    let sh_i = shard_idx & SHARD_MASK
+                    Shared.with_mutex(t.shards.view_linear()[sh_i]) { mut sh =>
+                        let _ = sh.insert_row(s, vals.view_of(), 0, replay_ts)
+                    }
+                    let _ = s_atomic_add_u64(t.row_count, 1, .Relaxed)
+                    Table.release(move t)
+                }
+            }
+            WAL_UPDATE => {
+                let tid = read_u32_le(slice, mut pos)?
+                let shard_idx = read_u64_le(slice, mut pos)? & SHARD_MASK
+                let local_row = read_u64_le(slice, mut pos)?
+                let nchanges = read_u32_le(slice, mut pos)?.to_u64()
+                if db.get_table_by_id(tid) is .Some(t) {
+                    let ur: Result<(), PgError> = try {
+                        Shared.with_mutex(t.shards.view_linear()[shard_idx]) { mut sh =>
+                            let bi = row_block(local_row)
+                            let si = row_slot(local_row)
+                            if bi < sh.blocks.len() && si < sh.blocks[bi].row_count {
+                                for _ in 0..nchanges {
+                                    let ci = read_u32_le(slice, mut pos)?.to_u64()
+                                    let nv = decode_value(slice, mut pos)?
+                                    let _ = sh.update_col_inplace(local_row, ci, nv, 0, replay_ts)
+                                }
+                            }
+                        }
+                    }
+                    Table.release(move t)
+                    ur?
+                }
+            }
+            WAL_DELETE => {
+                let tid = read_u32_le(slice, mut pos)?
+                let shard_idx = read_u64_le(slice, mut pos)? & SHARD_MASK
+                let local_row = read_u64_le(slice, mut pos)?
+                if db.get_table_by_id(tid) is .Some(t) {
+                    let s = t.schema_copy()
+                    Shared.with_mutex(t.shards.view_linear()[shard_idx]) { mut sh =>
+                        let bi = row_block(local_row)
+                        let si = row_slot(local_row)
+                        if bi < sh.blocks.len() && si < sh.blocks[bi].row_count {
+                            sh.delete_row(s, local_row, 0, replay_ts)
+                        }
+                    }
+                    Table.release(move t)
+                }
+            }
+            WAL_ADD_COLUMN => {
+                let tid = read_u32_le(slice, mut pos)?
+                let col = decode_col_def(slice, mut pos)?
+                if db.get_table_by_id(tid) is .Some(t) {
+                    let current = t.schema_copy()
+                    // A checkpoint can already contain this DDL. Keep replay
+                    // idempotent by matching the column name before appending.
+                    if current.find_col(col.name) is .Some(_) {
+                        Table.release(move t)
+                    } else {
+                    let def = col.default_value()
+                    Shared.with_mutex(t.meta) { mut m => m.schema.cols.push(col.clone()) }
+                    for si in 0..t.shards.view_linear().len() {
+                        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+                            for bi in 0..sh.blocks.len() {
+                                let rc = sh.blocks[bi].row_count
+                                let cb = ColumnBlock.new(col.ty, rc)
+                                for _ in 0..rc { cb.push_value(def) }
+                                sh.blocks[bi].cols.push(move cb)
+                            }
+                        }
+                    }
+                    Table.release(move t)
+                    }
+                }
+            }
+            WAL_ADD_PK => {
+                let tid = read_u32_le(slice, mut pos)?
+                let col_idx = read_u32_le(slice, mut pos)?.to_u64()
+                if db.get_table_by_id(tid) is .Some(t) {
+                    let ns = t.schema_copy()
+                    if ns.pk_col is .Some(existing_pk) && existing_pk == col_idx {
+                        Table.release(move t)
+                    } else if col_idx >= ns.cols.len() {
+                        Table.release(move t)
+                    } else {
+                    ns.pk_col = .Some(col_idx)
+                    ns.cols[col_idx].is_pk = true
+                    ns.cols[col_idx].is_unique = true
+                    ns.cols[col_idx].nullable = false
+                    Shared.with_mutex(t.meta) { mut m => m.schema = ns.clone() }
+                    let rows: Vec<Vec<Value>> = []
+                    let rb: Vec<Value> = []
+                    let snap = db.tx_mgr.snapshot_ts()
+                    for si in 0..t.shards.view_linear().len() {
+                        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+                            for bi in 0..sh.blocks.len() {
+                                for r in 0..sh.blocks[bi].row_count {
+                                    if sh.is_row_visible(bi, r, 0, snap) {
+                                        sh.read_row_mvcc(bi, r, ns.cols.len(), 0, snap, mut rb)
+                                        rows.push(rb.clone())
+                                    }
+                                }
+                            }
+                            sh.blocks.clear()
+                            sh.free_slots.clear()
+                            sh.undo_log = []
+                            sh.pk_int.clear()
+                            sh.pk_text.clear()
+                            sh.live_rows = 0
+                        }
+                    }
+                    let cts = db.tx_mgr.alloc_commit_ts()
+                    let seq: u64 = 0
+                    for row in rows {
+                        let dst = choose_insert_shard(ns, row.view_of(), seq)
+                        Shared.with_mutex(t.shards.view_linear()[dst]) { mut sh =>
+                            let _ = sh.insert_row(ns, row.view_of(), 0, cts)
+                        }
+                        seq += 1
+                    }
+                    Table.release(move t)
+                    }
+                }
+            }
+            WAL_CREATE_INDEX => {
+                let iid = read_u32_le(slice, mut pos)?
+                let tid = read_u32_le(slice, mut pos)?
+                let col_idx = read_u32_le(slice, mut pos)?.to_u64()
+                let unique = slice[pos] != 0
+                pos += 1
+                let kind = if slice[pos] != 0 { IndexKind.Hash } else { IndexKind.BTree }
+                pos += 1
+                let name = read_str_u32(slice, mut pos)?
+                if iid > max_iid { max_iid = iid }
+                if db.get_table_by_id(tid) is .Some(t) {
+                    let schema = t.schema_copy()
+                    let already = false
+                    let iv0 = t.indexes.view_linear()
+                    for ii in 0..iv0.len() {
+                        Shared.with_mutex(iv0[ii]) { idx =>
+                            if idx.schema.id == iid || idx.schema.name == name { already = true }
+                        }
+                    }
+                    if already {
+                        Table.release(move t)
+                    } else {
+                    let ischema = IndexSchema { id: iid, name: name.clone(), table_id: tid, table_name: schema.name.clone(), col_idx, unique, kind }
+                    let sec = SecondaryIndex { schema: ischema, btree: BPlusTree.new(), hash: IntHashIndex.new() }
+                    let sv = t.shards.view_linear()
+                    for si in 0..sv.len() {
+                        Shared.with_mutex(sv[si]) { mut sh =>
+                            for bi in 0..sh.blocks.len() {
+                                for r in 0..sh.blocks[bi].row_count {
+                                    let v = sh.blocks[bi].cols[col_idx].get_value(r)
+                                    let key_opt: Option<i64> = match v {
+                                        .Int(k) => .Some(k)
+                                        .Text(txt) => .Some(hash_bytes(txt).to_i64())
+                                        _ => .None
+                                    }
+                                    if key_opt is .Some(k) {
+                                        let gid = pack_global_row(si, pack_local_row(bi, r))
+                                        match kind { .BTree => sec.btree.insert(k, gid), .Hash => { let _ = sec.hash.insert(k, gid) } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let slot = t.indexes.len_linear()
+                    t.indexes.push_linear(Shared.new_mutex(move sec))
+                    Shared.with_mutex(db.catalog) { mut core => core.indexes_by_name.insert(name, (tid, slot)) }
+                    Table.release(move t)
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    let _ = max_iid
+    (max_tid, max_iid)
+}
+
+@inline
+pub fn choose_insert_shard(schema: TableSchema, vals: [Value], fallback_seq: u64) -> u64 {
+    if schema.pk_col is .Some(pk_c) {
+        match vals[pk_c] {
+            .Int(k) => return pk_shard_for_int(k)
+            .Text(t) => return pk_shard_for_text(t)
+            _ => ()
+        }
+    }
+    fallback_seq & SHARD_MASK
+}

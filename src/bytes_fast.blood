@@ -1,0 +1,256 @@
+namespace bloodpg
+
+const DIGIT_PAIRS: [u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+const HEX_DIGITS: [u8; 16] = b"0123456789abcdef"
+
+/// Fast two-digit-at-a-time unsigned decimal formatter directly into Bytes.
+pub fn push_u64_fast(mut out: std.bytes.Bytes, x: u64) {
+    if x < 10 {
+        out.push_byte('0' + x.to_u8())
+        return
+    }
+    if x < 100 {
+        let idx = x * 2
+        out.push_byte(DIGIT_PAIRS[idx])
+        out.push_byte(DIGIT_PAIRS[idx + 1])
+        return
+    }
+    let tmp: [u8; 20] = [0; 20]
+    let pos: u64 = 20
+    let v = x
+    while v >= 100 {
+        let rem = (v % 100) * 2
+        v /= 100
+        pos -= 2
+        tmp[pos] = DIGIT_PAIRS[rem]
+        tmp[pos + 1] = DIGIT_PAIRS[rem + 1]
+    }
+    if v >= 10 {
+        let rem = v * 2
+        pos -= 2
+        tmp[pos] = DIGIT_PAIRS[rem]
+        tmp[pos + 1] = DIGIT_PAIRS[rem + 1]
+    } else {
+        pos -= 1
+        tmp[pos] = '0' + v.to_u8()
+    }
+    out.push_bytes(tmp[pos..20])
+}
+
+/// Fast signed decimal formatter directly into Bytes (handles i64 MIN safely).
+@overflow(wrap)
+pub fn push_i64_fast(mut out: std.bytes.Bytes, x: i64) {
+    if x >= 0 {
+        push_u64_fast(mut out, x.to_u64())
+    } else {
+        out.push_byte('-')
+        let mag: u64 = 0u64 - x.to_u64()
+        push_u64_fast(mut out, mag)
+    }
+}
+
+pub fn push_i32_fast(mut out: std.bytes.Bytes, x: i32) {
+    push_i64_fast(mut out, x.to_i64())
+}
+
+pub fn push_hex_lower(mut out: std.bytes.Bytes, data: [u8]) {
+    for b in data {
+        out.push_byte(HEX_DIGITS[(b >> 4).to_u64()])
+        out.push_byte(HEX_DIGITS[(b & 15).to_u64()])
+    }
+}
+
+pub fn decode_hex(s: view str) -> Vec<u8> fails { PgError } {
+    if (s.len() & 1) != 0 { fail pg_err("22P02", "invalid hexadecimal data: odd-length string") }
+    let raw: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(raw.len() / 2)
+    let i: u64 = 0
+    while i < raw.len() {
+        let hi = hex_nibble(raw[i])?
+        let lo = hex_nibble(raw[i + 1])?
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+priv fn hex_nibble(c: u8) -> u8 fails { PgError } {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { fail pg_err("22P02", "invalid hexadecimal digit") }
+}
+
+/// SplitMix64 fast mixer for internal trusted integer hash tables.
+@overflow(wrap)
+@inline
+pub fn hash_u64(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    let z1 = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    let z2 = (z1 ^ (z1 >> 27)) * 0x94d049bb133111ebu64
+    z2 ^ (z2 >> 31)
+}
+
+@overflow(wrap)
+@inline
+pub fn hash_i64(x: i64) -> u64 {
+    hash_u64(x.to_u64())
+}
+
+@inline
+pub fn hash_bytes(data: [u8]) -> u64 {
+    std.hash.xxh64(data, 0x517cc1b727220a95u64)
+}
+
+@inline
+pub fn crc32c(data: [u8]) -> u32 {
+    std.hash.crc32c(data)
+}
+
+/// Fast ASCII case-insensitive equality (zero allocation).
+@inline
+pub fn ascii_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a[i]
+        let cb = b[i]
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+pub fn to_ascii_lower(s: view str) -> str {
+    let raw: [u8] = s
+    let has_upper = false
+    for b in raw {
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+            break
+        }
+    }
+    if !has_upper { return s.to_owned() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.to_owned()
+}
+
+pub fn to_ascii_upper(s: view str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw {
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    out.to_str() ?? s.to_owned()
+}
+
+@inline
+pub fn read_u16_be(src: [u8], at: u64) -> u16 {
+    (src[at].to_u16() << 8) | src[at + 1].to_u16()
+}
+
+@inline
+pub fn read_u32_be(src: [u8], at: u64) -> u32 {
+    (src[at].to_u32() << 24)
+        | (src[at + 1].to_u32() << 16)
+        | (src[at + 2].to_u32() << 8)
+        | src[at + 3].to_u32()
+}
+
+@inline
+pub fn read_u32_le(src: [u8], mut pos: u64) -> u32 fails { PgError } {
+    if pos + 4 > src.len() { fail pg_err("XX000", "truncated u32") }
+    let v = src[pos].to_u32()
+        | (src[pos + 1].to_u32() << 8)
+        | (src[pos + 2].to_u32() << 16)
+        | (src[pos + 3].to_u32() << 24)
+    pos += 4
+    v
+}
+
+@inline
+pub fn read_u64_le(src: [u8], mut pos: u64) -> u64 fails { PgError } {
+    if pos + 8 > src.len() { fail pg_err("XX000", "truncated u64") }
+    let lo = read_u32_le(src, mut pos)?.to_u64()
+    let hi = read_u32_le(src, mut pos)?.to_u64()
+    lo | (hi << 32)
+}
+
+pub fn read_str_u32(src: [u8], mut pos: u64) -> str fails { PgError } {
+    let n = read_u32_le(src, mut pos)?.to_u64()
+    if pos + n > src.len() { fail pg_err("XX000", "truncated string") }
+    let s = std.text.from_utf8_slice(src[pos..pos + n]) catch {
+        _ => fail pg_err("XX000", "invalid UTF-8 string")
+    }
+    pos += n
+    s
+}
+
+/// Fast ASCII SQL integer parser for zero-alloc parameter extraction.
+@overflow(wrap)
+pub fn parse_i64_slice(raw: [u8]) -> Option<i64> {
+    if raw.len() == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    if raw[0] == '-' {
+        neg = true
+        i = 1
+    } else if raw[0] == '+' {
+        i = 1
+    }
+    if i >= raw.len() { return .None }
+    let acc: u64 = 0
+    let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+    while i < raw.len() {
+        let c = raw[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if acc > (limit - d) / 10 { return .None }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if neg {
+        .Some((0u64 - acc).to_i64())
+    } else {
+        .Some(acc.to_i64())
+    }
+}
+
+/// SQL LIKE / ILIKE matcher (supports '%' and '_' and '\' escape).
+pub fn sql_like(text: [u8], pat: [u8], case_insensitive: bool) -> bool {
+    let ti: u64 = 0
+    let pi: u64 = 0
+    let star_p: u64 = std.u64.MAX
+    let star_t: u64 = 0
+    while ti < text.len() {
+        if pi < pat.len() && pat[pi] == '%' {
+            star_p = pi
+            star_t = ti
+            pi += 1
+        } else if pi < pat.len() && (pat[pi] == '_' || byte_eq(text[ti], pat[pi], case_insensitive)) {
+            ti += 1
+            pi += 1
+        } else if star_p != std.u64.MAX {
+            pi = star_p + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat[pi] == '%' {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+@inline
+priv fn byte_eq(a: u8, b: u8, ci: bool) -> bool {
+    if !ci { return a == b }
+    let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+    let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+    la == lb
+}

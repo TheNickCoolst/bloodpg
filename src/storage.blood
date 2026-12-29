@@ -1,0 +1,2042 @@
+namespace bloodpg
+
+/// Hybrid PAX-columnar block engine with HyPer/Umbra-style in-place MVCC + delta undo chains.
+pub const BLOCK_SHIFT: u64 = 12
+pub const BLOCK_SIZE: u64 = 4096
+pub const BLOCK_MASK: u64 = 4095
+pub const NO_ROW: u64 = std.u64.MAX
+pub const NO_UNDO: u64 = 0
+
+/// Shards per table for high-concurrency OLTP across all CPU cores.
+pub const TABLE_SHARDS: u64 = 64
+pub const SHARD_MASK: u64 = 63
+
+/// Row MVCC flag bits.
+pub const ROW_COMMITTED: u8 = 1
+pub const ROW_DELETED: u8 = 2
+pub const ROW_LOCKED: u8 = 4
+
+/// Encode (block_idx, slot_idx) within a shard.
+@inline
+pub fn pack_local_row(block_idx: u64, slot_idx: u64) -> u64 {
+    (block_idx << BLOCK_SHIFT) | slot_idx
+}
+
+@inline
+pub fn row_block(local_row: u64) -> u64 {
+    local_row >> BLOCK_SHIFT
+}
+
+@inline
+pub fn row_slot(local_row: u64) -> u64 {
+    local_row & BLOCK_MASK
+}
+
+/// Encode (shard_idx, local_row) as a table-global RowId.
+@inline
+pub fn pack_global_row(shard_idx: u64, local_row: u64) -> u64 {
+    (shard_idx << 48) | local_row
+}
+
+@inline
+pub fn global_shard(gid: u64) -> u64 {
+    gid >> 48
+}
+
+@inline
+pub fn global_local(gid: u64) -> u64 {
+    gid & 0x0000_FFFF_FFFF_FFFF
+}
+
+/// Dense typed column array inside a single 4096-row PAX block, with null bitmap and zone map.
+/// Uses flat vectors (unused ones have cap == 0, zero heap alloc) for direct zero-match indexing.
+@derive(Copy, Eq)
+pub enum ColKind {
+    I32
+    I64
+    F64
+    Bool
+    Text
+    Bytes
+}
+
+pub struct ColumnBlock {
+    pub kind: ColKind
+    pub i32s: Vec<i32>
+    pub i64s: Vec<i64>
+    pub f64s: Vec<f64>
+    pub bools: Vec<u8>
+    pub text_data: Vec<u8>
+    pub text_offs: Vec<u32>
+    pub text_lens: Vec<u32>
+    pub text_count: u64 = 0
+    pub blobs: Vec<Vec<u8>>
+    pub nulls: Vec<u64>
+    pub has_nulls: bool = false
+    pub null_count: u64 = 0
+    pub min_i64: i64 = std.i64.MAX
+    pub max_i64: i64 = std.i64.MIN
+    pub min_f64: f64 = 1.0e308
+    pub max_f64: f64 = -1.0e308
+    pub has_stats: bool = false
+}
+
+pub fn ColumnBlock.new(ty: TypeId, cap: u64) -> ColumnBlock {
+    let kind: ColKind = match ty {
+        .Int2 | .Int4 | .Date => .I32
+        .Int8 | .Timestamp => .I64
+        .Float4 | .Float8 => .F64
+        .Bool => .Bool
+        .Text | .Numeric => .Text
+        .Bytea => .Bytes
+    }
+    ColumnBlock {
+        kind,
+        i32s: if kind is .I32 { Vec.with_capacity(cap) } else { [] },
+        i64s: if kind is .I64 { Vec.with_capacity(cap) } else { [] },
+        f64s: if kind is .F64 { Vec.with_capacity(cap) } else { [] },
+        bools: if kind is .Bool { Vec.with_capacity(cap) } else { [] },
+        text_data: [],
+        text_offs: [],
+        text_lens: [],
+        text_count: 0,
+        blobs: if kind is .Bytes { Vec.with_capacity(cap) } else { [] },
+        nulls: [],
+        has_nulls: false,
+        null_count: 0,
+        min_i64: std.i64.MAX,
+        max_i64: std.i64.MIN,
+        min_f64: 1.0e308,
+        max_f64: -1.0e308,
+        has_stats: false,
+    }
+}
+
+@inline
+pub fn ColumnBlock.text_slice(cb: ColumnBlock, slot: u64) -> [u8] {
+    if cb.text_offs.len() == 0 { return b"" }
+    let ln = cb.text_lens[slot].to_u64()
+    if ln == 0 { return b"" }
+    let off = cb.text_offs[slot].to_u64()
+    cb.text_data.view_range(off, off + ln)
+}
+
+@inline
+pub fn ColumnBlock.push_text_bytes(mut cb: ColumnBlock, raw: [u8]) {
+    if raw.len() == 0 {
+        if cb.text_offs.len() > 0 {
+            cb.text_offs.push(0)
+            cb.text_lens.push(0)
+        }
+        cb.text_count += 1
+        return
+    }
+    if cb.text_offs.len() == 0 {
+        cb.text_offs = Vec.filled(cb.text_count, 0)
+        cb.text_lens = Vec.filled(cb.text_count, 0)
+    }
+    let n = cb.text_offs.len()
+    if n > 0 {
+        let po = cb.text_offs[n - 1]
+        let pl = cb.text_lens[n - 1]
+        if pl.to_u64() == raw.len() && cb.text_data.view_range(po.to_u64(), po.to_u64() + pl.to_u64()) == raw {
+            cb.text_offs.push(po)
+            cb.text_lens.push(pl)
+            cb.text_count += 1
+            return
+        }
+    }
+    let off = cb.text_data.len().to_u32()
+    cb.text_data.push_bytes(raw)
+    cb.text_offs.push(off)
+    cb.text_lens.push(raw.len().to_u32())
+    cb.text_count += 1
+}
+
+@inline
+priv fn ColumnBlock.set_text_bytes(mut cb: ColumnBlock, slot: u64, raw: [u8]) {
+    if raw.len() == 0 {
+        if cb.text_offs.len() == 0 { return }
+        cb.text_offs[slot] = 0
+        cb.text_lens[slot] = 0
+        return
+    }
+    if cb.text_offs.len() == 0 {
+        cb.text_offs = Vec.filled(cb.text_count, 0)
+        cb.text_lens = Vec.filled(cb.text_count, 0)
+    }
+    let n = cb.text_offs.len()
+    if n > 0 {
+        let po = cb.text_offs[n - 1]
+        let pl = cb.text_lens[n - 1]
+        if pl.to_u64() == raw.len() && cb.text_data.view_range(po.to_u64(), po.to_u64() + pl.to_u64()) == raw {
+            cb.text_offs[slot] = po
+            cb.text_lens[slot] = pl
+            return
+        }
+    }
+    let off = cb.text_data.len().to_u32()
+    cb.text_data.push_bytes(raw)
+    cb.text_offs[slot] = off
+    cb.text_lens[slot] = raw.len().to_u32()
+}
+
+pub fn ColumnBlock.pop_last(mut cb: ColumnBlock) {
+    let n = cb.len()
+    if n == 0 { return }
+    let slot = n - 1
+    if cb.is_null(slot) {
+        cb.set_null(slot, false)
+        if cb.null_count > 0 { cb.null_count -= 1 }
+    }
+    match cb.kind {
+        .I32 => { let _ = cb.i32s.pop() ?? 0 }
+        .I64 => { let _ = cb.i64s.pop() ?? 0 }
+        .F64 => { let _ = cb.f64s.pop() ?? 0.0 }
+        .Bool => { let _ = cb.bools.pop() ?? 0 }
+        .Text => {
+            if cb.text_count > 0 { cb.text_count -= 1 }
+            if cb.text_offs.len() > 0 {
+                let o = cb.text_offs.pop() ?? 0
+                let l = cb.text_lens.pop() ?? 0
+                let left = cb.text_offs.len()
+                if l > 0 && o.to_u64() + l.to_u64() == cb.text_data.len() && (left == 0 || cb.text_offs[left - 1] != o) {
+                    cb.text_data.truncate(o.to_u64())
+                }
+            }
+        }
+        .Bytes => { let _ = cb.blobs.pop() ?? [] }
+    }
+}
+
+@inline
+pub fn ColumnBlock.is_null(cb: ColumnBlock, slot: u64) -> bool {
+    if !cb.has_nulls || cb.nulls.len() == 0 { return false }
+    let word = slot >> 6
+    let bit = slot & 63
+    ((cb.nulls[word] >> bit) & 1) != 0
+}
+
+@inline
+priv fn ColumnBlock.set_null(mut cb: ColumnBlock, slot: u64, is_null: bool) {
+    let word = slot >> 6
+    let bit = slot & 63
+    let mask: u64 = 1u64 << bit
+    if is_null {
+        if cb.nulls.len() == 0 {
+            cb.nulls = Vec.filled(64, 0)
+        }
+        cb.nulls[word] = cb.nulls[word] | mask
+        cb.has_nulls = true
+    } else if cb.has_nulls && cb.nulls.len() > 0 {
+        cb.nulls[word] = cb.nulls[word] & (mask ^ std.u64.MAX)
+    }
+}
+
+priv fn ColumnBlock.update_stats_i64(mut cb: ColumnBlock, v: i64) {
+    if !cb.has_stats {
+        cb.min_i64 = v
+        cb.max_i64 = v
+        cb.has_stats = true
+    } else {
+        if v < cb.min_i64 { cb.min_i64 = v }
+        if v > cb.max_i64 { cb.max_i64 = v }
+    }
+}
+
+priv fn ColumnBlock.update_stats_f64(mut cb: ColumnBlock, v: f64) {
+    if !cb.has_stats {
+        cb.min_f64 = v
+        cb.max_f64 = v
+        cb.has_stats = true
+    } else {
+        if v < cb.min_f64 { cb.min_f64 = v }
+        if v > cb.max_f64 { cb.max_f64 = v }
+    }
+}
+
+pub fn ColumnBlock.push_value(mut cb: ColumnBlock, v: Value) {
+    let slot = cb.len()
+    let is_null = v is .Null
+    if is_null {
+        cb.set_null(slot, true)
+        cb.null_count += 1
+    }
+    match cb.kind {
+        .I32 => {
+            let n: i32 = match v { .Int(i) => i.to_i32(), _ => 0 }
+            cb.i32s.push(n)
+            if !is_null { cb.update_stats_i64(n.to_i64()) }
+        }
+        .I64 => {
+            let n: i64 = match v { .Int(i) => i, _ => 0 }
+            cb.i64s.push(n)
+            if !is_null { cb.update_stats_i64(n) }
+        }
+        .F64 => {
+            let f: f64 = match v { .Float(x) => x, .Int(i) => i.to_f64(), _ => 0.0 }
+            cb.f64s.push(f)
+            if !is_null { cb.update_stats_f64(f) }
+        }
+        .Bool => {
+            let b: u8 = match v { .Bool(x) => if x { 1 } else { 0 }, _ => 0 }
+            cb.bools.push(b)
+        }
+        .Text => {
+            match v {
+                .Text(t) => cb.push_text_bytes(t)
+                _ => cb.push_text_bytes(b"")
+            }
+        }
+        .Bytes => {
+            let raw: Vec<u8> = match v { .Bytes(b) => b.clone(), _ => [] }
+            cb.blobs.push(move raw)
+        }
+    }
+}
+
+/// Append a direct column value from `src` block/slot into `dst` block without Value boxing.
+pub fn ColumnBlock.push_from(mut dst: ColumnBlock, src: ColumnBlock, src_slot: u64) {
+    let slot = dst.len()
+    let is_null = src.is_null(src_slot)
+    if is_null {
+        dst.set_null(slot, true)
+        dst.null_count += 1
+    }
+    match dst.kind {
+        .I32 => {
+            let n = if is_null { 0i32 } else { src.i32s[src_slot] }
+            dst.i32s.push(n)
+            if !is_null { dst.update_stats_i64(n.to_i64()) }
+        }
+        .I64 => {
+            let n = if is_null { 0i64 } else { src.i64s[src_slot] }
+            dst.i64s.push(n)
+            if !is_null { dst.update_stats_i64(n) }
+        }
+        .F64 => {
+            let f = if is_null { 0.0 } else { src.f64s[src_slot] }
+            dst.f64s.push(f)
+            if !is_null { dst.update_stats_f64(f) }
+        }
+        .Bool => {
+            dst.bools.push(if is_null { 0 } else { src.bools[src_slot] })
+        }
+        .Text => {
+            if is_null { dst.push_text_bytes(b"") }
+            else { dst.push_text_bytes(src.text_slice(src_slot)) }
+        }
+        .Bytes => {
+            let raw: Vec<u8> = if is_null { [] } else { src.blobs[src_slot].clone() }
+            dst.blobs.push(move raw)
+        }
+    }
+}
+
+pub fn ColumnBlock.push_i64_direct(mut cb: ColumnBlock, v: i64) {
+    match cb.kind {
+        .I32 => {
+            let n = v.to_i32()
+            cb.i32s.push(n)
+            cb.update_stats_i64(n.to_i64())
+        }
+        .I64 => {
+            cb.i64s.push(v)
+            cb.update_stats_i64(v)
+        }
+        .F64 => {
+            let f = v.to_f64()
+            cb.f64s.push(f)
+            cb.update_stats_f64(f)
+        }
+        .Bool => cb.bools.push(if v != 0 { 1 } else { 0 })
+        .Text => {
+            let s = std.text.show(v)
+            cb.push_text_bytes(s)
+        }
+        .Bytes => cb.blobs.push([])
+    }
+}
+
+pub fn ColumnBlock.push_null_direct(mut cb: ColumnBlock) {
+    let slot = cb.len()
+    cb.set_null(slot, true)
+    cb.null_count += 1
+    match cb.kind {
+        .I32 => cb.i32s.push(0)
+        .I64 => cb.i64s.push(0)
+        .F64 => cb.f64s.push(0.0)
+        .Bool => cb.bools.push(0)
+        .Text => cb.push_text_bytes(b"")
+        .Bytes => cb.blobs.push([])
+    }
+}
+
+pub fn ColumnBlock.push_text_direct(mut cb: ColumnBlock, raw: [u8]) {
+    cb.push_text_bytes(raw)
+}
+
+pub fn ColumnBlock.push_f64_direct(mut cb: ColumnBlock, f: f64) {
+    cb.f64s.push(f)
+    cb.update_stats_f64(f)
+}
+
+pub fn ColumnBlock.push_bool_direct(mut cb: ColumnBlock, b: bool) {
+    cb.bools.push(if b { 1 } else { 0 })
+}
+
+pub fn ColumnBlock.push_bytes_direct(mut cb: ColumnBlock, move raw: Vec<u8>) {
+    cb.blobs.push(move raw)
+}
+
+pub fn ColumnBlock.set_value(mut cb: ColumnBlock, slot: u64, v: Value) {
+    let is_null = v is .Null
+    let was_null = cb.is_null(slot)
+    cb.set_null(slot, is_null)
+    if is_null && !was_null { cb.null_count += 1 }
+    if !is_null && was_null && cb.null_count > 0 { cb.null_count -= 1 }
+    match cb.kind {
+        .I32 => {
+            let n: i32 = match v { .Int(i) => i.to_i32(), _ => 0 }
+            cb.i32s[slot] = n
+            if !is_null { cb.update_stats_i64(n.to_i64()) }
+        }
+        .I64 => {
+            let n: i64 = match v { .Int(i) => i, _ => 0 }
+            cb.i64s[slot] = n
+            if !is_null { cb.update_stats_i64(n) }
+        }
+        .F64 => {
+            let f: f64 = match v { .Float(x) => x, .Int(i) => i.to_f64(), _ => 0.0 }
+            cb.f64s[slot] = f
+            if !is_null { cb.update_stats_f64(f) }
+        }
+        .Bool => {
+            cb.bools[slot] = match v { .Bool(x) => if x { 1 } else { 0 }, _ => 0 }
+        }
+        .Text => {
+            match v {
+                .Text(t) => cb.set_text_bytes(slot, t)
+                _ => cb.set_text_bytes(slot, b"")
+            }
+        }
+        .Bytes => {
+            let raw: Vec<u8> = match v { .Bytes(b) => b.clone(), _ => [] }
+            let _ = std.mem.replace(mut cb.blobs[slot], move raw)
+        }
+    }
+}
+
+@inline
+pub fn ColumnBlock.get_value(cb: ColumnBlock, slot: u64) -> Value {
+    if cb.is_null(slot) { return .Null }
+    match cb.kind {
+        .I32 => .Int(cb.i32s[slot].to_i64())
+        .I64 => .Int(cb.i64s[slot])
+        .F64 => .Float(cb.f64s[slot])
+        .Bool => .Bool(cb.bools[slot] != 0)
+        .Text => .Text(std.text.from_utf8_slice(cb.text_slice(slot)) ?? "")
+        .Bytes => .Bytes(cb.blobs[slot].clone())
+    }
+}
+
+@inline
+pub fn ColumnBlock.get_i64_fast(cb: ColumnBlock, slot: u64) -> i64 {
+    match cb.kind {
+        .I32 => cb.i32s[slot].to_i64()
+        .I64 => cb.i64s[slot]
+        .F64 => cb.f64s[slot].to_i64()
+        .Bool => cb.bools[slot].to_i64()
+        _ => 0
+    }
+}
+
+@inline
+pub fn ColumnBlock.set_i64_fast(mut cb: ColumnBlock, slot: u64, val: i64) {
+    cb.set_null(slot, false)
+    match cb.kind {
+        .I32 => {
+            let v = val.to_i32()
+            cb.i32s[slot] = v
+            cb.update_stats_i64(v.to_i64())
+        }
+        .I64 => {
+            cb.i64s[slot] = val
+            cb.update_stats_i64(val)
+        }
+        .F64 => {
+            let f = val.to_f64()
+            cb.f64s[slot] = f
+            cb.update_stats_f64(f)
+        }
+        _ => ()
+    }
+}
+
+pub fn ColumnBlock.len(cb: ColumnBlock) -> u64 {
+    match cb.kind {
+        .I32 => cb.i32s.len()
+        .I64 => cb.i64s.len()
+        .F64 => cb.f64s.len()
+        .Bool => cb.bools.len()
+        .Text => cb.text_count
+        .Bytes => cb.blobs.len()
+    }
+}
+
+/// Zone-map check: returns true if block can be completely skipped for `col OP target`.
+pub fn ColumnBlock.can_skip_i64(cb: ColumnBlock, op: u8, target: i64) -> bool {
+    if !cb.has_stats { return false }
+    // op: 1 = Eq, 2 = Gt, 3 = Ge, 4 = Lt, 5 = Le
+    match op {
+        1 => target < cb.min_i64 || target > cb.max_i64
+        2 => cb.max_i64 <= target
+        3 => cb.max_i64 < target
+        4 => cb.min_i64 >= target
+        5 => cb.min_i64 > target
+        _ => false
+    }
+}
+
+/// SIMD AVX2 sum of i32 column block (zero-null, all-visible fast path).
+pub fn simd_sum_i32(xs: [i32], count: u64) -> i64 {
+    let i: u64 = 0
+    let acc: i64 = 0
+    while i + 8 <= count {
+        let v = std.simd.i32x8.load_slice(xs, i)
+        let arr = std.simd.i32x8.to_array(v)
+        acc = acc + arr[0].to_i64() + arr[1].to_i64() + arr[2].to_i64() + arr[3].to_i64()
+            + arr[4].to_i64() + arr[5].to_i64() + arr[6].to_i64() + arr[7].to_i64()
+        i += 8
+    }
+    while i < count {
+        acc += xs[i].to_i64()
+        i += 1
+    }
+    acc
+}
+
+/// SIMD AVX2 sum of f64 column block (zero-null, all-visible fast path).
+pub fn simd_sum_f64(xs: [f64], count: u64) -> f64 {
+    let i: u64 = 0
+    let acc_v = std.simd.f64x4.splat(0.0)
+    while i + 4 <= count {
+        let v = std.simd.f64x4.load_slice(xs, i)
+        acc_v = std.simd.f64x4.add(acc_v, v)
+        i += 4
+    }
+    let acc = std.simd.f64x4.reduce_add(acc_v)
+    while i < count {
+        acc += xs[i]
+        i += 1
+    }
+    acc
+}
+
+/// Tight loop sum of i64 column block (auto-vectorized by LLVM with AVX2).
+@overflow(wrap)
+pub fn fast_sum_i64(xs: [i64], count: u64) -> i64 {
+    let acc0: i64 = 0
+    let acc1: i64 = 0
+    let acc2: i64 = 0
+    let acc3: i64 = 0
+    let i: u64 = 0
+    while i + 4 <= count {
+        acc0 += xs[i]
+        acc1 += xs[i + 1]
+        acc2 += xs[i + 2]
+        acc3 += xs[i + 3]
+        i += 4
+    }
+    let acc = (acc0 + acc1) + (acc2 + acc3)
+    while i < count {
+        acc += xs[i]
+        i += 1
+    }
+    acc
+}
+
+/// A 4096-row PAX block with lazily allocated per-row MVCC metadata arrays.
+/// When `xmin` is empty every row has `xmin == max_xmin`; empty `owner_tx` means `owner_tx_val`;
+/// empty `undo_head` means NO_UNDO.
+pub struct RowBlock {
+    pub cols: Vec<ColumnBlock>
+    pub xmin: Vec<u64>
+    pub flags: Vec<u8>
+    pub owner_tx: Vec<u64>
+    pub undo_head: Vec<u32>
+    pub row_count: u64 = 0
+    pub max_xmin: u64 = 0
+    pub owner_tx_val: u64 = 0
+    pub dirty_count: u64 = 0
+    pub deleted_count: u64 = 0
+}
+
+pub fn RowBlock.new_with_cap(schema: TableSchema, cap: u64) -> RowBlock {
+    let cols: Vec<ColumnBlock> = Vec.with_capacity(schema.cols.len())
+    for c in schema.cols {
+        cols.push(ColumnBlock.new(c.ty, cap))
+    }
+    RowBlock {
+        cols,
+        xmin: [],
+        flags: Vec.with_capacity(cap),
+        owner_tx: [],
+        undo_head: [],
+        row_count: 0,
+        max_xmin: 0,
+        dirty_count: 0,
+        deleted_count: 0,
+    }
+}
+
+pub fn RowBlock.new(schema: TableSchema) -> RowBlock {
+    RowBlock.new_with_cap(schema, 16)
+}
+
+@inline
+pub fn RowBlock.get_xmin(b: RowBlock, slot: u64) -> u64 {
+    if b.xmin.len() == 0 { b.max_xmin } else { b.xmin[slot] }
+}
+
+@inline
+pub fn RowBlock.get_owner(b: RowBlock, slot: u64) -> u64 {
+    if b.owner_tx.len() == 0 { b.owner_tx_val } else { b.owner_tx[slot] }
+}
+
+@inline
+pub fn RowBlock.get_undo(b: RowBlock, slot: u64) -> u64 {
+    if b.undo_head.len() == 0 { NO_UNDO } else { b.undo_head[slot].to_u64() }
+}
+
+@inline
+pub fn RowBlock.set_xmin(mut b: RowBlock, slot: u64, val: u64) {
+    if b.xmin.len() == 0 {
+        if val == b.max_xmin { return }
+        b.xmin = Vec.filled(b.row_count, b.max_xmin)
+    }
+    b.xmin[slot] = val
+    if val > b.max_xmin { b.max_xmin = val }
+}
+
+@inline
+pub fn RowBlock.set_owner(mut b: RowBlock, slot: u64, val: u64) {
+    if b.owner_tx.len() == 0 {
+        if val == b.owner_tx_val { return }
+        b.owner_tx = Vec.filled(b.row_count, b.owner_tx_val)
+    }
+    b.owner_tx[slot] = val
+}
+
+@inline
+pub fn RowBlock.set_undo(mut b: RowBlock, slot: u64, val: u64) {
+    if b.undo_head.len() == 0 {
+        if val == NO_UNDO { return }
+        b.undo_head = Vec.filled(b.row_count, 0u32)
+    }
+    b.undo_head[slot] = val.to_u32()
+}
+
+/// Append metadata for one new row slot and increment `row_count`.
+@inline
+pub fn RowBlock.push_meta(mut b: RowBlock, xmin_v: u64, flag_v: u8, owner_v: u64, undo_v: u64) {
+    let rc = b.row_count
+    if b.xmin.len() > 0 {
+        b.xmin.push(xmin_v)
+        if xmin_v > b.max_xmin { b.max_xmin = xmin_v }
+    } else if rc == 0 {
+        b.max_xmin = xmin_v
+    } else if xmin_v != b.max_xmin {
+        b.xmin = Vec.filled(rc, b.max_xmin)
+        b.xmin.push(xmin_v)
+        if xmin_v > b.max_xmin { b.max_xmin = xmin_v }
+    }
+    b.flags.push(flag_v)
+    if b.owner_tx.len() > 0 {
+        b.owner_tx.push(owner_v)
+    } else if rc == 0 {
+        b.owner_tx_val = owner_v
+    } else if owner_v != b.owner_tx_val {
+        b.owner_tx = Vec.filled(rc, b.owner_tx_val)
+        b.owner_tx.push(owner_v)
+    }
+    if b.undo_head.len() > 0 {
+        b.undo_head.push(undo_v.to_u32())
+    } else if undo_v != NO_UNDO {
+        b.undo_head = Vec.filled(rc, 0u32)
+        b.undo_head.push(undo_v.to_u32())
+    }
+    b.row_count = rc + 1
+}
+
+@inline
+pub fn RowBlock.is_all_visible(b: RowBlock, snap_ts: u64) -> bool {
+    b.dirty_count == 0 && b.deleted_count == 0 && snap_ts >= b.max_xmin
+}
+
+@derive(Copy)
+pub struct I64AggPartial {
+    pub rows: u64 = 0
+    pub nonnull: u64 = 0
+    pub sum: i64 = 0
+    pub min: i64 = 0
+    pub max: i64 = 0
+    pub has_value: bool = false
+    pub overflow: bool = false
+}
+
+pub fn I64AggPartial.empty() -> I64AggPartial { I64AggPartial {} }
+
+pub fn I64AggPartial.add(mut a: I64AggPartial, v: Option<i64>) {
+    a.rows += 1
+    match v {
+        .None => (),
+        .Some(x) => {
+            a.nonnull += 1
+            if !a.has_value {
+                a.min = x
+                a.max = x
+                a.has_value = true
+            } else {
+                if x < a.min { a.min = x }
+                if x > a.max { a.max = x }
+            }
+            if !a.overflow {
+                if x > 0 && a.sum > std.i64.MAX - x { a.overflow = true }
+                else if x < 0 && a.sum < std.i64.MIN - x { a.overflow = true }
+                else { a.sum += x }
+            }
+        }
+    }
+}
+
+pub fn I64AggPartial.merge(mut a: I64AggPartial, b: I64AggPartial) {
+    a.rows += b.rows
+    a.nonnull += b.nonnull
+    if b.has_value {
+        if !a.has_value {
+            a.min = b.min
+            a.max = b.max
+            a.has_value = true
+        } else {
+            if b.min < a.min { a.min = b.min }
+            if b.max > a.max { a.max = b.max }
+        }
+    }
+    if a.overflow || b.overflow { a.overflow = true }
+    else if b.sum > 0 && a.sum > std.i64.MAX - b.sum { a.overflow = true }
+    else if b.sum < 0 && a.sum < std.i64.MIN - b.sum { a.overflow = true }
+    else { a.sum += b.sum }
+}
+
+@derive(Copy)
+pub struct F64AggPartial {
+    pub rows: u64 = 0
+    pub nonnull: u64 = 0
+    pub sum: f64 = 0.0
+    pub min: f64 = 0.0
+    pub max: f64 = 0.0
+    pub has_value: bool = false
+}
+
+pub fn F64AggPartial.empty() -> F64AggPartial { F64AggPartial {} }
+
+pub fn F64AggPartial.add(mut a: F64AggPartial, v: Option<f64>) {
+    a.rows += 1
+    match v {
+        .None => (),
+        .Some(x) => {
+            a.nonnull += 1
+            a.sum += x
+            if !a.has_value {
+                a.min = x
+                a.max = x
+                a.has_value = true
+            } else {
+                if x < a.min { a.min = x }
+                if x > a.max { a.max = x }
+            }
+        }
+    }
+}
+
+pub fn F64AggPartial.merge(mut a: F64AggPartial, b: F64AggPartial) {
+    a.rows += b.rows
+    a.nonnull += b.nonnull
+    a.sum += b.sum
+    if b.has_value {
+        if !a.has_value {
+            a.min = b.min
+            a.max = b.max
+            a.has_value = true
+        } else {
+            if b.min < a.min { a.min = b.min }
+            if b.max > a.max { a.max = b.max }
+        }
+    }
+}
+
+/// I64 filter operators use 0 `=`, 1 `!=`, 2 `<`, 3 `<=`, 4 `>`, 5 `>=`.
+@derive(Copy)
+pub enum I64Filter {
+    None
+    Op { col: u64, op: u8, value: i64 }
+    Range { col: u64, lo: i64, lo_incl: bool, hi: i64, hi_incl: bool }
+}
+@inline
+priv fn I64AggPartial.add_nonnull(mut a: I64AggPartial, x: i64) {
+    a.nonnull += 1
+    if !a.has_value {
+        a.min = x
+        a.max = x
+        a.has_value = true
+    } else {
+        if x < a.min { a.min = x }
+        if x > a.max { a.max = x }
+    }
+    if !a.overflow {
+        if x > 0 && a.sum > std.i64.MAX - x { a.overflow = true }
+        else if x < 0 && a.sum < std.i64.MIN - x { a.overflow = true }
+        else { a.sum += x }
+    }
+}
+
+/// Aggregate a null-free numeric column without constructing one Option per row.
+/// i32 blocks use the SIMD reduction. i64 blocks use four independent accumulators
+/// through the same overflow-aware scalar update, which keeps the hot loop tight.
+@inline
+priv fn dense_i64_agg(cb: ColumnBlock, count: u64) -> I64AggPartial {
+    let a = I64AggPartial.empty()
+    a.rows = count
+    if cb.kind is .I32 {
+        a.nonnull = count
+        a.sum = simd_sum_i32(cb.i32s.view_of(), count)
+        if count > 0 {
+            a.min = cb.i32s[0].to_i64()
+            a.max = a.min
+            for i in 1..count {
+                let x = cb.i32s[i].to_i64()
+                if x < a.min { a.min = x }
+                if x > a.max { a.max = x }
+            }
+            a.has_value = true
+        }
+        return a
+    }
+    let i: u64 = 0
+    while i + 4 <= count {
+        a.add_nonnull(cb.get_i64_fast(i))
+        a.add_nonnull(cb.get_i64_fast(i + 1))
+        a.add_nonnull(cb.get_i64_fast(i + 2))
+        a.add_nonnull(cb.get_i64_fast(i + 3))
+        i += 4
+    }
+    while i < count {
+        a.add_nonnull(cb.get_i64_fast(i))
+        i += 1
+    }
+    a
+}
+
+
+@inline
+priv fn i64_filter_match(v: Option<i64>, filter: I64Filter) -> bool {
+    let x = match v { .Some(n) => n, .None => return false }
+    match filter {
+        .None => true
+        .Op { op, value, col: _ } => match op {
+            0 => x == value
+            1 => x != value
+            2 => x < value
+            3 => x <= value
+            4 => x > value
+            5 => x >= value
+            _ => false
+        }
+        .Range { lo, lo_incl, hi, hi_incl, col: _ } => {
+            let lower = !lo_incl && x <= lo || lo_incl && x < lo
+            let upper = !hi_incl && x >= hi || hi_incl && x > hi
+            !lower && !upper
+        }
+    }
+}
+
+pub fn can_skip_range_i64(
+    b: RowBlock,
+    col: u64,
+    lo: i64,
+    has_lo: bool,
+    lo_incl: bool,
+    hi: i64,
+    has_hi: bool,
+    hi_incl: bool,
+) -> bool {
+    let c = b.cols[col]
+    if !c.has_stats { return false }
+    if has_lo && (c.max_i64 < lo || (!lo_incl && c.max_i64 == lo)) { return true }
+    if has_hi && (c.min_i64 > hi || (!hi_incl && c.min_i64 == hi)) { return true }
+    false
+}
+
+@inline
+priv fn column_i64(cb: ColumnBlock, slot: u64) -> Option<i64> {
+    if cb.is_null(slot) { return .None }
+    match cb.kind {
+        .I32 => .Some(cb.i32s[slot].to_i64())
+        .I64 => .Some(cb.i64s[slot])
+        .F64 => .Some(cb.f64s[slot].to_i64())
+        .Bool => .Some(cb.bools[slot].to_i64())
+        _ => .None
+    }
+}
+
+
+@inline
+priv fn filter_match_column(cb: ColumnBlock, slot: u64, filter: I64Filter) -> bool {
+    match filter {
+        .None => true
+        .Op { op, value, col: _ } => {
+            if cb.is_null(slot) { return false }
+            let x = cb.get_i64_fast(slot)
+            match op {
+                0 => x == value
+                1 => x != value
+                2 => x < value
+                3 => x <= value
+                4 => x > value
+                5 => x >= value
+                _ => false
+            }
+        }
+        .Range { lo, lo_incl, hi, hi_incl, col: _ } => {
+            if cb.is_null(slot) { return false }
+            let x = cb.get_i64_fast(slot)
+            let lower = !lo_incl && x <= lo || lo_incl && x < lo
+            let upper = !hi_incl && x >= hi || hi_incl && x > hi
+            !lower && !upper
+        }
+    }
+}
+
+
+@inline
+priv fn filter_col(filter: I64Filter) -> Option<u64> {
+    match filter {
+        .None => .None
+        .Op { col, op: _, value: _ } => .Some(col)
+        .Range { col, lo: _, lo_incl: _, hi: _, hi_incl: _ } => .Some(col)
+    }
+}
+
+pub fn TableShard.scan_i64_agg(
+    s: TableShard,
+    val_col: u64,
+    min_max_col: Option<u64>,
+    filter: I64Filter,
+    tx_id: u64,
+    snap_ts: u64,
+) -> (I64AggPartial, I64AggPartial) {
+    let va = I64AggPartial.empty()
+    let ma = I64AggPartial.empty()
+    let fcol = filter_col(filter)
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        let all_visible = b.is_all_visible(snap_ts)
+        if all_visible {
+            match filter {
+                .Range { col, lo, lo_incl, hi, hi_incl } => {
+                    if can_skip_range_i64(b, col, lo, true, lo_incl, hi, true, hi_incl) { continue }
+                }
+                .Op { col, op, value } => {
+                    let skip = match op {
+                        0 => b.cols[col].can_skip_i64(1, value)
+                        1 => false
+                        2 => b.cols[col].can_skip_i64(4, value)
+                        3 => b.cols[col].can_skip_i64(5, value)
+                        4 => b.cols[col].can_skip_i64(2, value)
+                        5 => b.cols[col].can_skip_i64(3, value)
+                        _ => false
+                    }
+                    if skip { continue }
+                }
+                .None => {
+                    // The common OLAP path is null-free and unfiltered. It now
+                    // reads the typed vectors directly and avoids per-row Option.
+                    let vcb = b.cols[val_col]
+                    if !vcb.has_nulls {
+                        va.merge(dense_i64_agg(vcb, b.row_count))
+                        if min_max_col is .Some(mc) {
+                            let mcb = b.cols[mc]
+                            if !mcb.has_nulls { ma.merge(dense_i64_agg(mcb, b.row_count)) }
+                            else {
+                                for sl in 0..b.row_count { ma.add(column_i64(mcb, sl)) }
+                            }
+                        }
+                        continue
+                    }
+                }
+            }
+            for sl in 0..b.row_count {
+                let matches = match fcol {
+                    .Some(fc) => filter_match_column(b.cols[fc], sl, filter)
+                    .None => true
+                }
+                if !matches { continue }
+                va.add(column_i64(b.cols[val_col], sl))
+                if min_max_col is .Some(mc) { ma.add(column_i64(b.cols[mc], sl)) }
+            }
+        } else {
+            for sl in 0..b.row_count {
+                if !s.is_row_visible(bi, sl, tx_id, snap_ts) { continue }
+                let fv = match fcol {
+                    .Some(fc) => s.read_col_mvcc(bi, sl, fc, tx_id, snap_ts).as_i64()
+                    .None => Option.Some(0i64)
+                }
+                if !i64_filter_match(fv, filter) { continue }
+                va.add(s.read_col_mvcc(bi, sl, val_col, tx_id, snap_ts).as_i64())
+                if min_max_col is .Some(mc) { ma.add(s.read_col_mvcc(bi, sl, mc, tx_id, snap_ts).as_i64()) }
+            }
+        }
+    }
+    (va, ma)
+}
+
+@derive(Copy)
+pub struct I64GroupSlot {
+    pub used: bool = false
+    pub is_null: bool = false
+    pub key: i64 = 0
+    pub count: u64 = 0
+    pub nonnull: u64 = 0
+    pub sum: i64 = 0
+    pub has_value: bool = false
+    pub overflow: bool = false
+}
+
+pub struct I64HashAgg {
+    pub slots: Vec<I64GroupSlot>
+    pub mask: u64
+    pub len: u64
+}
+
+pub fn I64HashAgg.new(capacity: u64) -> I64HashAgg {
+    let cap: u64 = 16
+    while cap < capacity { cap *= 2 }
+    I64HashAgg { slots: Vec.filled(cap, I64GroupSlot {}), mask: cap - 1, len: 0 }
+}
+
+priv fn I64HashAgg.grow(mut h: I64HashAgg, new_cap: u64) {
+    let old = std.mem.replace(mut h.slots, Vec.filled(new_cap, I64GroupSlot {}))
+    h.mask = new_cap - 1
+    h.len = 0
+    for i in 0..old.len() {
+        if old[i].used {
+            let key: Option<i64> = if old[i].is_null { Option.None } else { Option.Some(old[i].key) }
+            let slot = h.find_slot(key)
+            h.slots[slot] = old[i]
+            h.len += 1
+        }
+    }
+}
+
+priv fn I64HashAgg.find_slot(h: I64HashAgg, key: Option<i64>) -> u64 {
+    let hash = match key { .Some(k) => hash_i64(k), .None => 0x9e3779b97f4a7c15 }
+    let p = hash & h.mask
+    loop {
+        let s = h.slots[p]
+        if !s.used { return p }
+        if s.is_null && key is .None { return p }
+        if key is .Some(k) && !s.is_null && s.key == k { return p }
+        p = (p + 1) & h.mask
+    }
+}
+
+pub fn I64HashAgg.add(mut h: I64HashAgg, key: Option<i64>, val: Option<i64>) {
+    if (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
+    let p = h.find_slot(key)
+    if !h.slots[p].used { h.slots[p].used = true; h.slots[p].is_null = key is .None; h.slots[p].key = key ?? 0; h.len += 1 }
+    h.slots[p].count += 1
+    match val {
+        .None => (),
+        .Some(x) => {
+            h.slots[p].nonnull += 1
+            if !h.slots[p].has_value { h.slots[p].sum = x; h.slots[p].has_value = true }
+            else if !h.slots[p].overflow {
+                if x > 0 && h.slots[p].sum > std.i64.MAX - x { h.slots[p].overflow = true }
+                else if x < 0 && h.slots[p].sum < std.i64.MIN - x { h.slots[p].overflow = true }
+                else { h.slots[p].sum += x }
+            }
+        }
+    }
+}
+
+pub fn I64HashAgg.merge(mut h: I64HashAgg, other: I64HashAgg) {
+    for i in 0..other.slots.len() {
+        if other.slots[i].used {
+            let key: Option<i64> = if other.slots[i].is_null { Option.None } else { Option.Some(other.slots[i].key) }
+            let p = h.find_slot(key)
+            if !h.slots[p].used { h.slots[p] = I64GroupSlot { used: true, is_null: key is .None, key: key ?? 0 }; h.len += 1 }
+            h.slots[p].count += other.slots[i].count
+            h.slots[p].nonnull += other.slots[i].nonnull
+            if !h.slots[p].has_value { h.slots[p].sum = other.slots[i].sum; h.slots[p].has_value = other.slots[i].has_value }
+            else if other.slots[i].overflow { h.slots[p].overflow = true }
+            else if other.slots[i].sum > 0 && h.slots[p].sum > std.i64.MAX - other.slots[i].sum { h.slots[p].overflow = true }
+            else if other.slots[i].sum < 0 && h.slots[p].sum < std.i64.MIN - other.slots[i].sum { h.slots[p].overflow = true }
+            else { h.slots[p].sum += other.slots[i].sum }
+        }
+    }
+}
+
+pub fn I64HashAgg.finish(move h: I64HashAgg) -> Vec<I64GroupSlot> { h.slots }
+
+pub fn TableShard.scan_i64_group_sum(
+    s: TableShard,
+    group_col: u64,
+    val_col: u64,
+    tx_id: u64,
+    snap_ts: u64,
+    mut agg: I64HashAgg,
+) {
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        for sl in 0..b.row_count {
+            if b.is_all_visible(snap_ts) || s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let g = if b.is_all_visible(snap_ts) { column_i64(b.cols[group_col], sl) } else { s.read_col_mvcc(bi, sl, group_col, tx_id, snap_ts).as_i64() }
+                let v = if b.is_all_visible(snap_ts) { column_i64(b.cols[val_col], sl) } else { s.read_col_mvcc(bi, sl, val_col, tx_id, snap_ts).as_i64() }
+                agg.add(g, v)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct I64JoinSlot {
+    pub used: bool = false
+    pub key: i64 = 0
+    pub matches: u64 = 0
+}
+
+pub struct I64JoinHash {
+    pub slots: Vec<I64JoinSlot>
+    pub mask: u64
+    pub len: u64
+}
+
+pub fn I64JoinHash.new(capacity: u64) -> I64JoinHash {
+    let cap: u64 = 16
+    while cap < capacity { cap *= 2 }
+    I64JoinHash { slots: Vec.filled(cap, I64JoinSlot {}), mask: cap - 1, len: 0 }
+}
+
+priv fn I64JoinHash.grow(mut h: I64JoinHash, new_cap: u64) {
+    let old = std.mem.replace(mut h.slots, Vec.filled(new_cap, I64JoinSlot {}))
+    h.mask = new_cap - 1
+    h.len = 0
+    for i in 0..old.len() {
+        if old[i].used {
+            let p = h.find_slot(old[i].key)
+            h.slots[p] = old[i]
+            h.len += 1
+        }
+    }
+}
+
+priv fn I64JoinHash.find_slot(h: I64JoinHash, key: i64) -> u64 {
+    let p = hash_i64(key) & h.mask
+    loop {
+        if !h.slots[p].used || h.slots[p].key == key { return p }
+        p = (p + 1) & h.mask
+    }
+}
+
+pub fn I64JoinHash.add(mut h: I64JoinHash, key: i64) {
+    if (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
+    let p = h.find_slot(key)
+    if !h.slots[p].used { h.slots[p].used = true; h.slots[p].key = key; h.len += 1 }
+    h.slots[p].matches += 1
+}
+
+pub fn I64JoinHash.count(h: I64JoinHash, key: i64) -> u64 {
+    let p = h.find_slot(key)
+    if h.slots[p].used { h.slots[p].matches } else { 0 }
+}
+
+pub fn TableShard.scan_i64_join_build(s: TableShard, key_col: u64, tx_id: u64, snap_ts: u64, mut ht: I64JoinHash) {
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        for sl in 0..b.row_count {
+            if b.is_all_visible(snap_ts) || s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = if b.is_all_visible(snap_ts) { column_i64(b.cols[key_col], sl) } else { s.read_col_mvcc(bi, sl, key_col, tx_id, snap_ts).as_i64() }
+                if k is .Some(v) { ht.add(v) }
+            }
+        }
+    }
+}
+
+pub fn TableShard.scan_i64_join_count(s: TableShard, key_col: u64, ht: I64JoinHash, tx_id: u64, snap_ts: u64) -> u64 {
+    let total: u64 = 0
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        for sl in 0..b.row_count {
+            if b.is_all_visible(snap_ts) || s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = if b.is_all_visible(snap_ts) { column_i64(b.cols[key_col], sl) } else { s.read_col_mvcc(bi, sl, key_col, tx_id, snap_ts).as_i64() }
+                if k is .Some(v) { total += ht.count(v) }
+            }
+        }
+    }
+    total
+}
+
+/// Compact undo log entry for MVCC snapshot reads AND transaction rollback / savepoint undo.
+@derive(Copy, Eq)
+pub enum UndoKind {
+    Insert
+    Update
+    Delete
+}
+
+pub struct UndoEntry {
+    pub kind: UndoKind
+    pub local_row: u64
+    pub prev_xmin: u64
+    pub prev_flags: u8
+    pub prev_undo: u64
+    pub col_idx: u64 = 0
+    pub old_val: Value = .Null
+    pub tx_id: u64 = 0
+}
+
+/// One shard of a table (owns its blocks, free list, undo pool, and PK hash shard).
+pub struct TableShard {
+    pub blocks: Vec<RowBlock>
+    pub free_slots: Vec<u64>
+    pub undo_log: Vec<UndoEntry>
+    pub pk_int: IntHashIndex
+    pub pk_text: Map<str, u64>
+    pub live_rows: u64 = 0
+}
+
+pub fn TableShard.new() -> TableShard {
+    // Undo sentinel (index 0) is pushed lazily on first undo entry.
+    TableShard {
+        blocks: [],
+        free_slots: [],
+        undo_log: [],
+        pk_int: IntHashIndex.with_capacity_compact(0),
+        pk_text: Map.new(),
+        live_rows: 0,
+    }
+}
+
+@inline
+pub fn TableShard.push_undo(mut s: TableShard, move entry: UndoEntry) -> u64 {
+    if s.undo_log.len() == 0 {
+        s.undo_log.push(UndoEntry {
+            kind: .Insert,
+            local_row: NO_ROW,
+            prev_xmin: 0,
+            prev_flags: 0,
+            prev_undo: NO_UNDO,
+        })
+    }
+    let uid = s.undo_log.len()
+    s.undo_log.push(move entry)
+    uid
+}
+
+/// Free all undo log & lazy MVCC metadata arrays when no block has uncommitted rows.
+pub fn TableShard.reset_undo_if_clean(mut s: TableShard) {
+    if s.undo_log.len() <= 1 { return }
+    for bi in 0..s.blocks.len() {
+        if s.blocks[bi].dirty_count != 0 { return }
+    }
+    for bi in 0..s.blocks.len() {
+        if s.blocks[bi].undo_head.len() > 0 { s.blocks[bi].undo_head = [] }
+        if s.blocks[bi].owner_tx.len() > 0 { s.blocks[bi].owner_tx = [] }
+        s.blocks[bi].owner_tx_val = 0
+    }
+    let _ = std.mem.replace(mut s.undo_log, [])
+}
+
+/// Check if a row slot is visible to (tx_id, snap_ts). Fast path avoids undo traversal.
+@inline
+pub fn TableShard.is_row_visible(s: TableShard, b_idx: u64, slot: u64, tx_id: u64, snap_ts: u64) -> bool {
+    let b = s.blocks[b_idx]
+    let f = b.flags[slot]
+    let owner = b.get_owner(slot)
+    if owner == tx_id && tx_id != 0 {
+        return (f & ROW_DELETED) == 0
+    }
+    if (f & ROW_COMMITTED) != 0 && (f & ROW_LOCKED) == 0 && b.get_xmin(slot) <= snap_ts {
+        return (f & ROW_DELETED) == 0
+    }
+    let u = b.get_undo(slot)
+    while u != NO_UNDO {
+        let e = s.undo_log[u]
+        if (e.prev_flags & ROW_COMMITTED) != 0 && e.prev_xmin <= snap_ts {
+            return (e.prev_flags & ROW_DELETED) == 0
+        }
+        u = e.prev_undo
+    }
+    false
+}
+
+/// Read a single column value as of (tx_id, snap_ts), using fast in-place path when visible.
+pub fn TableShard.read_col_mvcc(
+    s: TableShard,
+    b_idx: u64,
+    slot: u64,
+    col_idx: u64,
+    tx_id: u64,
+    snap_ts: u64,
+) -> Value {
+    let b = s.blocks[b_idx]
+    let f = b.flags[slot]
+    let owner = b.get_owner(slot)
+    if (owner == tx_id && tx_id != 0) || ((f & ROW_LOCKED) == 0 && (f & ROW_COMMITTED) != 0 && b.get_xmin(slot) <= snap_ts) {
+        return b.cols[col_idx].get_value(slot)
+    }
+    // Reconstruct column value from undo chain
+    let cur = b.cols[col_idx].get_value(slot)
+    let u = b.get_undo(slot)
+    while u != NO_UNDO {
+        let e = s.undo_log[u]
+        if e.kind is .Update && e.col_idx == col_idx {
+            cur = e.old_val.clone()
+        }
+        if (e.prev_flags & ROW_COMMITTED) != 0 && e.prev_xmin <= snap_ts {
+            return cur
+        }
+        u = e.prev_undo
+    }
+    cur
+}
+
+/// Read a full row as of (tx_id, snap_ts) into `out` (reused buffer for zero allocations).
+pub fn TableShard.read_row_mvcc(
+    s: TableShard,
+    b_idx: u64,
+    slot: u64,
+    ncols: u64,
+    tx_id: u64,
+    snap_ts: u64,
+    mut out: Vec<Value>,
+) {
+    out.clear()
+    let b = s.blocks[b_idx]
+    let f = b.flags[slot]
+    let owner = b.get_owner(slot)
+    if (owner == tx_id && tx_id != 0) || ((f & ROW_LOCKED) == 0 && (f & ROW_COMMITTED) != 0 && b.get_xmin(slot) <= snap_ts) {
+        for c in 0..ncols {
+            out.push(b.cols[c].get_value(slot))
+        }
+        return
+    }
+    for c in 0..ncols {
+        out.push(s.read_col_mvcc(b_idx, slot, c, tx_id, snap_ts))
+    }
+}
+
+/// Read the latest in-place column values without traversing undo history.
+pub fn TableShard.read_row_current(
+    s: TableShard,
+    bi: u64,
+    sl: u64,
+    ncols: u64,
+    mut out: Vec<Value>,
+) {
+    out.clear()
+    for c in 0..ncols { out.push(s.blocks[bi].cols[c].get_value(sl)) }
+}
+
+/// Direct i64 read for all-visible execution paths.
+pub fn TableShard.read_i64_col_direct(s: TableShard, bi: u64, sl: u64, ci: u64) -> Option<i64> {
+    column_i64(s.blocks[bi].cols[ci], sl)
+}
+
+pub fn TableShard.reserve_pk_int(mut s: TableShard, expected: u64) {
+    s.pk_int.reserve(expected)
+}
+
+/// Drop undo-chain links older than `safe_ts`, and reclaim the full pool when clean.
+pub fn TableShard.gc_undo(mut s: TableShard, safe_ts: u64) {
+    if s.undo_log.len() <= 1 { return }
+    if safe_ts == std.u64.MAX {
+        s.reset_undo_if_clean()
+        return
+    }
+    for bi in 0..s.blocks.len() {
+        if s.blocks[bi].undo_head.len() == 0 { continue }
+        for sl in 0..s.blocks[bi].row_count {
+            let u = s.blocks[bi].get_undo(sl)
+            while u != NO_UNDO {
+                let prev = s.undo_log[u].prev_undo
+                if s.undo_log[u].prev_xmin < safe_ts && (s.undo_log[u].prev_flags & ROW_COMMITTED) != 0 {
+                    s.undo_log[u].prev_undo = NO_UNDO
+                    break
+                }
+                u = prev
+            }
+        }
+    }
+}
+
+/// Copy one committed row directly from `src` into `dst` (zero Value boxing).
+/// Returns false if `pk_c` is an int PK whose key already exists in `dst.pk_int`.
+pub fn TableShard.copy_row_into_new_int_pk(
+    src: TableShard,
+    bi: u64,
+    sl: u64,
+    pk_c: u64,
+    pk_key: i64,
+    schema: TableSchema,
+    mut dst: TableShard,
+    commit_ts: u64,
+    init_cap: u64,
+) -> bool {
+    if dst.pk_int.get(pk_key) is .Some(_) {
+        return false
+    }
+    if dst.blocks.len() == 0 || dst.blocks[dst.blocks.len() - 1].row_count >= BLOCK_SIZE {
+        dst.blocks.push(RowBlock.new_with_cap(schema, init_cap))
+    }
+    let dbi = dst.blocks.len() - 1
+    let dsi = dst.blocks[dbi].row_count
+    let ncols = schema.cols.len()
+    for c in 0..ncols {
+        dst.blocks[dbi].cols[c].push_from(src.blocks[bi].cols[c], sl)
+    }
+    dst.blocks[dbi].push_meta(commit_ts, ROW_COMMITTED, 0, NO_UNDO)
+    dst.live_rows += 1
+    let lr = pack_local_row(dbi, dsi)
+    let _ = dst.pk_int.insert(pk_key, lr)
+    let _ = pk_c
+    true
+}
+
+/// Insert a row into a shard, returning local_row. Marks as uncommitted if `commit_ts == 0`.
+pub fn TableShard.insert_row(
+    mut s: TableShard,
+    schema: TableSchema,
+    vals: [Value],
+    tx_id: u64,
+    commit_ts: u64,
+) -> u64 {
+    let local_row: u64 = 0
+    if s.free_slots.len() > 0 {
+        local_row = s.free_slots.pop() ?? 0
+        let bi = row_block(local_row)
+        let si = row_slot(local_row)
+        for c in 0..vals.len() {
+            s.blocks[bi].cols[c].set_value(si, vals[c])
+        }
+        let was_del = (s.blocks[bi].flags[si] & ROW_DELETED) != 0
+        if was_del && s.blocks[bi].deleted_count > 0 { s.blocks[bi].deleted_count -= 1 }
+        if commit_ts > 0 {
+            s.blocks[bi].set_xmin(si, commit_ts)
+            s.blocks[bi].flags[si] = ROW_COMMITTED
+            s.blocks[bi].set_owner(si, 0)
+            s.blocks[bi].set_undo(si, NO_UNDO)
+        } else {
+            s.blocks[bi].set_xmin(si, tx_id)
+            s.blocks[bi].flags[si] = ROW_LOCKED
+            s.blocks[bi].set_owner(si, tx_id)
+            let uid = s.push_undo(UndoEntry {
+                kind: .Insert,
+                local_row,
+                prev_xmin: 0,
+                prev_flags: ROW_DELETED,
+                prev_undo: NO_UNDO,
+                tx_id,
+            })
+            s.blocks[bi].set_undo(si, uid)
+            s.blocks[bi].dirty_count += 1
+        }
+    } else {
+        if s.blocks.len() == 0 || s.blocks[s.blocks.len() - 1].row_count >= BLOCK_SIZE {
+            s.blocks.push(RowBlock.new(schema))
+        }
+        let bi = s.blocks.len() - 1
+        let si = s.blocks[bi].row_count
+        local_row = pack_local_row(bi, si)
+        for c in 0..vals.len() {
+            s.blocks[bi].cols[c].push_value(vals[c])
+        }
+        if commit_ts > 0 {
+            s.blocks[bi].push_meta(commit_ts, ROW_COMMITTED, 0, NO_UNDO)
+        } else {
+            let uid = s.push_undo(UndoEntry {
+                kind: .Insert,
+                local_row,
+                prev_xmin: 0,
+                prev_flags: ROW_DELETED,
+                prev_undo: NO_UNDO,
+                tx_id,
+            })
+            s.blocks[bi].push_meta(tx_id, ROW_LOCKED, tx_id, uid)
+            s.blocks[bi].dirty_count += 1
+        }
+    }
+    s.live_rows += 1
+    // Update PK index
+    if schema.pk_col is .Some(pk_c) {
+        match schema.cols[pk_c].ty {
+            .Int2 | .Int4 | .Int8 | .Date | .Timestamp => {
+                if vals[pk_c] is .Int(k) {
+                    let _ = s.pk_int.insert(k, local_row)
+                }
+            }
+            .Text => {
+                if vals[pk_c] is .Text(t) {
+                    s.pk_text.insert(t.clone(), local_row)
+                }
+            }
+            _ => ()
+        }
+    }
+    local_row
+}
+
+/// Fast in-place column update on a single row slot. Returns old Value (for undo/WAL).
+/// If `commit_ts > 0`, commits immediately (autocommit fast path!).
+pub fn TableShard.update_col_inplace(
+    mut s: TableShard,
+    local_row: u64,
+    col_idx: u64,
+    new_val: Value,
+    tx_id: u64,
+    commit_ts: u64,
+) -> Value {
+    s.update_col_inplace_ex(local_row, col_idx, new_val, tx_id, commit_ts, false)
+}
+
+pub fn TableShard.update_col_inplace_ex(
+    mut s: TableShard,
+    local_row: u64,
+    col_idx: u64,
+    new_val: Value,
+    tx_id: u64,
+    commit_ts: u64,
+    keep_undo: bool,
+) -> Value {
+    let bi = row_block(local_row)
+    let si = row_slot(local_row)
+    let old_val = s.blocks[bi].cols[col_idx].get_value(si)
+    if commit_ts > 0 {
+        if keep_undo {
+            let prev_xmin = s.blocks[bi].get_xmin(si)
+            let prev_flags = s.blocks[bi].flags[si]
+            let prev_undo = s.blocks[bi].get_undo(si)
+            let uid = s.push_undo(UndoEntry {
+                kind: .Update,
+                local_row,
+                prev_xmin,
+                prev_flags,
+                prev_undo,
+                col_idx,
+                old_val: old_val.clone(),
+                tx_id: 0,
+            })
+            s.blocks[bi].set_undo(si, uid)
+        }
+        s.blocks[bi].cols[col_idx].set_value(si, new_val)
+        s.blocks[bi].set_xmin(si, commit_ts)
+        s.blocks[bi].flags[si] = ROW_COMMITTED
+        s.blocks[bi].set_owner(si, 0)
+        return old_val
+    }
+    let prev_xmin = s.blocks[bi].get_xmin(si)
+    let prev_flags = s.blocks[bi].flags[si]
+    let prev_undo = s.blocks[bi].get_undo(si)
+    let uid = s.push_undo(UndoEntry {
+        kind: .Update,
+        local_row,
+        prev_xmin,
+        prev_flags,
+        prev_undo,
+        col_idx,
+        old_val: old_val.clone(),
+        tx_id,
+    })
+    s.blocks[bi].cols[col_idx].set_value(si, new_val)
+    s.blocks[bi].set_xmin(si, tx_id)
+    s.blocks[bi].flags[si] = ROW_LOCKED
+    s.blocks[bi].set_owner(si, tx_id)
+    s.blocks[bi].set_undo(si, uid)
+    if (prev_flags & ROW_LOCKED) == 0 {
+        s.blocks[bi].dirty_count += 1
+    }
+    old_val
+}
+
+/// Ultra-fast zero-allocation autocommit integer delta update (`col = col + delta`).
+/// Returns the new i64 value. Used by OLTP UPDATE hot path.
+@inline
+pub fn TableShard.add_i64_autocommit(
+    mut s: TableShard,
+    local_row: u64,
+    col_idx: u64,
+    delta: i64,
+    commit_ts: u64,
+) -> i64 {
+    let bi = row_block(local_row)
+    let si = row_slot(local_row)
+    let cur = s.blocks[bi].cols[col_idx].get_i64_fast(si)
+    let next = cur + delta
+    s.blocks[bi].cols[col_idx].set_i64_fast(si, next)
+    s.blocks[bi].set_xmin(si, commit_ts)
+    s.blocks[bi].flags[si] = ROW_COMMITTED
+    s.blocks[bi].set_owner(si, 0)
+    next
+}
+
+/// Mark a row deleted.
+pub fn TableShard.delete_row(
+    mut s: TableShard,
+    schema: TableSchema,
+    local_row: u64,
+    tx_id: u64,
+    commit_ts: u64,
+) {
+    let bi = row_block(local_row)
+    let si = row_slot(local_row)
+    let prev_flags = s.blocks[bi].flags[si]
+    if (prev_flags & ROW_DELETED) != 0 { return }
+    if commit_ts > 0 {
+        s.blocks[bi].flags[si] = ROW_COMMITTED | ROW_DELETED
+        s.blocks[bi].set_xmin(si, commit_ts)
+        s.blocks[bi].set_owner(si, 0)
+        s.blocks[bi].deleted_count += 1
+        s.remove_pk_entry(schema, bi, si)
+        s.free_slots.push(local_row)
+    } else {
+        let uid = s.push_undo(UndoEntry {
+            kind: .Delete,
+            local_row,
+            prev_xmin: s.blocks[bi].get_xmin(si),
+            prev_flags,
+            prev_undo: s.blocks[bi].get_undo(si),
+            tx_id,
+        })
+        s.blocks[bi].flags[si] = ROW_LOCKED | ROW_DELETED
+        s.blocks[bi].set_xmin(si, tx_id)
+        s.blocks[bi].set_owner(si, tx_id)
+        s.blocks[bi].set_undo(si, uid)
+        s.blocks[bi].deleted_count += 1
+        if (prev_flags & ROW_LOCKED) == 0 { s.blocks[bi].dirty_count += 1 }
+    }
+    if s.live_rows > 0 { s.live_rows -= 1 }
+}
+
+priv fn TableShard.remove_pk_entry(mut s: TableShard, schema: TableSchema, bi: u64, si: u64) {
+    if schema.pk_col is .Some(pk_c) {
+        let v = s.blocks[bi].cols[pk_c].get_value(si)
+        match schema.cols[pk_c].ty {
+            .Int2 | .Int4 | .Int8 | .Date | .Timestamp => {
+                if v is .Int(k) { let _ = s.pk_int.remove(k) }
+            }
+            .Text => {
+                if v is .Text(t) { let _ = s.pk_text.remove(t) }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Commit a single locked row touched by `tx_id` at `commit_ts`.
+/// Returns true if the committed row was a DELETE (so caller should remove its PK entry).
+pub fn TableShard.commit_row_fast(mut s: TableShard, local_row: u64, tx_id: u64, commit_ts: u64, keep_undo: bool) -> bool {
+    let bi = row_block(local_row)
+    let si = row_slot(local_row)
+    if s.blocks[bi].get_owner(si) != tx_id { return false }
+    let is_del = (s.blocks[bi].flags[si] & ROW_DELETED) != 0
+    s.blocks[bi].set_xmin(si, commit_ts)
+    s.blocks[bi].flags[si] = ROW_COMMITTED | (if is_del { ROW_DELETED } else { 0 })
+    s.blocks[bi].set_owner(si, 0)
+    if !keep_undo {
+        s.blocks[bi].set_undo(si, NO_UNDO)
+    }
+    if s.blocks[bi].dirty_count > 0 { s.blocks[bi].dirty_count -= 1 }
+    if s.blocks[bi].dirty_count == 0 {
+        s.blocks[bi].owner_tx_val = 0
+        if s.blocks[bi].owner_tx.len() > 0 { s.blocks[bi].owner_tx = [] }
+    }
+    is_del
+}
+
+/// Commit a contiguous range of newly COPY-inserted rows in one shot.
+/// Avoids allocating `xmin` or `owner_tx` when the entire block shares `tx_id`.
+pub fn TableShard.commit_range_fast(
+    mut s: TableShard,
+    bi: u64,
+    start_sl: u64,
+    count: u64,
+    tx_id: u64,
+    commit_ts: u64,
+    keep_undo: bool,
+) {
+    if count == 0 || bi >= s.blocks.len() { return }
+    if s.blocks[bi].xmin.len() == 0
+        && s.blocks[bi].max_xmin == tx_id
+        && s.blocks[bi].owner_tx.len() == 0
+        && s.blocks[bi].owner_tx_val == tx_id
+        && start_sl == 0
+        && count == s.blocks[bi].row_count
+        && s.blocks[bi].dirty_count == count
+        && s.blocks[bi].deleted_count == 0
+    {
+        s.blocks[bi].max_xmin = commit_ts
+        s.blocks[bi].owner_tx_val = 0
+        for sl in 0..count {
+            s.blocks[bi].flags[sl] = ROW_COMMITTED
+        }
+        s.blocks[bi].dirty_count = 0
+        if !keep_undo && s.blocks[bi].undo_head.len() > 0 { s.blocks[bi].undo_head = [] }
+        return
+    }
+    for off in 0..count {
+        let _ = s.commit_row_fast(pack_local_row(bi, start_sl + off), tx_id, commit_ts, keep_undo)
+    }
+}
+
+pub fn TableShard.commit_deleted_pk(mut s: TableShard, schema: TableSchema, local_row: u64) {
+    let bi = row_block(local_row)
+    let si = row_slot(local_row)
+    s.remove_pk_entry(schema, bi, si)
+    s.free_slots.push(local_row)
+}
+
+pub fn TableShard.commit_row(mut s: TableShard, schema: TableSchema, local_row: u64, tx_id: u64, commit_ts: u64, keep_undo: bool) {
+    if s.commit_row_fast(local_row, tx_id, commit_ts, keep_undo) {
+        s.commit_deleted_pk(schema, local_row)
+    }
+}
+
+/// Roll back a single locked row touched by `tx_id` back to `prev_undo` boundary.
+pub fn TableShard.rollback_row(mut s: TableShard, schema: TableSchema, local_row: u64, tx_id: u64) {
+    let bi = row_block(local_row)
+    let si = row_slot(local_row)
+    let u = s.blocks[bi].get_undo(si)
+    let was_dirty = (s.blocks[bi].flags[si] & ROW_LOCKED) != 0
+    if u == NO_UNDO && was_dirty && s.blocks[bi].get_owner(si) == tx_id {
+        s.remove_pk_entry(schema, bi, si)
+        s.blocks[bi].flags[si] = ROW_DELETED
+        s.blocks[bi].set_owner(si, 0)
+        s.blocks[bi].set_xmin(si, 0)
+        s.blocks[bi].deleted_count += 1
+        s.free_slots.push(local_row)
+        if s.live_rows > 0 { s.live_rows -= 1 }
+    }
+    while u != NO_UNDO {
+        let e = s.undo_log[u]
+        if e.tx_id != tx_id { break }
+        match e.kind {
+            .Insert => {
+                s.remove_pk_entry(schema, bi, si)
+                s.blocks[bi].flags[si] = ROW_DELETED
+                s.blocks[bi].set_owner(si, 0)
+                s.blocks[bi].set_xmin(si, 0)
+                s.blocks[bi].set_undo(si, NO_UNDO)
+                s.blocks[bi].deleted_count += 1
+                s.free_slots.push(local_row)
+                if s.live_rows > 0 { s.live_rows -= 1 }
+                u = NO_UNDO
+            }
+            .Update => {
+                s.blocks[bi].cols[e.col_idx].set_value(si, e.old_val)
+                s.blocks[bi].set_xmin(si, e.prev_xmin)
+                s.blocks[bi].flags[si] = e.prev_flags
+                s.blocks[bi].set_owner(si, if (e.prev_flags & ROW_LOCKED) != 0 { tx_id } else { 0 })
+                s.blocks[bi].set_undo(si, e.prev_undo)
+                u = e.prev_undo
+            }
+            .Delete => {
+                s.blocks[bi].set_xmin(si, e.prev_xmin)
+                s.blocks[bi].flags[si] = e.prev_flags
+                s.blocks[bi].set_owner(si, if (e.prev_flags & ROW_LOCKED) != 0 { tx_id } else { 0 })
+                s.blocks[bi].set_undo(si, e.prev_undo)
+                if s.blocks[bi].deleted_count > 0 { s.blocks[bi].deleted_count -= 1 }
+                s.live_rows += 1
+                u = e.prev_undo
+            }
+        }
+    }
+    if was_dirty && (s.blocks[bi].flags[si] & ROW_LOCKED) == 0 && s.blocks[bi].dirty_count > 0 {
+        s.blocks[bi].dirty_count -= 1
+    }
+    if s.blocks[bi].dirty_count == 0 {
+        s.blocks[bi].owner_tx_val = 0
+        if s.blocks[bi].owner_tx.len() > 0 { s.blocks[bi].owner_tx = [] }
+    }
+}
+
+/// Secondary index container (flat fields for direct mutation without enum replacement).
+pub struct SecondaryIndex {
+    pub schema: IndexSchema
+    pub btree: BPlusTree
+    pub hash: IntHashIndex
+}
+
+/// Table metadata and serial sequence.
+pub struct TableMeta {
+    pub schema: TableSchema
+    pub next_serial: i64 = 1
+    pub row_count_hint: u64 = 0
+}
+
+/// Thread-safe handle to a full sharded table.
+/// Linear because it holds `Shared<Mutex<...>>` shards.
+pub linear struct Table {
+    pub meta: Shared<Mutex<TableMeta>>
+    pub shards: Vec<Shared<Mutex<TableShard>>>
+    pub indexes: Vec<Shared<Mutex<SecondaryIndex>>>
+    pub row_count: Shared<Atomic<u64>>
+    pub id: u32
+    pub is_temp: bool
+}
+
+pub fn Table.new(schema: TableSchema) -> Table {
+    let tid = schema.id
+    let is_temp = schema.is_temp
+    let shards: Vec<Shared<Mutex<TableShard>>> = Vec.new_linear()
+    for _ in 0..TABLE_SHARDS {
+        shards.push_linear(Shared.new_mutex(TableShard.new()))
+    }
+    Table {
+        meta: Shared.new_mutex(TableMeta { schema: schema.clone(), next_serial: 1, row_count_hint: 0 }),
+        shards,
+        indexes: Vec.new_linear(),
+        row_count: Shared.new_atomic(0),
+        id: tid,
+        is_temp,
+    }
+}
+
+pub fn Table.share(t: Table) -> Table {
+    let new_shards: Vec<Shared<Mutex<TableShard>>> = Vec.new_linear()
+    let sv = t.shards.view_linear()
+    for i in 0..sv.len() {
+        new_shards.push_linear(sv[i].share())
+    }
+    let new_idx: Vec<Shared<Mutex<SecondaryIndex>>> = Vec.new_linear()
+    let iv = t.indexes.view_linear()
+    for i in 0..iv.len() {
+        new_idx.push_linear(iv[i].share())
+    }
+    Table {
+        meta: t.meta.share(),
+        shards: new_shards,
+        indexes: new_idx,
+        row_count: t.row_count.share(),
+        id: t.id,
+        is_temp: t.is_temp,
+    }
+}
+
+pub fn Table.release(move t: Table) {
+    let Table { meta, shards, indexes, row_count, id: _, is_temp: _ } = t
+    Shared.release_mutex(move meta)
+    Vec.drain_with(move shards) { move sh =>
+        Shared.release_mutex(move sh)
+    }
+    Vec.drain_with(move indexes) { move idx =>
+        Shared.release_mutex(move idx)
+    }
+    Shared.release_atomic(move row_count)
+}
+
+pub fn Table.schema_copy(t: Table) -> TableSchema {
+    let s = TableSchema { id: 0, name: "", cols: [], pk_col: .None }
+    Shared.with_mutex(t.meta) { mut m =>
+        s = m.schema.clone()
+    }
+    s
+}
+
+pub fn Table.next_serial(t: Table) -> i64 {
+    let v: i64 = 1
+    Shared.with_mutex(t.meta) { mut m =>
+        v = m.next_serial
+        m.next_serial += 1
+    }
+    v
+}
+
+pub fn Table.bump_serial_if_below(t: Table, val: i64) {
+    Shared.with_mutex(t.meta) { mut m =>
+        if val >= m.next_serial { m.next_serial = val + 1 }
+    }
+}
+
+@inline
+pub fn pk_shard_for_int(key: i64) -> u64 {
+    hash_i64(key) & SHARD_MASK
+}
+
+@inline
+pub fn pk_shard_for_text(key: [u8]) -> u64 {
+    hash_bytes(key) & SHARD_MASK
+}
+
+pub fn Table.with_shard<R: ?Discard>(t: Table, idx: u64, f: |mut TableShard| -> R from { f } fails E) -> R fails E {
+    Shared.with_mutex(t.shards.view_linear()[idx], f)?
+}
+
+pub fn Table.clear_all(t: Table) {
+    let sv = t.shards.view_linear()
+    for i in 0..sv.len() {
+        Shared.with_mutex(sv[i]) { mut sh =>
+            sh.blocks.clear()
+            sh.free_slots.clear()
+            sh.undo_log = []
+            sh.pk_int.clear()
+            sh.pk_text.clear()
+            sh.live_rows = 0
+        }
+    }
+    let iv = t.indexes.view_linear()
+    for i in 0..iv.len() {
+        Shared.with_mutex(iv[i]) { mut idx =>
+            match idx.schema.kind {
+                .BTree => idx.btree.clear()
+                .Hash => idx.hash.clear()
+            }
+        }
+    }
+    s_atomic_store_u64(t.row_count, 0, .Release)
+}
+
+/// Global transaction coordinator (lock-free atomic timestamps!).
+pub linear struct TxManager {
+    pub next_tx_id: Shared<Atomic<u64>>
+    pub commit_ts: Shared<Atomic<u64>>
+    pub schema_version: Shared<Atomic<u64>>
+    pub next_table_id: Shared<Atomic<u32>>
+    pub next_index_id: Shared<Atomic<u32>>
+    pub active_rr_txs: Shared<Atomic<u64>>
+    pub oldest_rr_ts: Shared<Atomic<u64>>
+}
+
+pub fn TxManager.new() -> TxManager {
+    TxManager {
+        next_tx_id: Shared.new_atomic(1),
+        commit_ts: Shared.new_atomic(1),
+        schema_version: Shared.new_atomic(1),
+        next_table_id: Shared.new_atomic(1),
+        next_index_id: Shared.new_atomic(1),
+        active_rr_txs: Shared.new_atomic(0),
+        oldest_rr_ts: Shared.new_atomic(std.u64.MAX),
+    }
+}
+
+pub fn TxManager.share(tm: TxManager) -> TxManager {
+    TxManager {
+        next_tx_id: tm.next_tx_id.share(),
+        commit_ts: tm.commit_ts.share(),
+        schema_version: tm.schema_version.share(),
+        next_table_id: tm.next_table_id.share(),
+        next_index_id: tm.next_index_id.share(),
+        active_rr_txs: tm.active_rr_txs.share(),
+        oldest_rr_ts: tm.oldest_rr_ts.share(),
+    }
+}
+
+pub fn TxManager.release(move tm: TxManager) {
+    let TxManager { next_tx_id, commit_ts, schema_version, next_table_id, next_index_id, active_rr_txs, oldest_rr_ts } = tm
+    Shared.release_atomic(move next_tx_id)
+    Shared.release_atomic(move commit_ts)
+    Shared.release_atomic(move schema_version)
+    Shared.release_atomic(move next_table_id)
+    Shared.release_atomic(move next_index_id)
+    Shared.release_atomic(move active_rr_txs)
+    Shared.release_atomic(move oldest_rr_ts)
+}
+
+@inline
+pub fn TxManager.has_rr_txs(tm: TxManager) -> bool {
+    s_atomic_load_u64(tm.active_rr_txs, .Acquire) > 0
+}
+
+pub fn TxManager.enter_rr(tm: TxManager) {
+    let old = s_atomic_add_u64(tm.active_rr_txs, 1, .AcqRel)
+    if old == 0 {
+        s_atomic_store_u64(tm.oldest_rr_ts, TxManager.snapshot_ts(tm), .Release)
+    }
+}
+
+pub fn TxManager.leave_rr(tm: TxManager) {
+    let old = s_atomic_add_u64(tm.active_rr_txs, 0u64.wrapping_sub(1), .AcqRel)
+    if old <= 1 { s_atomic_store_u64(tm.oldest_rr_ts, std.u64.MAX, .Release) }
+}
+
+/// Safe timestamp for undo reclamation. No RR transaction means all history is safe.
+pub fn TxManager.safe_undo_ts(tm: TxManager) -> u64 {
+    if !tm.has_rr_txs() { std.u64.MAX } else { s_atomic_load_u64(tm.oldest_rr_ts, .Acquire) }
+}
+
+@inline
+pub fn TxManager.alloc_tx(tm: TxManager) -> u64 {
+    s_atomic_add_u64(tm.next_tx_id, 1, .Relaxed)
+}
+
+@inline
+pub fn TxManager.snapshot_ts(tm: TxManager) -> u64 {
+    s_atomic_load_u64(tm.commit_ts, .Acquire)
+}
+
+@inline
+pub fn TxManager.alloc_commit_ts(tm: TxManager) -> u64 {
+    s_atomic_add_u64(tm.commit_ts, 1, .AcqRel) + 1
+}
+
+/// Record of one row modified inside an explicit transaction (for COMMIT/ROLLBACK/SAVEPOINT).
+@derive(Copy)
+pub struct TxTouchedRow {
+    pub table_id: u32
+    pub shard_idx: u64
+    pub local_row: u64
+    pub savepoint_depth: u32 = 0
+}
+
+/// Contiguous block range inserted by bulk COPY inside an explicit transaction.
+@derive(Copy)
+pub struct TxTouchedRange {
+    pub table_id: u32
+    pub shard_idx: u64
+    pub block_idx: u64
+    pub start_slot: u64
+    pub count: u64
+    pub savepoint_depth: u32 = 0
+}
+
+/// Per-connection transaction state.
+pub struct TxState {
+    pub active: bool = false
+    pub aborted: bool = false
+    pub tx_id: u64 = 0
+    pub snap_ts: u64 = 0
+    pub isolation: IsolationLevel = .ReadCommitted
+    pub touched: Vec<TxTouchedRow> = []
+    pub touched_ranges: Vec<TxTouchedRange> = []
+    pub wal_buf: std.bytes.Bytes
+    pub has_streamed_wal: bool = false
+    pub savepoints: Vec<(str, u64, u64, u64)> = []
+}
+
+pub fn TxState.new() -> TxState {
+    TxState {
+        wal_buf: std.bytes.Bytes.with_capacity(512),
+    }
+}
+
+pub fn TxState.reset(mut tx: TxState) {
+    tx.active = false
+    tx.aborted = false
+    tx.tx_id = 0
+    tx.snap_ts = 0
+    tx.touched.clear()
+    tx.touched_ranges.clear()
+    tx.wal_buf.clear()
+    tx.has_streamed_wal = false
+    tx.savepoints.clear()
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "bloodpg"
+    version: "0.1.0"
+    entry: "bloodpg.main"
+    src: "src"
+}
