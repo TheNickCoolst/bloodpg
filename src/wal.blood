@@ -18,6 +18,9 @@ pub const WAL_CREATE_INDEX: u8 = 11
 pub const WAL_DROP_INDEX: u8 = 12
 pub const WAL_CHECKPOINT: u8 = 13
 pub const WAL_ADD_PK: u8 = 14
+pub const WAL_DROP_COLUMN: u8 = 15
+pub const WAL_RENAME_COLUMN: u8 = 16
+pub const WAL_RENAME_TABLE: u8 = 17
 
 /// Frame one WAL record into `out`:
 /// [magic:u32le][lsn:u64le][tx_id:u64le][op:u8][len:u32le][crc32c:u32le][payload]

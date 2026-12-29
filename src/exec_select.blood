@@ -178,14 +178,60 @@ pub fn eval_expr_env(e: Expr, row: [Value], env: RowEnv, params: [Value]) -> Val
     }
 }
 
+priv fn sql_cmp_coerce(lv: Value, rv: Value) -> Option<Ordering> {
+    if value_cmp_sql(lv, rv) is .Some(ord) { return .Some(ord) }
+    match lv {
+        .Int(a) => {
+            if rv is .Text(s) {
+                let pn: Option<i64> = try std.num.parse_i64(s.trim())
+                if pn is .Some(b) { return .Some(a.cmp(b)) }
+            }
+            .None
+        }
+        .Text(s) => {
+            if rv is .Int(b) {
+                let pn: Option<i64> = try std.num.parse_i64(s.trim())
+                if pn is .Some(a) { return .Some(a.cmp(b)) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn sql_eq_coerce(lv: Value, rv: Value) -> bool {
+    if lv.eq_val(rv) { return true }
+    match lv {
+        .Int(a) => {
+            if rv is .Text(s) {
+                let pn: Option<i64> = try std.num.parse_i64(s.trim())
+                if pn is .Some(b) { return a == b }
+            }
+            false
+        }
+        .Text(s) => {
+            if rv is .Int(b) {
+                let pn: Option<i64> = try std.num.parse_i64(s.trim())
+                if pn is .Some(a) { return a == b }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn eval_bin_nonnull(op: BinOp, lv: Value, rv: Value) -> Value fails { PgError } {
     match op {
-        .Eq => .Bool(lv.eq_val(rv))
-        .Ne => .Bool(!lv.eq_val(rv))
-        .Lt => .Bool((value_cmp_sql(lv, rv) ?? .Equal) is .Less)
-        .Le => .Bool(!((value_cmp_sql(lv, rv) ?? .Greater) is .Greater))
-        .Gt => .Bool((value_cmp_sql(lv, rv) ?? .Equal) is .Greater)
-        .Ge => .Bool(!((value_cmp_sql(lv, rv) ?? .Less) is .Less))
+        .Eq => .Bool(sql_eq_coerce(lv, rv))
+        .Ne => .Bool(!sql_eq_coerce(lv, rv))
+        .Lt => .Bool((sql_cmp_coerce(lv, rv) ?? .Equal) is .Less)
+        .Le => .Bool(!((sql_cmp_coerce(lv, rv) ?? .Greater) is .Greater))
+        .Gt => .Bool((sql_cmp_coerce(lv, rv) ?? .Equal) is .Greater)
+        .Ge => .Bool(!((sql_cmp_coerce(lv, rv) ?? .Less) is .Less))
+        .RegexMatch => .Bool(regex_match(lv.to_owned_str(), rv.to_owned_str(), false))
+        .RegexIMatch => .Bool(regex_match(lv.to_owned_str(), rv.to_owned_str(), true))
+        .RegexNotMatch => .Bool(!regex_match(lv.to_owned_str(), rv.to_owned_str(), false))
+        .RegexNotIMatch => .Bool(!regex_match(lv.to_owned_str(), rv.to_owned_str(), true))
         .Add => match lv {
             .Int(a) => match rv {
                 .Int(b) => .Int(a + b)
@@ -242,15 +288,459 @@ priv fn eval_bin_nonnull(op: BinOp, lv: Value, rv: Value) -> Value fails { PgErr
     }
 }
 
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn re_char_eq(a: u8, b: u8, ci: bool) -> bool {
+    if ci { ascii_lower_byte(a) == ascii_lower_byte(b) } else { a == b }
+}
+
+priv fn re_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn re_is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || re_is_digit(b) || b == '_' }
+priv fn re_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn re_atom_end(p: [u8], pos: u64) -> u64 {
+    if pos >= p.len() { return pos }
+    let c = p[pos]
+    if c == '\\' {
+        return if pos + 1 < p.len() { pos + 2 } else { p.len() }
+    }
+    if c == '[' {
+        let i = pos + 1
+        if i < p.len() && p[i] == '^' { i += 1 }
+        if i < p.len() && p[i] == ']' { i += 1 }
+        while i < p.len() {
+            if p[i] == '\\' && i + 1 < p.len() { i += 2; continue }
+            if p[i] == ']' { return i + 1 }
+            i += 1
+        }
+        return p.len()
+    }
+    if c == '(' {
+        let depth: u64 = 1
+        let i = pos + 1
+        let in_cls = false
+        while i < p.len() {
+            let b = p[i]
+            if b == '\\' && i + 1 < p.len() { i += 2; continue }
+            if b == '[' { in_cls = true }
+            else if b == ']' { in_cls = false }
+            else if !in_cls && b == '(' { depth += 1 }
+            else if !in_cls && b == ')' {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            }
+            i += 1
+        }
+        return p.len()
+    }
+    pos + 1
+}
+
+priv fn re_parse_uint(p: [u8], mut pos: u64) -> Option<u64> {
+    let start = pos
+    let v: u64 = 0
+    while pos < p.len() && re_is_digit(p[pos]) {
+        v = v * 10 + (p[pos] - '0').to_u64()
+        if v > 1000 { v = 1000 }
+        pos += 1
+    }
+    if pos == start { .None } else { .Some(v) }
+}
+
+priv fn re_parse_quant(p: [u8], pos: u64) -> (u64, u64, u64, bool) {
+    if pos >= p.len() { return (1, 1, pos, false) }
+    let c = p[pos]
+    let min_r: u64 = 1
+    let max_r: u64 = 1
+    let next = pos
+    if c == '*' { min_r = 0; max_r = 100000; next = pos + 1 }
+    else if c == '+' { min_r = 1; max_r = 100000; next = pos + 1 }
+    else if c == '?' { min_r = 0; max_r = 1; next = pos + 1 }
+    else if c == '{' {
+        let q = pos + 1
+        if re_parse_uint(p, mut q) is .Some(lo) {
+            let hi = lo
+            if q < p.len() && p[q] == ',' {
+                q += 1
+                if q < p.len() && p[q] == '}' { hi = 100000 }
+                else if re_parse_uint(p, mut q) is .Some(h) { hi = h }
+                else { return (1, 1, pos, false) }
+            }
+            if q < p.len() && p[q] == '}' {
+                min_r = lo
+                max_r = hi
+                next = q + 1
+            }
+        }
+    }
+    let lazy = false
+    if next > pos && next < p.len() && p[next] == '?' {
+        lazy = true
+        next += 1
+    }
+    (min_r, max_r, next, lazy)
+}
+
+priv fn re_find_alt(p: [u8], start: u64, end: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let in_cls = false
+    let i = start
+    while i < end {
+        let b = p[i]
+        if b == '\\' && i + 1 < end { i += 2; continue }
+        if b == '[' { in_cls = true }
+        else if b == ']' { in_cls = false }
+        else if !in_cls {
+            if b == '(' { depth += 1 }
+            else if b == ')' && depth > 0 { depth -= 1 }
+            else if b == '|' && depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn re_match_class(cls: [u8], ch: u8, ci: bool) -> bool {
+    let i: u64 = 0
+    let neg = false
+    if i < cls.len() && cls[i] == '^' { neg = true; i += 1 }
+    let matched = false
+    while i < cls.len() {
+        let lo = cls[i]
+        if lo == '\\' && i + 1 < cls.len() {
+            let esc = cls[i + 1]
+            i += 2
+            let hit = match esc {
+                'd' => re_is_digit(ch)
+                'D' => !re_is_digit(ch)
+                'w' => re_is_word(ch)
+                'W' => !re_is_word(ch)
+                's' => re_is_space(ch)
+                'S' => !re_is_space(ch)
+                'n' => ch == '\n'
+                't' => ch == '\t'
+                'r' => ch == '\r'
+                _ => re_char_eq(ch, esc, ci)
+            }
+            if hit { matched = true }
+            continue
+        }
+        if i + 2 < cls.len() && cls[i + 1] == '-' {
+            let hi = cls[i + 2]
+            i += 3
+            let c_cmp = if ci { ascii_lower_byte(ch) } else { ch }
+            let lo_cmp = if ci { ascii_lower_byte(lo) } else { lo }
+            let hi_cmp = if ci { ascii_lower_byte(hi) } else { hi }
+            if c_cmp >= lo_cmp && c_cmp <= hi_cmp { matched = true }
+            continue
+        }
+        if re_char_eq(ch, lo, ci) { matched = true }
+        i += 1
+    }
+    if neg { !matched } else { matched }
+}
+
+priv fn re_match_atom_once(p: [u8], a_start: u64, a_end: u64, s: [u8], sp: u64, ci: bool) -> Option<u64> {
+    if a_start >= a_end || sp >= s.len() { return .None }
+    let c = p[a_start]
+    let ch = s[sp]
+    if c == '.' { return .Some(sp + 1) }
+    if c == '\\' && a_start + 1 < a_end {
+        let esc = p[a_start + 1]
+        let ok = match esc {
+            'd' => re_is_digit(ch)
+            'D' => !re_is_digit(ch)
+            'w' => re_is_word(ch)
+            'W' => !re_is_word(ch)
+            's' => re_is_space(ch)
+            'S' => !re_is_space(ch)
+            'n' => ch == '\n'
+            't' => ch == '\t'
+            'r' => ch == '\r'
+            _ => re_char_eq(ch, esc, ci)
+        }
+        return if ok { .Some(sp + 1) } else { .None }
+    }
+    if c == '[' {
+        let inner_end = if a_end > a_start + 1 && p[a_end - 1] == ']' { a_end - 1 } else { a_end }
+        return if re_match_class(p[a_start + 1..inner_end], ch, ci) { .Some(sp + 1) } else { .None }
+    }
+    if re_char_eq(ch, c, ci) { .Some(sp + 1) } else { .None }
+}
+
+priv fn re_match_seq(p: [u8], ps: u64, pe: u64, s: [u8], sp: u64, ci: bool, depth: u64, mut steps: u64) -> Option<u64> {
+    if depth > 64 || steps > 200_000 { return .None }
+    steps += 1
+    if re_find_alt(p, ps, pe) is .Some(bar) {
+        if re_match_seq(p, ps, bar, s, sp, ci, depth + 1, mut steps) is .Some(ep) { return .Some(ep) }
+        return re_match_seq(p, bar + 1, pe, s, sp, ci, depth + 1, mut steps)
+    }
+    if ps >= pe { return .Some(sp) }
+    if p[ps] == '^' {
+        return if sp == 0 { re_match_seq(p, ps + 1, pe, s, sp, ci, depth, mut steps) } else { .None }
+    }
+    if p[ps] == '$' {
+        return if sp == s.len() { re_match_seq(p, ps + 1, pe, s, sp, ci, depth, mut steps) } else { .None }
+    }
+    let a_end = re_atom_end(p, ps)
+    let (min_r, max_r, rest, lazy) = re_parse_quant(p, a_end)
+    let is_group = p[ps] == '(' && a_end > ps + 1 && p[a_end - 1] == ')'
+    let gs = if is_group {
+        if ps + 2 < a_end - 1 && p[ps + 1] == '?' && p[ps + 2] == ':' { ps + 3 } else { ps + 1 }
+    } else { ps }
+    let ge = if is_group { a_end - 1 } else { a_end }
+    if min_r == 1 && max_r == 1 {
+        if is_group {
+            // Try matching group, then rest; for non-trivial alternation inside group, handle exact prefix
+            if re_match_seq(p, gs, ge, s, sp, ci, depth + 1, mut steps) is .Some(np) {
+                if re_match_seq(p, rest, pe, s, np, ci, depth + 1, mut steps) is .Some(ep) { return .Some(ep) }
+            }
+            if re_find_alt(p, gs, ge) is .Some(_) {
+                let branches: Vec<(u64, u64)> = []
+                let bs = gs
+                while bs <= ge {
+                    if re_find_alt(p, bs, ge) is .Some(bar) {
+                        branches.push((bs, bar))
+                        bs = bar + 1
+                    } else {
+                        branches.push((bs, ge))
+                        break
+                    }
+                }
+                for (b0, b1) in branches {
+                    if re_match_seq(p, b0, b1, s, sp, ci, depth + 1, mut steps) is .Some(np) {
+                        if re_match_seq(p, rest, pe, s, np, ci, depth + 1, mut steps) is .Some(ep) { return .Some(ep) }
+                    }
+                }
+            }
+            return .None
+        }
+        let .Some(np) = re_match_atom_once(p, ps, a_end, s, sp, ci) else { return .None }
+        return re_match_seq(p, rest, pe, s, np, ci, depth, mut steps)
+    }
+    let positions: Vec<u64> = [sp]
+    let cur = sp
+    while positions.len() - 1 < max_r {
+        let np_opt: Option<u64> = if is_group {
+            re_match_seq(p, gs, ge, s, cur, ci, depth + 1, mut steps)
+        } else {
+            re_match_atom_once(p, ps, a_end, s, cur, ci)
+        }
+        let .Some(np) = np_opt else { break }
+        if np == cur { break }
+        cur = np
+        positions.push(np)
+    }
+    if lazy {
+        let i = min_r
+        while i < positions.len() {
+            if re_match_seq(p, rest, pe, s, positions[i], ci, depth + 1, mut steps) is .Some(ep) { return .Some(ep) }
+            i += 1
+        }
+    } else {
+        let i = positions.len()
+        while i > min_r {
+            i -= 1
+            if re_match_seq(p, rest, pe, s, positions[i], ci, depth + 1, mut steps) is .Some(ep) { return .Some(ep) }
+        }
+    }
+    .None
+}
+
+/// Pure-Blood POSIX/PG-compatible regex matcher (`^`, `$`, `.`, `|`, `(...)`, `[...]`, `\d/\w/\s`, quantifiers).
+pub fn regex_match(text: str, pat: str, ci: bool) -> bool {
+    let steps: u64 = 0
+    if pat.len() == 0 { return true }
+    let anchored_start = pat.byte(0) == '^'
+    if anchored_start {
+        return re_match_seq(pat, 0, pat.len(), text, 0, ci, 0, mut steps).is_some()
+    }
+    for sp in 0..=text.len() {
+        if re_match_seq(pat, 0, pat.len(), text, sp, ci, 0, mut steps).is_some() { return true }
+        if steps > 200_000 { return false }
+    }
+    false
+}
+
+priv fn pg_format_type(oid: i64) -> str {
+    match oid {
+        16 => "boolean"
+        17 => "bytea"
+        18 => "\"char\""
+        19 => "name"
+        20 => "bigint"
+        21 => "smallint"
+        23 => "integer"
+        25 => "text"
+        26 => "oid"
+        114 => "json"
+        700 => "real"
+        701 => "double precision"
+        1042 => "character"
+        1043 => "character varying"
+        1082 => "date"
+        1114 => "timestamp without time zone"
+        1184 => "timestamp with time zone"
+        1186 => "interval"
+        1700 => "numeric"
+        2205 => "regclass"
+        2206 => "regtype"
+        2950 => "uuid"
+        3802 => "jsonb"
+        _ => "text"
+    }
+}
+
+priv fn format_size_pretty(bytes: i64) -> str {
+    let neg = bytes < 0
+    let b = if neg { -bytes } else { bytes }
+    let pre = if neg { "-" } else { "" }
+    if b < 10240 { "${pre}${b} bytes" }
+    else if b < 10 * 1024 * 1024 { "${pre}${b / 1024} kB" }
+    else if b < 10 * 1024 * 1024 * 1024 { "${pre}${b / (1024 * 1024)} MB" }
+    else { "${pre}${b / (1024 * 1024 * 1024)} GB" }
+}
+
 priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, params: [Value]) -> Value fails { PgError } {
     if name == "version" {
         return .Text("PostgreSQL 17.2 (bloodpg 0.1.0, pure Blood PAX/MVCC engine)")
     }
-    if name == "current_database" { return .Text("postgres") }
+    if name == "current_database" || name == "current_catalog" { return .Text("postgres") }
     if name == "current_schema" { return .Text("public") }
+    if name == "current_schemas" {
+        let incl = if args.len() >= 1 { eval_expr_env(args[0], row, env, params)?.as_bool() ?? false } else { false }
+        return .Text(if incl { "{pg_catalog,public}" } else { "{public}" })
+    }
+    if name == "current_user" || name == "session_user" || name == "user" { return .Text("postgres") }
     if name == "pg_backend_pid" { return .Int(1) }
+    if name == "pg_my_temp_schema" { return .Int(0) }
+    if name == "pg_is_in_recovery" { return .Bool(false) }
+    if name == "inet_server_addr" { return .Text("127.0.0.1") }
+    if name == "inet_server_port" { return .Int(5432) }
+    if name == "pg_current_wal_lsn" { return .Text("0/1000000") }
     if name == "txid_current" || name == "pg_current_xact_id" { return .Int(1) }
-    if name == "current_timestamp" || name == "now" { return .Text("2026-12-29 00:00:00+00") }
+    if name == "current_timestamp" || name == "now" || name == "statement_timestamp" || name == "transaction_timestamp" {
+        return .Text("2026-12-29 00:00:00+00")
+    }
+    if name == "pg_get_userbyid" { return .Text("postgres") }
+    if name == "pg_table_is_visible" || name == "pg_type_is_visible" || name == "pg_function_is_visible" || name == "pg_collation_is_visible" {
+        return .Bool(true)
+    }
+    if name == "pg_relation_is_publishable" { return .Bool(false) }
+    if name == "pg_get_statisticsobjdef_columns" || name == "array_upper" || name == "array_lower" || name == "array_elem" {
+        return .Null
+    }
+    if name == "has_database_privilege" || name == "has_table_privilege" || name == "has_schema_privilege" || name == "has_function_privilege" {
+        return .Bool(true)
+    }
+    if name == "obj_description" || name == "col_description" || name == "shobj_description" {
+        return .Null
+    }
+    if name == "pg_encoding_to_char" { return .Text("UTF8") }
+    if name == "pg_char_to_encoding" { return .Int(6) }
+    if name == "format_type" && args.len() >= 1 {
+        let oid = eval_expr_env(args[0], row, env, params)?.as_i64() ?? 25
+        return .Text(pg_format_type(oid))
+    }
+    if name == "pg_get_expr" && args.len() >= 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Text(v.to_owned_str())
+    }
+    if name == "pg_size_pretty" && args.len() >= 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Text(format_size_pretty(v.as_i64() ?? 0))
+    }
+    if name == "pg_typeof" && args.len() >= 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        return .Text(match v {
+            .Bool(_) => "boolean"
+            .Int(_) => "bigint"
+            .Float(_) => "double precision"
+            .Bytes(_) => "bytea"
+            _ => "text"
+        })
+    }
+    if name == "__cmp_any__" && args.len() == 3 {
+        let op_s = eval_expr_env(args[0], row, env, params)?.to_owned_str()
+        let lv = eval_expr_env(args[1], row, env, params)?
+        let av = eval_expr_env(args[2], row, env, params)?
+        if lv is .Null || av is .Null { return .Null }
+        let bop: BinOp = match op_s {
+            "=" => .Eq
+            "<>" => .Ne
+            "<" => .Lt
+            "<=" => .Le
+            ">" => .Gt
+            ">=" => .Ge
+            "~" => .RegexMatch
+            "~*" => .RegexIMatch
+            "!~" => .RegexNotMatch
+            "!~*" => .RegexNotIMatch
+            _ => .Eq
+        }
+        let raw = av.to_owned_str()
+        let inner = if raw.len() >= 2 && raw.byte(0) == '{' && raw.byte(raw.len() - 1) == '}' {
+            raw[1..raw.len() - 1].clone()
+        } else {
+            return eval_bin_nonnull(bop, lv, av)?
+        }
+        if inner.len() == 0 { return .Bool(false) }
+        let saw_null = false
+        for part in inner.split(",") {
+            if part == "NULL" { saw_null = true; continue }
+            let rv: Value = match lv {
+                .Int(_) => {
+                    let pi: Option<i64> = try std.num.parse_i64(part)
+                    match pi { .Some(n) => .Int(n), .None => .Text(part.clone()) }
+                }
+                .Float(_) => {
+                    let pf: Option<f64> = try std.num.parse_f64(part)
+                    match pf { .Some(f) => .Float(f), .None => .Text(part.clone()) }
+                }
+                _ => .Text(part.clone())
+            }
+            if eval_bin_nonnull(bop, lv, rv)?.as_bool() ?? false { return .Bool(true) }
+        }
+        return if saw_null { .Null } else { .Bool(false) }
+    }
+    if name == "array_lit" {
+        let out: str = "{"
+        for i in 0..args.len() {
+            if i > 0 { out.push(",") }
+            let v = eval_expr_env(args[i], row, env, params)?
+            if v is .Null { out.push("NULL") }
+            else { out.push(v.to_owned_str()) }
+        }
+        out.push("}")
+        return .Text(move out)
+    }
+    if name == "array_to_string" && args.len() >= 2 {
+        let av = eval_expr_env(args[0], row, env, params)?
+        if av is .Null { return .Null }
+        let sep = eval_expr_env(args[1], row, env, params)?.to_owned_str()
+        let raw = av.to_owned_str()
+        if raw.len() >= 2 && raw.byte(0) == '{' && raw.byte(raw.len() - 1) == '}' {
+            let inner = raw[1..raw.len() - 1].clone()
+            if inner.len() == 0 { return .Text("") }
+            return .Text(inner.replace(",", sep))
+        }
+        return .Text(raw)
+    }
+    if name == "array_length" && args.len() >= 1 {
+        let av = eval_expr_env(args[0], row, env, params)?
+        if av is .Null { return .Null }
+        let raw = av.to_owned_str()
+        if raw.len() < 2 || raw.byte(0) != '{' || raw.byte(raw.len() - 1) != '}' { return .Null }
+        let inner = raw[1..raw.len() - 1]
+        if inner.len() == 0 { return .Null }
+        let cnt: i64 = 1
+        for i in 0..inner.len() { if inner.byte(i) == ',' { cnt += 1 } }
+        return .Int(cnt)
+    }
     if name == "coalesce" {
         for a in args {
             let v = eval_expr_env(a, row, env, params)?
@@ -263,10 +753,15 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         let b = eval_expr_env(args[1], row, env, params)?
         return if a.eq_val(b) { .Null } else { a }
     }
-    if (name == "length" || name == "char_length" || name == "character_length") && args.len() == 1 {
+    if (name == "length" || name == "char_length" || name == "character_length" || name == "octet_length") && args.len() == 1 {
         let v = eval_expr_env(args[0], row, env, params)?
         if v is .Null { return .Null }
         return .Int(v.to_owned_str().len().to_i64())
+    }
+    if name == "bit_length" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Int((v.to_owned_str().len() * 8).to_i64())
     }
     if name == "upper" && args.len() == 1 {
         let v = eval_expr_env(args[0], row, env, params)?
@@ -278,10 +773,183 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         if v is .Null { return .Null }
         return .Text(to_ascii_lower(v.to_owned_str()))
     }
-    if name == "trim" && args.len() >= 1 {
+    if name == "initcap" && args.len() == 1 {
         let v = eval_expr_env(args[0], row, env, params)?
         if v is .Null { return .Null }
-        return .Text(v.to_owned_str().trim())
+        let s = v.to_owned_str()
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        let cap = true
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+                out.push_byte(if cap { if b >= 'a' && b <= 'z' { b - 32 } else { b } } else { ascii_lower_byte(b) })
+                cap = false
+            } else if re_is_digit(b) {
+                out.push_byte(b)
+                cap = false
+            } else {
+                out.push_byte(b)
+                cap = true
+            }
+        }
+        return .Text(out.to_str() ?? s)
+    }
+    if (name == "trim" || name == "btrim" || name == "ltrim" || name == "rtrim") && args.len() >= 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        let s = v.to_owned_str()
+        if args.len() == 1 && (name == "trim" || name == "btrim") { return .Text(s.trim()) }
+        let chars: str = if args.len() >= 2 {
+            let cv = eval_expr_env(args[1], row, env, params)?
+            if cv is .Null { return .Null }
+            cv.to_owned_str()
+        } else { " \t\n\r" }
+        let start: u64 = 0
+        let end: u64 = s.len()
+        if name != "rtrim" {
+            while start < end && chars.contains(s[start..start + 1]) { start += 1 }
+        }
+        if name != "ltrim" {
+            while end > start && chars.contains(s[end - 1..end]) { end -= 1 }
+        }
+        return .Text(s[start..end].clone())
+    }
+    if name == "left" && args.len() == 2 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        let n = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
+        if v is .Null { return .Null }
+        let s = v.to_owned_str()
+        let len = s.len().to_i64()
+        let take = if n >= 0 { if n > len { len } else { n } } else { let t = len + n; if t < 0 { 0 } else { t } }
+        return .Text(s[0..take.to_u64()].clone())
+    }
+    if name == "right" && args.len() == 2 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        let n = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
+        if v is .Null { return .Null }
+        let s = v.to_owned_str()
+        let len = s.len().to_i64()
+        let take = if n >= 0 { if n > len { len } else { n } } else { let t = len + n; if t < 0 { 0 } else { t } }
+        let start = (len - take).to_u64()
+        return .Text(s[start..s.len()].clone())
+    }
+    if (name == "lpad" || name == "rpad") && args.len() >= 2 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        let target_i = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
+        if v is .Null { return .Null }
+        if target_i <= 0 { return .Text("") }
+        let target = target_i.to_u64()
+        let s = v.to_owned_str()
+        if s.len() >= target { return .Text(s[0..target].clone()) }
+        let fill: str = if args.len() >= 3 {
+            let fv = eval_expr_env(args[2], row, env, params)?
+            if fv is .Null { return .Null }
+            let fs = fv.to_owned_str()
+            if fs.len() == 0 { " " } else { fs }
+        } else { " " }
+        let need = target - s.len()
+        let out = std.bytes.Bytes.with_capacity(target)
+        if name == "rpad" { out.push_str(s) }
+        let fi: u64 = 0
+        while fi < need {
+            out.push_byte(fill.byte(fi % fill.len()))
+            fi += 1
+        }
+        if name == "lpad" { out.push_str(s) }
+        return .Text(out.to_str() ?? s)
+    }
+    if name == "repeat" && args.len() == 2 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        let cnt = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
+        if v is .Null { return .Null }
+        if cnt <= 0 { return .Text("") }
+        let s = v.to_owned_str()
+        let out: str = ""
+        for _ in 0..cnt.to_u64() { out.push(s) }
+        return .Text(move out)
+    }
+    if name == "reverse" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        let s = v.to_owned_str()
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        let i = s.len()
+        while i > 0 { i -= 1; out.push_byte(s.byte(i)) }
+        return .Text(out.to_str() ?? s)
+    }
+    if name == "split_part" && args.len() == 3 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        let d = eval_expr_env(args[1], row, env, params)?
+        let fld = eval_expr_env(args[2], row, env, params)?.as_i64() ?? 0
+        if v is .Null || d is .Null { return .Null }
+        if fld <= 0 { fail pg_err("22023", "field position must be greater than zero") }
+        let s = v.to_owned_str()
+        let sep = d.to_owned_str()
+        if sep.len() == 0 { return .Text(if fld == 1 { s } else { "" }) }
+        let parts = s.split(sep)
+        let idx = (fld - 1).to_u64()
+        return .Text(if idx < parts.len() { parts[idx].clone() } else { "" })
+    }
+    if (name == "strpos" || name == "position") && args.len() == 2 {
+        let s = eval_expr_env(args[0], row, env, params)?
+        let sub = eval_expr_env(args[1], row, env, params)?
+        if s is .Null || sub is .Null { return .Null }
+        let hs = s.to_owned_str()
+        let nd = sub.to_owned_str()
+        if nd.len() == 0 { return .Int(1) }
+        return .Int(match try hs.find(nd) { .Ok(pos) => (pos + 1).to_i64(), .Err(_) => 0 })
+    }
+    if name == "ascii" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        let s = v.to_owned_str()
+        return .Int(if s.len() > 0 { s.byte(0).to_i64() } else { 0 })
+    }
+    if name == "chr" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        let n = v.as_i64() ?? 0
+        if n <= 0 || n > 127 { return .Text("") }
+        let b = std.bytes.Bytes.with_capacity(1)
+        b.push_byte(n.to_u8())
+        return .Text(b.to_str() ?? "")
+    }
+    if name == "starts_with" && args.len() == 2 {
+        let a = eval_expr_env(args[0], row, env, params)?
+        let b = eval_expr_env(args[1], row, env, params)?
+        if a is .Null || b is .Null { return .Null }
+        return .Bool(a.to_owned_str().starts_with(b.to_owned_str()))
+    }
+    if name == "ends_with" && args.len() == 2 {
+        let a = eval_expr_env(args[0], row, env, params)?
+        let b = eval_expr_env(args[1], row, env, params)?
+        if a is .Null || b is .Null { return .Null }
+        return .Bool(a.to_owned_str().ends_with(b.to_owned_str()))
+    }
+    if name == "quote_ident" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        let s = v.to_owned_str()
+        return .Text("\"${s.replace("\"", "\"\"")}\"")
+    }
+    if name == "quote_literal" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        let s = v.to_owned_str()
+        return .Text("'${s.replace("'", "''")}'")
+    }
+    if name == "to_hex" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        let n = (v.as_i64() ?? 0).to_u64()
+        if n == 0 { return .Text("0") }
+        let hex = "0123456789abcdef"
+        let tmp: Vec<u8> = []
+        while n > 0 { tmp.push(hex.byte(n & 15)); n = n >> 4 }
+        let out = std.bytes.Bytes.with_capacity(tmp.len())
+        let i = tmp.len()
+        while i > 0 { i -= 1; out.push_byte(tmp[i]) }
+        return .Text(out.to_str() ?? "0")
     }
     if (name == "substr" || name == "substring") && args.len() >= 2 {
         let v = eval_expr_env(args[0], row, env, params)?
@@ -306,17 +974,42 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         }
         return .Text(move out)
     }
+    if name == "concat_ws" && args.len() >= 1 {
+        let sv = eval_expr_env(args[0], row, env, params)?
+        if sv is .Null { return .Null }
+        let sep = sv.to_owned_str()
+        let out: str = ""
+        let first = true
+        for i in 1..args.len() {
+            let v = eval_expr_env(args[i], row, env, params)?
+            if !(v is .Null) {
+                if !first { out.push(sep) }
+                out.push(v.to_owned_str())
+                first = false
+            }
+        }
+        return .Text(move out)
+    }
     if name == "replace" && args.len() == 3 {
-        let s = eval_expr_env(args[0], row, env, params)?.to_owned_str()
-        let from = eval_expr_env(args[1], row, env, params)?.to_owned_str()
-        let to = eval_expr_env(args[2], row, env, params)?.to_owned_str()
-        return .Text(s.replace(from, to))
+        let s = eval_expr_env(args[0], row, env, params)?
+        let from = eval_expr_env(args[1], row, env, params)?
+        let to = eval_expr_env(args[2], row, env, params)?
+        if s is .Null || from is .Null || to is .Null { return .Null }
+        return .Text(s.to_owned_str().replace(from.to_owned_str(), to.to_owned_str()))
     }
     if name == "abs" && args.len() == 1 {
         let v = eval_expr_env(args[0], row, env, params)?
         return match v {
             .Int(n) => .Int(if n < 0 { -n } else { n })
-            .Float(f) => .Float(if f < 0.0 { -f } else { f })
+            .Float(f) => .Float(f.abs())
+            _ => .Null
+        }
+    }
+    if name == "sign" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        return match v {
+            .Int(n) => .Int(if n < 0 { -1 } else if n > 0 { 1 } else { 0 })
+            .Float(f) => .Float(if f < 0.0 { -1.0 } else if f > 0.0 { 1.0 } else { 0.0 })
             _ => .Null
         }
     }
@@ -335,6 +1028,113 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
             .Float(f) => .Float(f.ceil())
             _ => .Null
         }
+    }
+    if name == "round" && args.len() >= 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        let x = v.as_f64() ?? 0.0
+        if args.len() >= 2 {
+            let d = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
+            let scale = std.f64.pow(10.0, d.to_f64())
+            return .Float((x * scale).round() / scale)
+        }
+        return .Float(x.round())
+    }
+    if name == "trunc" && args.len() >= 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        let x = v.as_f64() ?? 0.0
+        if args.len() >= 2 {
+            let d = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
+            let scale = std.f64.pow(10.0, d.to_f64())
+            return .Float((x * scale).trunc() / scale)
+        }
+        return .Float(x.trunc())
+    }
+    if name == "sqrt" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Float((v.as_f64() ?? 0.0).sqrt())
+    }
+    if name == "cbrt" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Float((v.as_f64() ?? 0.0).cbrt())
+    }
+    if (name == "power" || name == "pow") && args.len() == 2 {
+        let a = eval_expr_env(args[0], row, env, params)?
+        let b = eval_expr_env(args[1], row, env, params)?
+        if a is .Null || b is .Null { return .Null }
+        return .Float(std.f64.pow(a.as_f64() ?? 0.0, b.as_f64() ?? 0.0))
+    }
+    if name == "ln" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Float((v.as_f64() ?? 0.0).ln())
+    }
+    if (name == "log" || name == "log10") && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Float((v.as_f64() ?? 0.0).log10())
+    }
+    if name == "log" && args.len() == 2 {
+        let b = eval_expr_env(args[0], row, env, params)?
+        let x = eval_expr_env(args[1], row, env, params)?
+        if b is .Null || x is .Null { return .Null }
+        return .Float((x.as_f64() ?? 0.0).ln() / (b.as_f64() ?? 1.0).ln())
+    }
+    if name == "exp" && args.len() == 1 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        if v is .Null { return .Null }
+        return .Float((v.as_f64() ?? 0.0).exp())
+    }
+    if name == "pi" { return .Float(std.f64.PI) }
+    if name == "sin" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).sin()) } }
+    if name == "cos" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).cos()) } }
+    if name == "tan" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).tan()) } }
+    if name == "asin" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).asin()) } }
+    if name == "acos" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).acos()) } }
+    if name == "atan" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).atan()) } }
+    if name == "atan2" && args.len() == 2 {
+        let a = eval_expr_env(args[0], row, env, params)?
+        let b = eval_expr_env(args[1], row, env, params)?
+        return if a is .Null || b is .Null { .Null } else { .Float(std.f64.atan2(a.as_f64() ?? 0.0, b.as_f64() ?? 0.0)) }
+    }
+    if name == "div" && args.len() == 2 {
+        let a = eval_expr_env(args[0], row, env, params)?
+        let b = eval_expr_env(args[1], row, env, params)?
+        if a is .Null || b is .Null { return .Null }
+        let bi = b.as_i64() ?? 0
+        if bi == 0 { fail pg_err("22012", "division by zero") }
+        return .Int((a.as_i64() ?? 0) / bi)
+    }
+    if name == "extract" && args.len() == 2 {
+        let fld = to_ascii_lower(eval_expr_env(args[0], row, env, params)?.to_owned_str())
+        let v = eval_expr_env(args[1], row, env, params)?
+        if v is .Null { return .Null }
+        let s = v.to_owned_str()
+        if fld == "epoch" {
+            return .Float((parse_iso_timestamp_us(s) / 1_000_000).to_f64())
+        }
+        if fld == "year" && s.len() >= 4 { return .Int((try std.num.parse_i64(s[0..4])).ok() ?? 0) }
+        if fld == "month" && s.len() >= 7 { return .Int((try std.num.parse_i64(s[5..7])).ok() ?? 0) }
+        if fld == "day" && s.len() >= 10 { return .Int((try std.num.parse_i64(s[8..10])).ok() ?? 0) }
+        if fld == "hour" && s.len() >= 13 { return .Int((try std.num.parse_i64(s[11..13])).ok() ?? 0) }
+        if fld == "minute" && s.len() >= 16 { return .Int((try std.num.parse_i64(s[14..16])).ok() ?? 0) }
+        if fld == "second" && s.len() >= 19 { return .Int((try std.num.parse_i64(s[17..19])).ok() ?? 0) }
+        return .Int(0)
+    }
+    if name == "date_trunc" && args.len() == 2 {
+        let fld = to_ascii_lower(eval_expr_env(args[0], row, env, params)?.to_owned_str())
+        let v = eval_expr_env(args[1], row, env, params)?
+        if v is .Null { return .Null }
+        let s = v.to_owned_str()
+        if fld == "year" && s.len() >= 4 { return .Text("${s[0..4]}-01-01 00:00:00") }
+        if fld == "month" && s.len() >= 7 { return .Text("${s[0..7]}-01 00:00:00") }
+        if fld == "day" && s.len() >= 10 { return .Text("${s[0..10]} 00:00:00") }
+        if fld == "hour" && s.len() >= 13 { return .Text("${s[0..13]}:00:00") }
+        if fld == "minute" && s.len() >= 16 { return .Text("${s[0..16]}:00") }
+        return .Text(s)
     }
     if name == "greatest" && args.len() > 0 {
         let best: Value = .Null
@@ -358,7 +1158,7 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         }
         return best
     }
-    if name == "pg_table_size" || name == "pg_relation_size" || name == "pg_database_size" {
+    if name == "pg_table_size" || name == "pg_relation_size" || name == "pg_total_relation_size" || name == "pg_indexes_size" || name == "pg_database_size" {
         return .Int(0)
     }
     if name == "mod" && args.len() == 2 {
@@ -375,6 +1175,42 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
 
 priv fn is_agg_name(name: str) -> bool {
     name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max"
+        || name == "string_agg" || name == "bool_and" || name == "every" || name == "bool_or" || name == "array_agg"
+}
+
+priv fn expr_needs_db(e: Expr) -> bool {
+    match e {
+        .ScalarSubquery(_) | .Exists { query: _, negated: _ } | .InSubquery { expr: _, query: _, negated: _ } => true
+        .Call { name, args, distinct: _, star_arg: _ } => {
+            if name == "pg_get_indexdef" || name == "pg_get_constraintdef" || name == "pg_get_expr"
+                || name == "pg_table_size" || name == "pg_relation_size" || name == "pg_total_relation_size"
+                || name == "pg_indexes_size" || name == "pg_database_size"
+                || name == "current_setting" || name == "set_config" || name == "current_database"
+                || name == "current_catalog" || name == "current_user" || name == "session_user" {
+                return true
+            }
+            for a in args { if expr_needs_db(a) { return true } }
+            false
+        }
+        .Bin { op: _, left, right } => expr_needs_db(left.view()) || expr_needs_db(right.view())
+        .Unary { op: _, expr } => expr_needs_db(expr.view())
+        .Cast { expr, ty: _ } => expr_needs_db(expr.view())
+        .IsNull { expr, negated: _ } => expr_needs_db(expr.view())
+        .Between { expr, lo, hi, negated: _ } => expr_needs_db(expr.view()) || expr_needs_db(lo.view()) || expr_needs_db(hi.view())
+        .InList { expr, items, negated: _ } => {
+            if expr_needs_db(expr.view()) { return true }
+            for it in items { if expr_needs_db(it) { return true } }
+            false
+        }
+        .Like { expr, pat, ci: _, negated: _ } => expr_needs_db(expr.view()) || expr_needs_db(pat.view())
+        .Case { operand, whens, else_expr } => {
+            if operand is .Some(o) && expr_needs_db(o.view()) { return true }
+            for (c, v) in whens { if expr_needs_db(c) || expr_needs_db(v) { return true } }
+            if else_expr is .Some(ee) && expr_needs_db(ee.view()) { return true }
+            false
+        }
+        _ => false
+    }
 }
 
 priv fn expr_has_agg(e: Expr) -> bool {
@@ -410,14 +1246,28 @@ pub fn exec_select(
     sel: SelectStmt,
     params: [Value],
 ) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+    let empty_env = RowEnv { col_names: [], col_tables: [], col_oids: [] }
+    let empty_row: [Value] = []
+    exec_select_corr(db, mut sess, sel, params, empty_env, empty_row)?
+}
+
+priv fn exec_select_corr(
+    db: Database,
+    mut sess: SessionState,
+    sel: SelectStmt,
+    params: [Value],
+    outer_env: RowEnv,
+    outer_row: [Value],
+) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
     let snap_ts = if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) {
         sess.tx.snap_ts
     } else { db.tx_mgr.snapshot_ts() }
     let my_tx = if sess.tx.active { sess.tx.tx_id } else { 0 }
+    let has_outer = outer_env.col_names.len() > 0
     // Handle CTEs by materializing into a local map of (RowEnv, rows)
     let cte_map: Map<str, (RowEnv, Vec<Vec<Value>>)> = Map.new()
     for cte in sel.ctes {
-        let cr = exec_select(db, mut sess, cte.query, params)?
+        let cr = exec_select_corr(db, mut sess, cte.query, params, outer_env, outer_row)?
         let names: Vec<str> = []
         let tbls: Vec<str> = []
         let oids: Vec<u32> = []
@@ -438,7 +1288,7 @@ pub fn exec_select(
         for item in sel.items {
             match item {
                 .Expr { expr, alias } => {
-                    let v = eval_expr_with_db(db, mut sess, expr, empty_row, empty_env, params)?
+                    let v = eval_expr_corr(db, mut sess, expr, empty_row, empty_env, outer_env, outer_row, params)?
                     let oid: u32 = match v {
                         .Bool(_) => 16
                         .Int(_) => 20
@@ -459,51 +1309,63 @@ pub fn exec_select(
         }
         let rows: Vec<Vec<Value>> = [move out_row]
         if sel.union_next is .Some(un) {
-            let rhs = exec_select(db, mut sess, un.view().clone(), params)?
-            merge_union(mut rows, rhs.rows, sel.union_all)
+            let rhs = exec_select_corr(db, mut sess, un.view().clone(), params, outer_env, outer_row)?
+            let sop = if sel.set_op is .None { if sel.union_all { SetOp.UnionAll } else { SetOp.Union } } else { sel.set_op }
+            merge_set_op(mut rows, rhs.rows, sop)
         }
         let n = rows.len()
         return QueryResult { cols, rows, tag: "SELECT $n", copy_out: std.bytes.Bytes.new() }
     }
 
-    // 2. Check vectorized single-table fast paths (no joins, no group-by, no CTE match)
+    // 2. Check vectorized single-table fast paths (no joins, no group-by, no CTE match, no outer correlation)
     let .Some(from_ref) = sel.from else {
         return QueryResult.empty("SELECT 0")
     }
-    if sel.joins.len() == 1 && sel.group_by.len() == 0 && sel.having.is_none() && !sel.distinct && sel.union_next.is_none() {
-        if try_exec_fast_join_count(db, from_ref, sel, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
-    }
-    if sel.joins.len() == 0 && sel.group_by.len() == 0 && sel.having.is_none() && !sel.distinct && sel.union_next.is_none() {
-        if from_ref is .Name { name: tname, alias } && !cte_map.contains(tname) && !is_virtual_table(tname) {
-            if try_exec_fast_agg(db, mut sess, tname, sel, params, my_tx, snap_ts) is .Some(fast_res) {
-                return fast_res
-            }
-            if try_exec_fast_pk_select(db, mut sess, tname, alias.clone() ?? tname, sel, params, my_tx, snap_ts) is .Some(fast_res) {
-                return fast_res
+    if !has_outer && sel.distinct_on.len() == 0 {
+        if sel.joins.len() == 1 && sel.group_by.len() == 0 && sel.having.is_none() && !sel.distinct && sel.union_next.is_none() {
+            if try_exec_fast_join_count(db, from_ref, sel, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
+        }
+        if sel.joins.len() == 0 && sel.group_by.len() == 0 && sel.having.is_none() && !sel.distinct && sel.union_next.is_none() {
+            if from_ref is .Name { name: tname, alias } && !cte_map.contains(tname) && !is_virtual_table(tname) {
+                if try_exec_fast_agg(db, mut sess, tname, sel, params, my_tx, snap_ts) is .Some(fast_res) {
+                    return fast_res
+                }
+                if try_exec_fast_pk_select(db, mut sess, tname, alias.clone() ?? tname, sel, params, my_tx, snap_ts) is .Some(fast_res) {
+                    return fast_res
+                }
             }
         }
-    }
-    if sel.joins.len() == 0 && sel.group_by.len() > 0 && sel.having.is_none() && !sel.distinct && sel.union_next.is_none() {
-        if from_ref is .Name { name: tname, alias: _ } && !cte_map.contains(tname) && !is_virtual_table(tname) {
-            if try_exec_fast_group_agg(db, tname, sel, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
+        if sel.joins.len() == 0 && sel.group_by.len() > 0 && sel.having.is_none() && !sel.distinct && sel.union_next.is_none() {
+            if from_ref is .Name { name: tname, alias: _ } && !cte_map.contains(tname) && !is_virtual_table(tname) {
+                if try_exec_fast_group_agg(db, tname, sel, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
+            }
         }
     }
 
-    // 3. Load base relation (with single-table filter pushdown!)
-    let (env, rows) = load_table_ref(db, mut sess, from_ref, cte_map, sel.where_expr, sel.joins.len() == 0, params, my_tx, snap_ts)?
+    // 3. Load base relation (push down simple single-table WHERE filters only when no DB/outer eval needed)
+    let where_needs_db = match sel.where_expr {
+        .Some(we) => has_outer || expr_needs_db(we)
+        .None => false
+    }
+    let push_where = sel.joins.len() == 0 && !where_needs_db
+    let (env, rows) = load_table_ref(db, mut sess, from_ref, cte_map, sel.where_expr, push_where, params, my_tx, snap_ts, outer_env, outer_row)?
 
     // 4. Execute JOINs (Hash Join for equi-joins, nested loop fallback)
     for j in sel.joins {
-        let (r_env, r_rows) = load_table_ref(db, mut sess, j.right, cte_map, .None, false, params, my_tx, snap_ts)?
+        let (r_env, r_rows) = load_table_ref(db, mut sess, j.right, cte_map, .None, false, params, my_tx, snap_ts, outer_env, outer_row)?
         rows = exec_join(j.kind, env, rows, r_env, r_rows, j.on, params, my_tx, snap_ts)?
         env.append(r_env)
     }
 
-    // 5. Apply WHERE filter (if joins prevented pushdown)
-    if sel.joins.len() > 0 && sel.where_expr is .Some(we) {
+    // 5. Apply WHERE filter (if joins or correlated/DB expressions prevented pushdown)
+    if !push_where && sel.where_expr is .Some(we) {
         let kept: Vec<Vec<Value>> = []
         for row in rows {
-            let ok = eval_expr_env(we, row.view_of(), env, params)?.as_bool() ?? false
+            let ok = if where_needs_db {
+                eval_expr_corr(db, mut sess, we, row.view_of(), env, outer_env, outer_row, params)?.as_bool() ?? false
+            } else {
+                eval_expr_env(we, row.view_of(), env, params)?.as_bool() ?? false
+            }
             if ok { kept.push(row.clone()) }
         }
         rows = kept
@@ -520,14 +1382,71 @@ pub fn exec_select(
         }
     }
 
+    let proj_needs_db = has_outer
+    if !proj_needs_db {
+        for item in sel.items {
+            if item is .Expr { expr, alias: _ } && expr_needs_db(expr) {
+                proj_needs_db = true
+                break
+            }
+        }
+    }
+
+    // For DISTINCT ON, sort source rows by ORDER BY before projection/dedup when possible
+    let distinct_on_keys: Vec<str> = []
     let (cols, out_rows) = if has_agg {
         exec_group_agg(sel.items, sel.group_by, sel.having, env, rows, params)?
+    } else if proj_needs_db {
+        project_rows_db(db, mut sess, sel.items, env, rows, outer_env, outer_row, params)?
     } else {
         project_rows(sel.items, env, rows, params)?
     }
 
-    // 7. DISTINCT
-    if sel.distinct {
+    if sel.distinct_on.len() > 0 && !has_agg {
+        for r_i in 0..rows.len() {
+            let kv: Vec<Value> = Vec.with_capacity(sel.distinct_on.len())
+            for de in sel.distinct_on {
+                kv.push(if proj_needs_db {
+                    eval_expr_corr(db, mut sess, de, rows[r_i].view_of(), env, outer_env, outer_row, params)?
+                } else {
+                    eval_expr_env(de, rows[r_i].view_of(), env, params)?
+                })
+            }
+            distinct_on_keys.push(row_hash_key(kv.view_of()))
+        }
+    }
+
+    // 7. DISTINCT / DISTINCT ON
+    if sel.distinct_on.len() > 0 && distinct_on_keys.len() == out_rows.len() {
+        let idxs: Vec<u64> = Vec.with_capacity(out_rows.len())
+        for i in 0..out_rows.len() { idxs.push(i) }
+        if sel.order_by.len() > 0 {
+            let sort_specs = build_sort_specs(sel.order_by, cols, env, rows.len() == out_rows.len() && !has_agg)
+            idxs.sort_by { ai, bi =>
+                for (ci, desc, nf, from_src) in sort_specs {
+                    let a = if from_src { rows[ai] } else { out_rows[ai] }
+                    let b = if from_src { rows[bi] } else { out_rows[bi] }
+                    if ci < a.len() && ci < b.len() {
+                        let ord = value_cmp_sort(a[ci], b[ci], nf)
+                        if !(ord is .Equal) {
+                            return if desc {
+                                match ord { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+                            } else { ord }
+                        }
+                    }
+                }
+                .Equal
+            }
+        }
+        let seen: Set<str> = Set.new()
+        let uniq: Vec<Vec<Value>> = []
+        for idx in idxs {
+            if seen.insert(distinct_on_keys[idx].clone()) {
+                uniq.push(out_rows[idx].clone())
+            }
+        }
+        out_rows = uniq
+    } else if sel.distinct {
         let seen: Set<str> = Set.new()
         let uniq: Vec<Vec<Value>> = []
         for row in out_rows {
@@ -539,43 +1458,54 @@ pub fn exec_select(
         out_rows = uniq
     }
 
-    // 8. UNION
+    // 8. Set operations (UNION / UNION ALL / INTERSECT / EXCEPT)
     if sel.union_next is .Some(un) {
-        let rhs = exec_select(db, mut sess, un.view().clone(), params)?
-        merge_union(mut out_rows, rhs.rows, sel.union_all)
+        let rhs = exec_select_corr(db, mut sess, un.view().clone(), params, outer_env, outer_row)?
+        let sop = if sel.set_op is .None { if sel.union_all { SetOp.UnionAll } else { SetOp.Union } } else { sel.set_op }
+        merge_set_op(mut out_rows, rhs.rows, sop)
     }
 
     // 9. ORDER BY
-    if sel.order_by.len() > 0 {
-        let sort_specs: Vec<(u64, bool, bool)> = []
-        for oi in sel.order_by {
-            let cidx: u64 = 0
-            match oi.expr {
-                .Lit(.Int(pos)) => {
-                    if pos >= 1 && pos.to_u64() <= cols.len() { cidx = (pos - 1).to_u64() }
-                }
-                .Col { table: _, name } => {
-                    for ci in 0..cols.len() {
-                        if ascii_eq_ci(cols[ci].0, name) { cidx = ci; break }
+    if sel.order_by.len() > 0 && sel.distinct_on.len() == 0 {
+        let can_src = !has_agg && !sel.distinct && sel.union_next.is_none() && rows.len() == out_rows.len()
+        let sort_specs = build_sort_specs(sel.order_by, cols, env, can_src)
+        let need_src = false
+        for spec in sort_specs { if spec.3 { need_src = true; break } }
+        if need_src {
+            let idxs: Vec<u64> = Vec.with_capacity(out_rows.len())
+            for i in 0..out_rows.len() { idxs.push(i) }
+            idxs.sort_by { ai, bi =>
+                for (ci, desc, nf, from_src) in sort_specs {
+                    let a = if from_src { rows[ai] } else { out_rows[ai] }
+                    let b = if from_src { rows[bi] } else { out_rows[bi] }
+                    if ci < a.len() && ci < b.len() {
+                        let ord = value_cmp_sort(a[ci], b[ci], nf)
+                        if !(ord is .Equal) {
+                            return if desc {
+                                match ord { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+                            } else { ord }
+                        }
                     }
                 }
-                _ => ()
+                .Equal
             }
-            let nf = oi.nulls_first ?? oi.desc
-            sort_specs.push((cidx, oi.desc, nf))
-        }
-        out_rows.sort_by { a, b =>
-            for (ci, desc, nf) in sort_specs {
-                if ci < a.len() && ci < b.len() {
-                    let ord = value_cmp_sort(a[ci], b[ci], nf)
-                    if !(ord is .Equal) {
-                        return if desc {
-                            match ord { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
-                        } else { ord }
+            let sorted: Vec<Vec<Value>> = Vec.with_capacity(out_rows.len())
+            for idx in idxs { sorted.push(out_rows[idx].clone()) }
+            out_rows = sorted
+        } else {
+            out_rows.sort_by { a, b =>
+                for (ci, desc, nf, _) in sort_specs {
+                    if ci < a.len() && ci < b.len() {
+                        let ord = value_cmp_sort(a[ci], b[ci], nf)
+                        if !(ord is .Equal) {
+                            return if desc {
+                                match ord { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+                            } else { ord }
+                        }
                     }
                 }
+                .Equal
             }
-            .Equal
         }
     }
 
@@ -608,22 +1538,76 @@ pub fn exec_select(
     QueryResult { cols, rows: out_rows, tag: "SELECT $n", copy_out: std.bytes.Bytes.new() }
 }
 
-priv fn merge_union(mut dst: Vec<Vec<Value>>, src: Vec<Vec<Value>>, union_all: bool) {
-    if union_all {
-        for r in src { dst.push(r.clone()) }
-        return
+priv fn build_sort_specs(order_by: Vec<OrderItem>, cols: Vec<(str, u32)>, env: RowEnv, allow_src: bool) -> Vec<(u64, bool, bool, bool)> {
+    let sort_specs: Vec<(u64, bool, bool, bool)> = []
+    for oi in order_by {
+        let cidx: u64 = 0
+        let from_src = false
+        match oi.expr {
+            .Lit(.Int(pos)) => {
+                if pos >= 1 && pos.to_u64() <= cols.len() { cidx = (pos - 1).to_u64() }
+            }
+            .Col { table, name } => {
+                let found = false
+                for ci in 0..cols.len() {
+                    if ascii_eq_ci(cols[ci].0, name) { cidx = ci; found = true; break }
+                }
+                if !found && allow_src {
+                    if env.resolve(table, name) is .Some(si) {
+                        cidx = si
+                        from_src = true
+                    }
+                }
+            }
+            _ => ()
+        }
+        let nf = oi.nulls_first ?? oi.desc
+        sort_specs.push((cidx, oi.desc, nf, from_src))
     }
-    let seen: Set<str> = Set.new()
-    let out: Vec<Vec<Value>> = []
-    for r in dst {
-        let k = row_hash_key(r.view_of())
-        if seen.insert(move k) { out.push(r.clone()) }
+    sort_specs
+}
+
+priv fn merge_set_op(mut dst: Vec<Vec<Value>>, src: Vec<Vec<Value>>, op: SetOp) {
+    match op {
+        .UnionAll => {
+            for r in src { dst.push(r.clone()) }
+        }
+        .None | .Union => {
+            let seen: Set<str> = Set.new()
+            let out: Vec<Vec<Value>> = []
+            for r in dst {
+                let k = row_hash_key(r.view_of())
+                if seen.insert(move k) { out.push(r.clone()) }
+            }
+            for r in src {
+                let k = row_hash_key(r.view_of())
+                if seen.insert(move k) { out.push(r.clone()) }
+            }
+            dst = out
+        }
+        .Intersect => {
+            let rhs_keys: Set<str> = Set.new()
+            for r in src { let _ = rhs_keys.insert(row_hash_key(r.view_of())) }
+            let seen: Set<str> = Set.new()
+            let out: Vec<Vec<Value>> = []
+            for r in dst {
+                let k = row_hash_key(r.view_of())
+                if rhs_keys.contains(k) && seen.insert(move k) { out.push(r.clone()) }
+            }
+            dst = out
+        }
+        .Except => {
+            let rhs_keys: Set<str> = Set.new()
+            for r in src { let _ = rhs_keys.insert(row_hash_key(r.view_of())) }
+            let seen: Set<str> = Set.new()
+            let out: Vec<Vec<Value>> = []
+            for r in dst {
+                let k = row_hash_key(r.view_of())
+                if !rhs_keys.contains(k) && seen.insert(move k) { out.push(r.clone()) }
+            }
+            dst = out
+        }
     }
-    for r in src {
-        let k = row_hash_key(r.view_of())
-        if seen.insert(move k) { out.push(r.clone()) }
-    }
-    dst = out
 }
 
 priv fn try_exec_fast_group_agg(
@@ -1026,10 +2010,12 @@ priv fn load_table_ref(
     params: [Value],
     my_tx: u64,
     snap_ts: u64,
+    outer_env: RowEnv,
+    outer_row: [Value],
 ) -> (RowEnv, Vec<Vec<Value>>) needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
     match tref {
         .Subquery { query, alias } => {
-            let res = exec_select(db, mut sess, query.view().clone(), params)?
+            let res = exec_select_corr(db, mut sess, query.view().clone(), params, outer_env, outer_row)?
             let names: Vec<str> = []
             let tbls: Vec<str> = []
             let oids: Vec<u32> = []
@@ -1052,7 +2038,16 @@ priv fn load_table_ref(
                 return (env, entry.1.clone())
             }
             if is_virtual_table(name) {
-                return load_virtual_table(db, name, eff_alias)
+                let (venv, vrows) = load_virtual_table(db, sess, name, eff_alias)
+                if use_pushdown && where_pushdown is .Some(we) {
+                    let kept: Vec<Vec<Value>> = []
+                    for vr in vrows {
+                        let keep = eval_expr_env(we, vr.view_of(), venv, params)?.as_bool() ?? false
+                        if keep { kept.push(vr.clone()) }
+                    }
+                    return (venv, kept)
+                }
+                return (venv, vrows)
             }
             let .Some(t) = db.get_table(name) else {
                 fail pg_err_owned("42P01", "relation \"$name\" does not exist")
@@ -1266,41 +2261,34 @@ priv fn exec_join(
         }
     }
 
-    // General nested-loop join fallback
+    // General nested-loop join fallback (supports LEFT, RIGHT, FULL, INNER, CROSS)
+    let r_matched: Vec<bool> = Vec.filled(r_rows.len(), false)
     for lr in l_rows {
         let matched = false
-        for rr in r_rows {
+        for ri in 0..r_rows.len() {
             let merged = lr.clone()
-            for c in 0..r_ncols { merged.push(rr[c].clone()) }
+            for c in 0..r_ncols { merged.push(r_rows[ri][c].clone()) }
             let ok = if on_expr is .Some(oe) {
                 eval_expr_env(oe, merged.view_of(), combined, params)?.as_bool() ?? false
             } else { true }
             if ok {
                 out.push(move merged)
                 matched = true
+                r_matched[ri] = true
             }
         }
-        if !matched && kind is .Left {
+        if !matched && (kind is .Left || kind is .Full) {
             let merged = lr.clone()
             for _ in 0..r_ncols { merged.push(.Null) }
             out.push(move merged)
         }
     }
-    if kind is .Right {
-        for rr in r_rows {
-            let matched = false
-            for lr in l_rows {
-                let merged = lr.clone()
-                for c in 0..r_ncols { merged.push(rr[c].clone()) }
-                let ok = if on_expr is .Some(oe) {
-                    eval_expr_env(oe, merged.view_of(), combined, params)?.as_bool() ?? false
-                } else { true }
-                if ok { matched = true; break }
-            }
-            if !matched {
+    if kind is .Right || kind is .Full {
+        for ri in 0..r_rows.len() {
+            if !r_matched[ri] {
                 let merged: Vec<Value> = Vec.with_capacity(l_ncols + r_ncols)
                 for _ in 0..l_ncols { merged.push(.Null) }
-                for c in 0..r_ncols { merged.push(rr[c].clone()) }
+                for c in 0..r_ncols { merged.push(r_rows[ri][c].clone()) }
                 out.push(move merged)
             }
         }
@@ -1370,6 +2358,72 @@ priv fn project_rows(
     (cols, out)
 }
 
+priv fn project_rows_db(
+    db: Database,
+    mut sess: SessionState,
+    items: Vec<SelectItem>,
+    env: RowEnv,
+    rows: Vec<Vec<Value>>,
+    outer_env: RowEnv,
+    outer_row: [Value],
+    params: [Value],
+) -> (Vec<(str, u32)>, Vec<Vec<Value>>) needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+    let cols: Vec<(str, u32)> = []
+    for item in items {
+        match item {
+            .Star => {
+                for i in 0..env.col_names.len() {
+                    cols.push((env.col_names[i].clone(), env.col_oids[i]))
+                }
+            }
+            .TableStar(t) => {
+                for i in 0..env.col_names.len() {
+                    if ascii_eq_ci(env.col_tables[i], t) {
+                        cols.push((env.col_names[i].clone(), env.col_oids[i]))
+                    }
+                }
+            }
+            .Expr { expr, alias } => {
+                let oid: u32 = match expr {
+                    .Col { table, name } => {
+                        if env.resolve(table, name) is .Some(i) { env.col_oids[i] } else { 25 }
+                    }
+                    _ => 25
+                }
+                let cn = alias.clone() ?? match expr {
+                    .Col { table: _, name } => name.clone()
+                    .Call { name, args: _, distinct: _, star_arg: _ } => name.clone()
+                    _ => "?column?"
+                }
+                cols.push((cn, oid))
+            }
+        }
+    }
+    let out: Vec<Vec<Value>> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let proj: Vec<Value> = Vec.with_capacity(cols.len())
+        for item in items {
+            match item {
+                .Star => {
+                    for v in row { proj.push(v.clone()) }
+                }
+                .TableStar(t) => {
+                    for i in 0..env.col_names.len() {
+                        if ascii_eq_ci(env.col_tables[i], t) {
+                            proj.push(row[i].clone())
+                        }
+                    }
+                }
+                .Expr { expr, alias: _ } => {
+                    proj.push(eval_expr_corr(db, mut sess, expr, row.view_of(), env, outer_env, outer_row, params)?)
+                }
+            }
+        }
+        out.push(move proj)
+    }
+    (cols, out)
+}
+
 /// Group-by & aggregation executor using flat key hash table.
 priv fn exec_group_agg(
     items: Vec<SelectItem>,
@@ -1415,7 +2469,11 @@ priv fn exec_group_agg(
             }
             let oid: u32 = match expr {
                 .Call { name, args: _, distinct: _, star_arg: _ } => {
-                    if name == "count" || name == "sum" { 20 } else if name == "avg" { 1700 } else { 25 }
+                    if name == "count" || name == "sum" { 20 }
+                    else if name == "avg" { 1700 }
+                    else if name == "bool_and" || name == "every" || name == "bool_or" { 16 }
+                    else if name == "array_agg" { 1009 }
+                    else { 25 }
                 }
                 .Col { table, name } => if env.resolve(table, name) is .Some(i) { env.col_oids[i] } else { 25 }
                 _ => 25
@@ -1442,7 +2500,7 @@ priv fn exec_group_agg(
     (cols, out)
 }
 
-priv fn eval_expr_with_db(
+pub fn eval_expr_with_db(
     db: Database,
     mut sess: SessionState,
     e: Expr,
@@ -1450,54 +2508,307 @@ priv fn eval_expr_with_db(
     env: RowEnv,
     params: [Value],
 ) -> Value needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+    let empty_env = RowEnv { col_names: [], col_tables: [], col_oids: [] }
+    let empty_row: [Value] = []
+    eval_expr_corr(db, mut sess, e, row, env, empty_env, empty_row, params)?
+}
+
+priv fn make_combined_corr(env: RowEnv, row: [Value], outer_env: RowEnv, outer_row: [Value]) -> (RowEnv, Vec<Value>) {
+    let cenv = RowEnv {
+        col_names: env.col_names.clone(),
+        col_tables: env.col_tables.clone(),
+        col_oids: env.col_oids.clone(),
+    }
+    let crow: Vec<Value> = Vec.with_capacity(row.len() + outer_row.len())
+    for v in row { crow.push(v.clone()) }
+    cenv.append(outer_env)
+    for v in outer_row { crow.push(v.clone()) }
+    (cenv, crow)
+}
+
+priv fn lookup_table_oid_size(db: Database, oid: u32, kind: str) -> i64 {
+    if kind == "db" {
+        let total: u64 = 0
+        for s in db.list_table_schemas() {
+            if db.get_table_by_id(s.id) is .Some(t) {
+                total += s_atomic_load_u64(t.row_count, .Relaxed) * 64 + 8192
+                Table.release(move t)
+            }
+        }
+        return total.to_i64()
+    }
+    if db.get_table_by_id(oid) is .Some(t) {
+        let rc = s_atomic_load_u64(t.row_count, .Relaxed)
+        Table.release(move t)
+        return (rc * 64 + 8192).to_i64()
+    }
+    8192
+}
+
+priv fn eval_pg_get_indexdef(db: Database, idx_oid: u32) -> Value {
+    for s in db.list_table_schemas() {
+        if s.pk_col is .Some(pk_c) && (200000 + s.id) == idx_oid {
+            let cn = s.cols[pk_c].name
+            return .Text("CREATE UNIQUE INDEX ${s.name}_pkey ON public.${s.name} USING btree (${cn})")
+        }
+    }
+    for idx in db.list_table_indexes() {
+        if (100000 + idx.id) == idx_oid {
+            let uniq = if idx.unique { "UNIQUE " } else { "" }
+            let am = if idx.kind is .BTree { "btree" } else { "hash" }
+            let col_name = "?"
+            if db.get_table_by_id(idx.table_id) is .Some(t) {
+                let s = t.schema_copy()
+                Table.release(move t)
+                if idx.col_idx < s.cols.len() { col_name = s.cols[idx.col_idx].name.clone() }
+            }
+            return .Text("CREATE ${uniq}INDEX ${idx.name} ON public.${idx.table_name} USING ${am} (${col_name})")
+        }
+    }
+    .Null
+}
+
+priv fn eval_pg_get_constraintdef(db: Database, con_oid: u32) -> Value {
+    for s in db.list_table_schemas() {
+        if s.pk_col is .Some(pk_c) && (300000 + s.id) == con_oid {
+            return .Text("PRIMARY KEY (${s.cols[pk_c].name})")
+        }
+    }
+    for idx in db.list_table_indexes() {
+        if idx.unique && (400000 + idx.id) == con_oid {
+            let col_name = "?"
+            if db.get_table_by_id(idx.table_id) is .Some(t) {
+                let s = t.schema_copy()
+                Table.release(move t)
+                if idx.col_idx < s.cols.len() { col_name = s.cols[idx.col_idx].name.clone() }
+            }
+            return .Text("UNIQUE (${col_name})")
+        }
+    }
+    .Null
+}
+
+priv fn eval_expr_corr(
+    db: Database,
+    mut sess: SessionState,
+    e: Expr,
+    row: [Value],
+    env: RowEnv,
+    outer_env: RowEnv,
+    outer_row: [Value],
+    params: [Value],
+) -> Value needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
     match e {
+        .Col { table, name } => {
+            if env.resolve(table, name) is .Some(idx) && idx < row.len() {
+                row[idx].clone()
+            } else if outer_env.resolve(table, name) is .Some(oidx) && oidx < outer_row.len() {
+                outer_row[oidx].clone()
+            } else {
+                eval_expr_env(e, row, env, params)?
+            }
+        }
         .ScalarSubquery(q) => {
-            let sub = exec_select(db, mut sess, q.view().clone(), params)?
+            let (cenv, crow) = make_combined_corr(env, row, outer_env, outer_row)
+            let sub = exec_select_corr(db, mut sess, q.view().clone(), params, cenv, crow.view_of())?
             if sub.rows.len() > 0 && sub.rows[0].len() > 0 { sub.rows[0][0].clone() } else { .Null }
         }
+        .Exists { query, negated } => {
+            let (cenv, crow) = make_combined_corr(env, row, outer_env, outer_row)
+            let sub = exec_select_corr(db, mut sess, query.view().clone(), params, cenv, crow.view_of())?
+            let has = sub.rows.len() > 0
+            .Bool(if negated { !has } else { has })
+        }
+        .InSubquery { expr, query, negated } => {
+            let v = eval_expr_corr(db, mut sess, expr.view(), row, env, outer_env, outer_row, params)?
+            if v is .Null { return .Null }
+            let (cenv, crow) = make_combined_corr(env, row, outer_env, outer_row)
+            let sub = exec_select_corr(db, mut sess, query.view().clone(), params, cenv, crow.view_of())?
+            let saw_null = false
+            for sr in sub.rows {
+                if sr.len() == 0 || sr[0] is .Null { saw_null = true }
+                else if v.eq_val(sr[0]) { return .Bool(!negated) }
+            }
+            if saw_null { .Null } else { .Bool(negated) }
+        }
         .Call { name, args, distinct: _, star_arg: _ } => {
+            if name == "current_database" || name == "current_catalog" { return .Text(db.db_name.clone()) }
+            if name == "current_user" || name == "session_user" || name == "user" { return .Text(sess.user.clone()) }
+            if name == "current_setting" && args.len() >= 1 {
+                let gname = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
+                let missing_ok = if args.len() >= 2 {
+                    eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?.as_bool() ?? false
+                } else { false }
+                if sess.get_guc(gname) is .Some(val) { return .Text(val) }
+                if missing_ok { return .Null }
+                fail pg_err_owned("42704", "unrecognized configuration parameter \"$gname\"")
+            }
+            if name == "set_config" && args.len() >= 2 {
+                let gname = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
+                let gval = eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?.to_owned_str()
+                sess.set_guc(gname, gval)
+                return .Text(gval)
+            }
+            if name == "array_subq" && args.len() == 1 {
+                if args[0] is .ScalarSubquery(q) {
+                    let (cenv, crow) = make_combined_corr(env, row, outer_env, outer_row)
+                    let sub = exec_select_corr(db, mut sess, q.view().clone(), params, cenv, crow.view_of())?
+                    let out: str = "{"
+                    for i in 0..sub.rows.len() {
+                        if i > 0 { out.push(",") }
+                        if sub.rows[i].len() == 0 || sub.rows[i][0] is .Null { out.push("NULL") }
+                        else { out.push(sub.rows[i][0].to_owned_str()) }
+                    }
+                    out.push("}")
+                    return .Text(move out)
+                }
+                return .Text("{}")
+            }
+            if name == "pg_get_indexdef" && args.len() >= 1 {
+                let oid = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.as_i64() ?? 0
+                if oid <= 0 { return .Null }
+                return eval_pg_get_indexdef(db, oid.to_u32())
+            }
+            if name == "pg_get_constraintdef" && args.len() >= 1 {
+                let oid = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.as_i64() ?? 0
+                if oid <= 0 { return .Null }
+                return eval_pg_get_constraintdef(db, oid.to_u32())
+            }
+            if name == "pg_get_expr" && args.len() >= 1 {
+                let v = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?
+                if v is .Null { return .Null }
+                return .Text(v.to_owned_str())
+            }
+            if name == "pg_database_size" { return .Int(lookup_table_oid_size(db, 0, "db")) }
+            if (name == "pg_table_size" || name == "pg_relation_size" || name == "pg_total_relation_size" || name == "pg_indexes_size") && args.len() >= 1 {
+                let v = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?
+                let oid: u32 = match v {
+                    .Int(n) => if n > 0 { n.to_u32() } else { 0 }
+                    .Text(tn) => match db.get_table(tn) { .Some(t) => { let id = t.id; Table.release(move t); id }, .None => 0 }
+                    _ => 0
+                }
+                return .Int(lookup_table_oid_size(db, oid, "tbl"))
+            }
             if name == "coalesce" {
                 for a in args {
-                    let v = eval_expr_with_db(db, mut sess, a, row, env, params)?
+                    let v = eval_expr_corr(db, mut sess, a, row, env, outer_env, outer_row, params)?
                     if !(v is .Null) { return v }
                 }
                 return .Null
             }
             if name == "nullif" && args.len() == 2 {
-                let a = eval_expr_with_db(db, mut sess, args[0], row, env, params)?
-                let b = eval_expr_with_db(db, mut sess, args[1], row, env, params)?
+                let a = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?
+                let b = eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?
                 return if a.eq_val(b) { .Null } else { a }
             }
-            eval_scalar_fn(name, args, row, env, params)?
+            // Pre-evaluate args with corr context when outer_env is present or nested DB call exists
+            let (cenv, crow) = make_combined_corr(env, row, outer_env, outer_row)
+            let need_arg_eval = outer_env.col_names.len() > 0
+            if !need_arg_eval {
+                for a in args { if expr_needs_db(a) { need_arg_eval = true; break } }
+            }
+            if need_arg_eval {
+                let lit_args: Vec<Expr> = Vec.with_capacity(args.len())
+                for a in args {
+                    lit_args.push(.Lit(eval_expr_corr(db, mut sess, a, row, env, outer_env, outer_row, params)?))
+                }
+                return eval_scalar_fn(name, lit_args, crow.view_of(), cenv, params)?
+            }
+            eval_scalar_fn(name, args, crow.view_of(), cenv, params)?
         }
         .Bin { op, left, right } => {
-            let lv = eval_expr_with_db(db, mut sess, left.view(), row, env, params)?
-            let rv = eval_expr_with_db(db, mut sess, right.view(), row, env, params)?
             if op is .And {
-                if lv is .Bool(false) || rv is .Bool(false) { return .Bool(false) }
+                let lv = eval_expr_corr(db, mut sess, left.view(), row, env, outer_env, outer_row, params)?
+                if lv is .Bool(false) { return .Bool(false) }
+                let rv = eval_expr_corr(db, mut sess, right.view(), row, env, outer_env, outer_row, params)?
+                if rv is .Bool(false) { return .Bool(false) }
                 if lv is .Null || rv is .Null { return .Null }
                 return .Bool(true)
             }
             if op is .Or {
-                if lv is .Bool(true) || rv is .Bool(true) { return .Bool(true) }
+                let lv = eval_expr_corr(db, mut sess, left.view(), row, env, outer_env, outer_row, params)?
+                if lv is .Bool(true) { return .Bool(true) }
+                let rv = eval_expr_corr(db, mut sess, right.view(), row, env, outer_env, outer_row, params)?
+                if rv is .Bool(true) { return .Bool(true) }
                 if lv is .Null || rv is .Null { return .Null }
                 return .Bool(false)
             }
-            if lv is .Null || rv is .Null { .Null } else { eval_bin_nonnull(op, lv, rv)? }
+            let lv = eval_expr_corr(db, mut sess, left.view(), row, env, outer_env, outer_row, params)?
+            let rv = eval_expr_corr(db, mut sess, right.view(), row, env, outer_env, outer_row, params)?
+            if lv is .Null || rv is .Null { return .Null }
+            if op is .Concat {
+                let out = lv.to_owned_str()
+                out.push(rv.to_owned_str())
+                return .Text(move out)
+            }
+            eval_bin_nonnull(op, lv, rv)?
         }
         .Unary { op, expr } => {
-            let v = eval_expr_with_db(db, mut sess, expr.view(), row, env, params)?
+            let v = eval_expr_corr(db, mut sess, expr.view(), row, env, outer_env, outer_row, params)?
             if v is .Null { return .Null }
             match op {
                 .Neg => match v { .Int(n) => .Int(-n), .Float(f) => .Float(-f), _ => fail pg_err("22P02", "cannot negate non-numeric value") }
                 .Not => .Bool(!(v.as_bool() ?? false))
             }
         }
+        .IsNull { expr, negated } => {
+            let v = eval_expr_corr(db, mut sess, expr.view(), row, env, outer_env, outer_row, params)?
+            let is_n = v is .Null
+            .Bool(if negated { !is_n } else { is_n })
+        }
         .Cast { expr, ty } => {
-            let v = eval_expr_with_db(db, mut sess, expr.view(), row, env, params)?
+            let v = eval_expr_corr(db, mut sess, expr.view(), row, env, outer_env, outer_row, params)?
             coerce_value(v, ty)?
         }
-        _ => eval_expr_env(e, row, env, params)?
+        .Like { expr, pat, ci, negated } => {
+            let v = eval_expr_corr(db, mut sess, expr.view(), row, env, outer_env, outer_row, params)?
+            let p = eval_expr_corr(db, mut sess, pat.view(), row, env, outer_env, outer_row, params)?
+            if v is .Null || p is .Null { return .Null }
+            let matched = sql_like(v.to_owned_str(), p.to_owned_str(), ci)
+            .Bool(if negated { !matched } else { matched })
+        }
+        .InList { expr, items, negated } => {
+            let v = eval_expr_corr(db, mut sess, expr.view(), row, env, outer_env, outer_row, params)?
+            if v is .Null { return .Null }
+            let saw_null = false
+            for it in items {
+                let iv = eval_expr_corr(db, mut sess, it, row, env, outer_env, outer_row, params)?
+                if iv is .Null { saw_null = true }
+                else if v.eq_val(iv) { return .Bool(!negated) }
+            }
+            if saw_null { .Null } else { .Bool(negated) }
+        }
+        .Between { expr, lo, hi, negated } => {
+            let v = eval_expr_corr(db, mut sess, expr.view(), row, env, outer_env, outer_row, params)?
+            let l = eval_expr_corr(db, mut sess, lo.view(), row, env, outer_env, outer_row, params)?
+            let h = eval_expr_corr(db, mut sess, hi.view(), row, env, outer_env, outer_row, params)?
+            if v is .Null || l is .Null || h is .Null { return .Null }
+            let c1 = value_cmp_sql(v, l) ?? .Less
+            let c2 = value_cmp_sql(v, h) ?? .Greater
+            let inside = !(c1 is .Less) && !(c2 is .Greater)
+            .Bool(if negated { !inside } else { inside })
+        }
+        .Case { operand, whens, else_expr } => {
+            let op_v: Option<Value> = if operand is .Some(oe) {
+                .Some(eval_expr_corr(db, mut sess, oe.view(), row, env, outer_env, outer_row, params)?)
+            } else { .None }
+            for (cond, val) in whens {
+                let matched = if op_v is .Some(ov) {
+                    let cv = eval_expr_corr(db, mut sess, cond, row, env, outer_env, outer_row, params)?
+                    !(ov is .Null) && !(cv is .Null) && ov.eq_val(cv)
+                } else {
+                    eval_expr_corr(db, mut sess, cond, row, env, outer_env, outer_row, params)?.as_bool() ?? false
+                }
+                if matched { return eval_expr_corr(db, mut sess, val, row, env, outer_env, outer_row, params)? }
+            }
+            if else_expr is .Some(ee) {
+                eval_expr_corr(db, mut sess, ee.view(), row, env, outer_env, outer_row, params)?
+            } else { .Null }
+        }
+        _ => {
+            let (cenv, crow) = make_combined_corr(env, row, outer_env, outer_row)
+            eval_expr_env(e, crow.view_of(), cenv, params)?
+        }
     }
 }
 
@@ -1520,6 +2831,14 @@ priv fn eval_agg_expr(
             let has_float = false
             let min_v: Value = .Null
             let max_v: Value = .Null
+            let str_acc: str = ""
+            let arr_acc: str = "{"
+            let bool_and_v = true
+            let bool_or_v = false
+            let empty_r: [Value] = []
+            let sep: str = if name == "string_agg" && args.len() >= 2 {
+                eval_expr_env(args[1], if g_idxs.len() > 0 { rows[g_idxs[0]].view_of() } else { empty_r }, env, params)?.to_owned_str()
+            } else { "" }
             for r_i in g_idxs {
                 let v = if args.len() > 0 { eval_expr_env(args[0], rows[r_i].view_of(), env, params)? } else { Value.Int(1) }
                 if v is .Null { continue }
@@ -1527,7 +2846,21 @@ priv fn eval_agg_expr(
                     let k = v.to_owned_str()
                     if !seen.insert(move k) { continue }
                 }
-                if name == "sum" || name == "avg" {
+                if name == "string_agg" {
+                    if count > 0 { str_acc.push(sep) }
+                    str_acc.push(v.to_owned_str())
+                    count += 1
+                } else if name == "array_agg" {
+                    if count > 0 { arr_acc.push(",") }
+                    arr_acc.push(v.to_owned_str())
+                    count += 1
+                } else if name == "bool_and" || name == "every" {
+                    if !(v.as_bool() ?? false) { bool_and_v = false }
+                    count += 1
+                } else if name == "bool_or" {
+                    if v.as_bool() ?? false { bool_or_v = true }
+                    count += 1
+                } else if name == "sum" || name == "avg" {
                     match v {
                         .Int(n) => { count += 1; sum_i += n; sum_f += n.to_f64() }
                         .Float(f) => { count += 1; has_float = true; sum_f += f }
@@ -1559,7 +2892,13 @@ priv fn eval_agg_expr(
                 }
             }
             if name == "count" { .Int(count.to_i64()) }
+            else if name == "array_agg" {
+                if count == 0 { .Null } else { arr_acc.push("}"); .Text(move arr_acc) }
+            }
             else if count == 0 { .Null }
+            else if name == "string_agg" { .Text(move str_acc) }
+            else if name == "bool_and" || name == "every" { .Bool(bool_and_v) }
+            else if name == "bool_or" { .Bool(bool_or_v) }
             else if name == "sum" { if has_float { .Float(sum_f) } else { .Int(sum_i) } }
             else if name == "avg" { .Float(sum_f / count.to_f64()) }
             else if name == "min" { min_v }
@@ -1684,80 +3023,553 @@ priv fn is_virtual_table(name: str) -> bool {
     name.starts_with("pg_catalog.") || name.starts_with("information_schema.")
         || name == "pg_tables" || name == "pg_class" || name == "pg_attribute"
         || name == "pg_namespace" || name == "pg_type" || name == "pg_database"
-        || name == "pg_settings"
+        || name == "pg_settings" || name == "pg_index" || name == "pg_constraint"
+        || name == "pg_attrdef" || name == "pg_am" || name == "pg_collation"
+        || name == "pg_roles" || name == "pg_user" || name == "pg_tablespace"
+        || name == "pg_description" || name == "pg_shdescription" || name == "pg_enum"
+        || name == "pg_proc" || name == "pg_views" || name == "pg_matviews"
+        || name == "pg_indexes" || name == "pg_stat_user_tables" || name == "pg_stat_database"
+        || name == "pg_extension" || name == "pg_language" || name == "pg_depend"
+        || name == "pg_rewrite" || name == "pg_trigger" || name == "pg_sequence"
+        || name == "pg_policy" || name == "pg_inherits" || name == "pg_statistic_ext"
+        || name == "pg_publication" || name == "pg_publication_namespace"
+        || name == "pg_publication_rel" || name == "pg_publication_tables"
+        || name == "generate_series" || name == "unnest"
 }
 
-priv fn load_virtual_table(db: Database, name: str, alias: str) -> (RowEnv, Vec<Vec<Value>>) {
+priv fn load_virtual_table(db: Database, sess: SessionState, name: str, alias: str) -> (RowEnv, Vec<Vec<Value>>) {
     let base = if name.starts_with("pg_catalog.") { name[11..] }
         else if name.starts_with("information_schema.") { name[19..] }
         else { name }
+    let is_info_schema = name.starts_with("information_schema.")
     let schemas = db.list_table_schemas()
+    let indexes = db.list_table_indexes()
     let rows: Vec<Vec<Value>> = []
-    if base == "pg_tables" || base == "tables" {
+    if base == "pg_tables" {
         let env = RowEnv {
-            col_names: ["schemaname", "tablename", "tableowner", "table_schema", "table_name", "table_type"],
-            col_tables: Vec.filled(6, alias.clone()),
-            col_oids: [25, 25, 25, 25, 25, 25],
+            col_names: ["schemaname", "tablename", "tableowner", "tablespace", "hasindexes", "hasrules", "hastriggers", "rowsecurity"],
+            col_tables: Vec.filled(8, alias.clone()),
+            col_oids: [25, 25, 25, 25, 16, 16, 16, 16],
         }
         for s in schemas {
-            rows.push([.Text("public"), .Text(s.name.clone()), .Text("postgres"), .Text("public"), .Text(s.name.clone()), .Text("BASE TABLE")])
+            let has_idx = s.pk_col.is_some()
+            for idx in indexes { if idx.table_id == s.id { has_idx = true; break } }
+            rows.push([.Text("public"), .Text(s.name.clone()), .Text("postgres"), .Null, .Bool(has_idx), .Bool(false), .Bool(false), .Bool(false)])
         }
         return (env, rows)
     }
-    if base == "columns" || base == "pg_attribute" {
+    if base == "tables" {
         let env = RowEnv {
-            col_names: ["table_schema", "table_name", "column_name", "ordinal_position", "data_type", "is_nullable"],
-            col_tables: Vec.filled(6, alias.clone()),
-            col_oids: [25, 25, 25, 23, 25, 25],
+            col_names: ["table_catalog", "table_schema", "table_name", "table_type", "schemaname", "tablename", "tableowner"],
+            col_tables: Vec.filled(7, alias.clone()),
+            col_oids: [25, 25, 25, 25, 25, 25, 25],
+        }
+        for s in schemas {
+            rows.push([.Text(db.db_name.clone()), .Text("public"), .Text(s.name.clone()), .Text("BASE TABLE"), .Text("public"), .Text(s.name.clone()), .Text("postgres")])
+        }
+        return (env, rows)
+    }
+    if base == "schemata" {
+        let env = RowEnv {
+            col_names: ["catalog_name", "schema_name", "schema_owner", "default_character_set_catalog", "default_character_set_schema", "default_character_set_name", "sql_path"],
+            col_tables: Vec.filled(7, alias.clone()),
+            col_oids: [25, 25, 25, 25, 25, 25, 25],
+        }
+        rows.push([.Text(db.db_name.clone()), .Text("public"), .Text("postgres"), .Null, .Null, .Null, .Null])
+        rows.push([.Text(db.db_name.clone()), .Text("pg_catalog"), .Text("postgres"), .Null, .Null, .Null, .Null])
+        rows.push([.Text(db.db_name.clone()), .Text("information_schema"), .Text("postgres"), .Null, .Null, .Null, .Null])
+        return (env, rows)
+    }
+    if base == "columns" && is_info_schema {
+        let env = RowEnv {
+            col_names: ["table_catalog", "table_schema", "table_name", "column_name", "ordinal_position", "column_default", "is_nullable", "data_type", "udt_name", "character_maximum_length", "numeric_precision"],
+            col_tables: Vec.filled(11, alias.clone()),
+            col_oids: [25, 25, 25, 25, 23, 25, 25, 25, 25, 23, 23],
         }
         for s in schemas {
             for i in 0..s.cols.len() {
                 let c = s.cols[i]
+                let def_v: Value = if c.has_default() { .Text(c.default_expr_text(s.name)) } else { .Null }
                 rows.push([
-                    .Text("public"), .Text(s.name.clone()), .Text(c.name.clone()),
-                    .Int((i + 1).to_i64()), .Text(c.ty.name()),
+                    .Text(db.db_name.clone()), .Text("public"), .Text(s.name.clone()), .Text(c.name.clone()),
+                    .Int((i + 1).to_i64()), def_v,
                     .Text(if c.nullable { "YES" } else { "NO" }),
+                    .Text(c.ty.sql_name()), .Text(c.ty.name()), .Null, .Null,
                 ])
             }
         }
         return (env, rows)
     }
-    if base == "pg_database" {
+    if base == "table_constraints" {
         let env = RowEnv {
-            col_names: ["datname", "oid", "encoding"],
-            col_tables: Vec.filled(3, alias.clone()),
-            col_oids: [25, 23, 23],
+            col_names: ["constraint_catalog", "constraint_schema", "constraint_name", "table_catalog", "table_schema", "table_name", "constraint_type", "is_deferrable", "initially_deferred"],
+            col_tables: Vec.filled(9, alias.clone()),
+            col_oids: [25, 25, 25, 25, 25, 25, 25, 25, 25],
         }
-        rows.push([.Text(db.db_name.clone()), .Int(16384), .Int(6)])
+        for s in schemas {
+            if s.pk_col is .Some(_) {
+                rows.push([.Text(db.db_name.clone()), .Text("public"), .Text("${s.name}_pkey"), .Text(db.db_name.clone()), .Text("public"), .Text(s.name.clone()), .Text("PRIMARY KEY"), .Text("NO"), .Text("NO")])
+            }
+        }
+        for idx in indexes {
+            if idx.unique {
+                rows.push([.Text(db.db_name.clone()), .Text("public"), .Text(idx.name.clone()), .Text(db.db_name.clone()), .Text("public"), .Text(idx.table_name.clone()), .Text("UNIQUE"), .Text("NO"), .Text("NO")])
+            }
+        }
         return (env, rows)
     }
-    if base == "pg_namespace" {
+    if base == "key_column_usage" {
         let env = RowEnv {
-            col_names: ["oid", "nspname"],
-            col_tables: Vec.filled(2, alias.clone()),
-            col_oids: [23, 25],
+            col_names: ["constraint_catalog", "constraint_schema", "constraint_name", "table_catalog", "table_schema", "table_name", "column_name", "ordinal_position"],
+            col_tables: Vec.filled(8, alias.clone()),
+            col_oids: [25, 25, 25, 25, 25, 25, 25, 23],
         }
-        rows.push([.Int(2200), .Text("public")])
-        rows.push([.Int(11), .Text("pg_catalog")])
+        for s in schemas {
+            if s.pk_col is .Some(pk_c) {
+                rows.push([.Text(db.db_name.clone()), .Text("public"), .Text("${s.name}_pkey"), .Text(db.db_name.clone()), .Text("public"), .Text(s.name.clone()), .Text(s.cols[pk_c].name.clone()), .Int(1)])
+            }
+        }
+        for idx in indexes {
+            if idx.unique {
+                let cn = "?"
+                for s in schemas { if s.id == idx.table_id && idx.col_idx < s.cols.len() { cn = s.cols[idx.col_idx].name.clone() } }
+                rows.push([.Text(db.db_name.clone()), .Text("public"), .Text(idx.name.clone()), .Text(db.db_name.clone()), .Text("public"), .Text(idx.table_name.clone()), .Text(cn), .Int(1)])
+            }
+        }
+        return (env, rows)
+    }
+    if base == "pg_attribute" || base == "columns" {
+        let env = RowEnv {
+            col_names: [
+                "attrelid", "attname", "atttypid", "attlen", "attnum", "attndims",
+                "atttypmod", "attbyval", "attalign", "attstorage", "attnotnull",
+                "atthasdef", "atthasmissing", "attidentity", "attgenerated",
+                "attisdropped", "attislocal", "attinhcount", "attcollation",
+                "attcompression", "attstattarget", "attoptions", "attfdwoptions",
+                "table_schema", "table_name", "column_name", "ordinal_position", "data_type", "is_nullable",
+            ],
+            col_tables: Vec.filled(29, alias.clone()),
+            col_oids: [23, 25, 23, 21, 21, 23, 23, 16, 25, 25, 16, 16, 16, 25, 25, 16, 16, 23, 23, 25, 21, 25, 25, 25, 25, 25, 23, 25, 25],
+        }
+        for s in schemas {
+            for i in 0..s.cols.len() {
+                let c = s.cols[i]
+                let coll: i64 = if c.ty is .Text { 100 } else { 0 }
+                let byval = c.ty.typlen() > 0
+                let align = if c.ty.typlen() >= 8 { "d" } else if c.ty.typlen() >= 4 { "i" } else { "c" }
+                rows.push([
+                    .Int(s.id.to_i64()), .Text(c.name.clone()), .Int(c.ty.oid().to_i64()), .Int(c.ty.typlen().to_i64()),
+                    .Int((i + 1).to_i64()), .Int(0), .Int(-1), .Bool(byval), .Text(align), .Text(if byval { "p" } else { "x" }),
+                    .Bool(!c.nullable), .Bool(c.has_default()), .Bool(false), .Text(""), .Text(""),
+                    .Bool(false), .Bool(true), .Int(0), .Int(coll),
+                    .Text(""), .Int(-1), .Null, .Null,
+                    .Text("public"), .Text(s.name.clone()), .Text(c.name.clone()),
+                    .Int((i + 1).to_i64()), .Text(c.ty.name()), .Text(if c.nullable { "YES" } else { "NO" }),
+                ])
+            }
+        }
         return (env, rows)
     }
     if base == "pg_class" {
         let env = RowEnv {
-            col_names: ["oid", "relname", "relkind", "relnamespace"],
-            col_tables: Vec.filled(4, alias.clone()),
-            col_oids: [23, 25, 25, 23],
+            col_names: [
+                "oid", "relname", "relnamespace", "reltype", "reloftype", "relowner",
+                "relam", "reltablespace", "relpages", "reltuples", "relallvisible",
+                "reltoastrelid", "relhasindex", "relisshared", "relpersistence", "relkind",
+                "relnatts", "relchecks", "relhasrules", "relhastriggers", "relrowsecurity",
+                "relforcerowsecurity", "relispopulated", "relreplident", "relispartition",
+                "relhasoids", "reloptions",
+            ],
+            col_tables: Vec.filled(27, alias.clone()),
+            col_oids: [23, 25, 23, 23, 23, 23, 23, 23, 23, 701, 23, 23, 16, 16, 25, 25, 21, 21, 16, 16, 16, 16, 16, 25, 16, 16, 25],
         }
         for s in schemas {
-            rows.push([.Int(s.id.to_i64()), .Text(s.name.clone()), .Text("r"), .Int(2200)])
+            let has_idx = s.pk_col.is_some()
+            for idx in indexes { if idx.table_id == s.id { has_idx = true; break } }
+            let rc: u64 = 0
+            if db.get_table_by_id(s.id) is .Some(t) {
+                rc = s_atomic_load_u64(t.row_count, .Relaxed)
+                Table.release(move t)
+            }
+            let pages = (rc / 128).to_i64()
+            let pers = if s.is_temp { "t" } else { "p" }
+            rows.push([
+                .Int(s.id.to_i64()), .Text(s.name.clone()), .Int(2200), .Int(0), .Int(0), .Int(10),
+                .Int(2), .Int(0), .Int(pages), .Float(rc.to_f64()), .Int(pages),
+                .Int(0), .Bool(has_idx), .Bool(false), .Text(pers.clone()), .Text("r"),
+                .Int(s.cols.len().to_i64()), .Int(0), .Bool(false), .Bool(false), .Bool(false),
+                .Bool(false), .Bool(true), .Text("d"), .Bool(false), .Bool(false), .Null,
+            ])
+            if s.pk_col.is_some() {
+                rows.push([
+                    .Int((200000 + s.id).to_i64()), .Text("${s.name}_pkey"), .Int(2200), .Int(0), .Int(0), .Int(10),
+                    .Int(403), .Int(0), .Int(1), .Float(rc.to_f64()), .Int(0),
+                    .Int(0), .Bool(false), .Bool(false), .Text(pers.clone()), .Text("i"),
+                    .Int(1), .Int(0), .Bool(false), .Bool(false), .Bool(false),
+                    .Bool(false), .Bool(true), .Text("n"), .Bool(false), .Bool(false), .Null,
+                ])
+            }
+        }
+        for idx in indexes {
+            let am: i64 = if idx.kind is .BTree { 403 } else { 405 }
+            rows.push([
+                .Int((100000 + idx.id).to_i64()), .Text(idx.name.clone()), .Int(2200), .Int(0), .Int(0), .Int(10),
+                .Int(am), .Int(0), .Int(1), .Float(0.0), .Int(0),
+                .Int(0), .Bool(false), .Bool(false), .Text("p"), .Text("i"),
+                .Int(1), .Int(0), .Bool(false), .Bool(false), .Bool(false),
+                .Bool(false), .Bool(true), .Text("n"), .Bool(false), .Bool(false), .Null,
+            ])
+        }
+        return (env, rows)
+    }
+    if base == "pg_index" {
+        let env = RowEnv {
+            col_names: [
+                "indexrelid", "indrelid", "indnatts", "indnkeyatts", "indisunique",
+                "indnullsnotdistinct", "indisprimary", "indisexclusion", "indimmediate",
+                "indisclustered", "indisvalid", "indisready", "indislive", "indisreplident", "indkey",
+            ],
+            col_tables: Vec.filled(15, alias.clone()),
+            col_oids: [23, 23, 21, 21, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 25],
+        }
+        for s in schemas {
+            if s.pk_col is .Some(pk_c) {
+                rows.push([
+                    .Int((200000 + s.id).to_i64()), .Int(s.id.to_i64()), .Int(1), .Int(1), .Bool(true),
+                    .Bool(false), .Bool(true), .Bool(false), .Bool(true),
+                    .Bool(false), .Bool(true), .Bool(true), .Bool(true), .Bool(false), .Text("${pk_c + 1}"),
+                ])
+            }
+        }
+        for idx in indexes {
+            rows.push([
+                .Int((100000 + idx.id).to_i64()), .Int(idx.table_id.to_i64()), .Int(1), .Int(1), .Bool(idx.unique),
+                .Bool(false), .Bool(false), .Bool(false), .Bool(true),
+                .Bool(false), .Bool(true), .Bool(true), .Bool(true), .Bool(false), .Text("${idx.col_idx + 1}"),
+            ])
+        }
+        return (env, rows)
+    }
+    if base == "pg_constraint" {
+        let env = RowEnv {
+            col_names: [
+                "oid", "conname", "connamespace", "contype", "condeferrable",
+                "condeferred", "convalidated", "conrelid", "contypid", "conindid",
+                "confrelid", "conislocal", "coninhcount", "connoinherit", "conkey",
+            ],
+            col_tables: Vec.filled(15, alias.clone()),
+            col_oids: [23, 25, 23, 25, 16, 16, 16, 23, 23, 23, 23, 16, 23, 16, 25],
+        }
+        for s in schemas {
+            if s.pk_col is .Some(pk_c) {
+                rows.push([
+                    .Int((300000 + s.id).to_i64()), .Text("${s.name}_pkey"), .Int(2200), .Text("p"), .Bool(false),
+                    .Bool(false), .Bool(true), .Int(s.id.to_i64()), .Int(0), .Int((200000 + s.id).to_i64()),
+                    .Int(0), .Bool(true), .Int(0), .Bool(true), .Text("{${pk_c + 1}}"),
+                ])
+            }
+        }
+        for idx in indexes {
+            if idx.unique {
+                rows.push([
+                    .Int((400000 + idx.id).to_i64()), .Text(idx.name.clone()), .Int(2200), .Text("u"), .Bool(false),
+                    .Bool(false), .Bool(true), .Int(idx.table_id.to_i64()), .Int(0), .Int((100000 + idx.id).to_i64()),
+                    .Int(0), .Bool(true), .Int(0), .Bool(true), .Text("{${idx.col_idx + 1}}"),
+                ])
+            }
+        }
+        return (env, rows)
+    }
+    if base == "pg_attrdef" {
+        let env = RowEnv {
+            col_names: ["oid", "adrelid", "adnum", "adbin"],
+            col_tables: Vec.filled(4, alias.clone()),
+            col_oids: [23, 23, 21, 25],
+        }
+        for s in schemas {
+            for i in 0..s.cols.len() {
+                let c = s.cols[i]
+                if c.has_default() {
+                    rows.push([
+                        .Int((500000 + s.id * 256 + (i + 1).to_u32()).to_i64()),
+                        .Int(s.id.to_i64()),
+                        .Int((i + 1).to_i64()),
+                        .Text(c.default_expr_text(s.name)),
+                    ])
+                }
+            }
+        }
+        return (env, rows)
+    }
+    if base == "pg_am" {
+        let env = RowEnv {
+            col_names: ["oid", "amname", "amhandler", "amtype"],
+            col_tables: Vec.filled(4, alias.clone()),
+            col_oids: [23, 25, 25, 25],
+        }
+        rows.push([.Int(2), .Text("heap"), .Text("heap_tableam_handler"), .Text("t")])
+        rows.push([.Int(403), .Text("btree"), .Text("bthandler"), .Text("i")])
+        rows.push([.Int(405), .Text("hash"), .Text("hashhandler"), .Text("i")])
+        return (env, rows)
+    }
+    if base == "pg_collation" {
+        let env = RowEnv {
+            col_names: ["oid", "collname", "collnamespace", "collowner", "collprovider", "collisdeterministic", "collencoding", "collcollate", "collctype"],
+            col_tables: Vec.filled(9, alias.clone()),
+            col_oids: [23, 25, 23, 23, 25, 16, 23, 25, 25],
+        }
+        rows.push([.Int(100), .Text("default"), .Int(11), .Int(10), .Text("d"), .Bool(true), .Int(-1), .Text("C.UTF-8"), .Text("C.UTF-8")])
+        return (env, rows)
+    }
+    if base == "pg_type" {
+        let env = RowEnv {
+            col_names: ["oid", "typname", "typnamespace", "typowner", "typlen", "typbyval", "typtype", "typcategory", "typisdefined", "typcollation"],
+            col_tables: Vec.filled(10, alias.clone()),
+            col_oids: [23, 25, 23, 23, 21, 16, 25, 25, 16, 23],
+        }
+        let types: Vec<(i64, str, i64, bool, str, i64)> = [
+            (16, "bool", 1, true, "B", 0),
+            (17, "bytea", -1, false, "U", 0),
+            (20, "int8", 8, true, "N", 0),
+            (21, "int2", 2, true, "N", 0),
+            (23, "int4", 4, true, "N", 0),
+            (25, "text", -1, false, "S", 100),
+            (26, "oid", 4, true, "N", 0),
+            (700, "float4", 4, true, "N", 0),
+            (701, "float8", 8, true, "N", 0),
+            (1043, "varchar", -1, false, "S", 100),
+            (1082, "date", 4, true, "D", 0),
+            (1114, "timestamp", 8, true, "D", 0),
+            (1700, "numeric", -1, false, "N", 0),
+            (2205, "regclass", 4, true, "N", 0),
+            (2206, "regtype", 4, true, "N", 0),
+        ]
+        for (oid, tn, tlen, byval, cat, coll) in types {
+            rows.push([.Int(oid), .Text(tn.clone()), .Int(11), .Int(10), .Int(tlen), .Bool(byval), .Text("b"), .Text(cat.clone()), .Bool(true), .Int(coll)])
+        }
+        return (env, rows)
+    }
+    if base == "pg_namespace" {
+        let env = RowEnv {
+            col_names: ["oid", "nspname", "nspowner", "nspacl"],
+            col_tables: Vec.filled(4, alias.clone()),
+            col_oids: [23, 25, 23, 25],
+        }
+        rows.push([.Int(11), .Text("pg_catalog"), .Int(10), .Null])
+        rows.push([.Int(2200), .Text("public"), .Int(10), .Null])
+        rows.push([.Int(13447), .Text("information_schema"), .Int(10), .Null])
+        return (env, rows)
+    }
+    if base == "pg_database" {
+        let env = RowEnv {
+            col_names: [
+                "oid", "datname", "datdba", "encoding", "datlocprovider",
+                "datistemplate", "datallowconn", "datconnlimit", "dattablespace",
+                "datcollate", "datctype", "datlocale", "daticurules", "datacl",
+            ],
+            col_tables: Vec.filled(14, alias.clone()),
+            col_oids: [23, 25, 23, 23, 25, 16, 16, 23, 23, 25, 25, 25, 25, 25],
+        }
+        rows.push([
+            .Int(16384), .Text(db.db_name.clone()), .Int(10), .Int(6), .Text("c"),
+            .Bool(false), .Bool(true), .Int(-1), .Int(1663),
+            .Text("C.UTF-8"), .Text("C.UTF-8"), .Null, .Null, .Null,
+        ])
+        return (env, rows)
+    }
+    if base == "pg_roles" || base == "pg_user" {
+        let env = RowEnv {
+            col_names: [
+                "oid", "rolname", "rolsuper", "rolinherit", "rolcreaterole", "rolcreatedb",
+                "rolcanlogin", "rolreplication", "rolbypassrls", "rolconnlimit", "rolvaliduntil",
+                "rolconfig", "usename", "usesysid", "usecreatedb", "usesuper", "userepl", "usebypassrls", "useconfig",
+            ],
+            col_tables: Vec.filled(19, alias.clone()),
+            col_oids: [23, 25, 16, 16, 16, 16, 16, 16, 16, 23, 25, 25, 25, 23, 16, 16, 16, 16, 25],
+        }
+        rows.push([
+            .Int(10), .Text("postgres"), .Bool(true), .Bool(true), .Bool(true), .Bool(true),
+            .Bool(true), .Bool(true), .Bool(true), .Int(-1), .Null,
+            .Null, .Text("postgres"), .Int(10), .Bool(true), .Bool(true), .Bool(true), .Bool(true), .Null,
+        ])
+        return (env, rows)
+    }
+    if base == "pg_tablespace" {
+        let env = RowEnv {
+            col_names: ["oid", "spcname", "spcowner", "spcacl", "spcoptions"],
+            col_tables: Vec.filled(5, alias.clone()),
+            col_oids: [23, 25, 23, 25, 25],
+        }
+        rows.push([.Int(1663), .Text("pg_default"), .Int(10), .Null, .Null])
+        rows.push([.Int(1664), .Text("pg_global"), .Int(10), .Null, .Null])
+        return (env, rows)
+    }
+    if base == "pg_indexes" {
+        let env = RowEnv {
+            col_names: ["schemaname", "tablename", "indexname", "tablespace", "indexdef"],
+            col_tables: Vec.filled(5, alias.clone()),
+            col_oids: [25, 25, 25, 25, 25],
+        }
+        for s in schemas {
+            if s.pk_col is .Some(pk_c) {
+                rows.push([.Text("public"), .Text(s.name.clone()), .Text("${s.name}_pkey"), .Null, .Text("CREATE UNIQUE INDEX ${s.name}_pkey ON public.${s.name} USING btree (${s.cols[pk_c].name})")])
+            }
+        }
+        for idx in indexes {
+            let uniq = if idx.unique { "UNIQUE " } else { "" }
+            let am = if idx.kind is .BTree { "btree" } else { "hash" }
+            let cn = "?"
+            for s in schemas { if s.id == idx.table_id && idx.col_idx < s.cols.len() { cn = s.cols[idx.col_idx].name.clone() } }
+            rows.push([.Text("public"), .Text(idx.table_name.clone()), .Text(idx.name.clone()), .Null, .Text("CREATE ${uniq}INDEX ${idx.name} ON public.${idx.table_name} USING ${am} (${cn})")])
+        }
+        return (env, rows)
+    }
+    if base == "pg_stat_user_tables" {
+        let env = RowEnv {
+            col_names: ["relid", "schemaname", "relname", "seq_scan", "idx_scan", "n_tup_ins", "n_tup_upd", "n_tup_del", "n_live_tup", "n_dead_tup"],
+            col_tables: Vec.filled(10, alias.clone()),
+            col_oids: [23, 25, 25, 20, 20, 20, 20, 20, 20, 20],
+        }
+        for s in schemas {
+            let rc: i64 = 0
+            if db.get_table_by_id(s.id) is .Some(t) { rc = s_atomic_load_u64(t.row_count, .Relaxed).to_i64(); Table.release(move t) }
+            rows.push([.Int(s.id.to_i64()), .Text("public"), .Text(s.name.clone()), .Int(0), .Int(0), .Int(rc), .Int(0), .Int(0), .Int(rc), .Int(0)])
+        }
+        return (env, rows)
+    }
+    if base == "pg_stat_database" {
+        let env = RowEnv {
+            col_names: ["datid", "datname", "numbackends", "xact_commit", "xact_rollback", "blks_read", "blks_hit"],
+            col_tables: Vec.filled(7, alias.clone()),
+            col_oids: [23, 25, 23, 20, 20, 20, 20],
+        }
+        let q = s_atomic_load_u64(db.total_queries, .Relaxed).to_i64()
+        rows.push([.Int(16384), .Text(db.db_name.clone()), .Int(1), .Int(q), .Int(0), .Int(0), .Int(q)])
+        return (env, rows)
+    }
+    if base == "pg_settings" {
+        let env = RowEnv {
+            col_names: ["name", "setting", "unit", "category", "short_desc", "vartype", "source", "boot_val", "reset_val"],
+            col_tables: Vec.filled(9, alias.clone()),
+            col_oids: [25, 25, 25, 25, 25, 25, 25, 25, 25],
+        }
+        for gn in all_guc_names() {
+            let gv = sess.get_guc(gn) ?? ""
+            let dv = guc_default(gn) ?? ""
+            rows.push([.Text(gn.clone()), .Text(gv), .Null, .Text("General"), .Text(""), .Text("string"), .Text("default"), .Text(dv.clone()), .Text(dv)])
+        }
+        return (env, rows)
+    }
+    if base == "pg_description" || base == "pg_shdescription" {
+        let env = RowEnv {
+            col_names: ["objoid", "classoid", "objsubid", "description"],
+            col_tables: Vec.filled(4, alias.clone()),
+            col_oids: [23, 23, 23, 25],
+        }
+        return (env, rows)
+    }
+    if base == "pg_views" || base == "pg_matviews" {
+        let env = RowEnv {
+            col_names: ["schemaname", "viewname", "viewowner", "definition"],
+            col_tables: Vec.filled(4, alias.clone()),
+            col_oids: [25, 25, 25, 25],
+        }
+        return (env, rows)
+    }
+    if base == "pg_enum" {
+        let env = RowEnv {
+            col_names: ["oid", "enumtypid", "enumsortorder", "enumlabel"],
+            col_tables: Vec.filled(4, alias.clone()),
+            col_oids: [23, 23, 701, 25],
+        }
+        return (env, rows)
+    }
+    if base == "pg_language" {
+        let env = RowEnv {
+            col_names: ["oid", "lanname", "lanowner"],
+            col_tables: Vec.filled(3, alias.clone()),
+            col_oids: [23, 25, 23],
+        }
+        rows.push([.Int(13), .Text("internal"), .Int(10)])
+        rows.push([.Int(14), .Text("sql"), .Int(10)])
+        return (env, rows)
+    }
+    if base == "pg_policy" {
+        let env = RowEnv {
+            col_names: ["oid", "polname", "polrelid", "polcmd", "polpermissive", "polroles", "polqual", "polwithcheck"],
+            col_tables: Vec.filled(8, alias.clone()),
+            col_oids: [23, 25, 23, 25, 16, 25, 25, 25],
+        }
+        return (env, rows)
+    }
+    if base == "pg_inherits" {
+        let env = RowEnv {
+            col_names: ["inhrelid", "inhparent", "inhseqno", "inhdetachpending"],
+            col_tables: Vec.filled(4, alias.clone()),
+            col_oids: [23, 23, 23, 16],
+        }
+        return (env, rows)
+    }
+    if base == "pg_statistic_ext" {
+        let env = RowEnv {
+            col_names: ["oid", "stxrelid", "stxname", "stxnamespace", "stxowner", "stxkeys", "stxkind", "stxexprs"],
+            col_tables: Vec.filled(8, alias.clone()),
+            col_oids: [23, 23, 25, 23, 23, 25, 25, 25],
+        }
+        return (env, rows)
+    }
+    if base == "pg_publication_tables" {
+        let env = RowEnv {
+            col_names: ["pubname", "schemaname", "tablename", "attnames", "rowfilter"],
+            col_tables: Vec.filled(5, alias.clone()),
+            col_oids: [25, 25, 25, 25, 25],
+        }
+        return (env, rows)
+    }
+    if base == "pg_publication" {
+        let env = RowEnv {
+            col_names: ["oid", "pubname", "pubowner", "puballtables", "pubinsert", "pubupdate", "pubdelete", "pubtruncate", "pubviaroot"],
+            col_tables: Vec.filled(9, alias.clone()),
+            col_oids: [23, 25, 23, 16, 16, 16, 16, 16, 16],
+        }
+        return (env, rows)
+    }
+    if base == "pg_publication_namespace" {
+        let env = RowEnv {
+            col_names: ["oid", "pnpubid", "pnnspid"],
+            col_tables: Vec.filled(3, alias.clone()),
+            col_oids: [23, 23, 23],
+        }
+        return (env, rows)
+    }
+    if base == "pg_publication_rel" {
+        let env = RowEnv {
+            col_names: ["oid", "prpubid", "prrelid", "prqual", "prattrs"],
+            col_tables: Vec.filled(5, alias.clone()),
+            col_oids: [23, 23, 23, 25, 25],
+        }
+        return (env, rows)
+    }
+    if base == "generate_series" {
+        let env = RowEnv {
+            col_names: ["generate_series"],
+            col_tables: Vec.filled(1, alias.clone()),
+            col_oids: [20],
+        }
+        return (env, rows)
+    }
+    if base == "unnest" {
+        let env = RowEnv {
+            col_names: ["unnest"],
+            col_tables: Vec.filled(1, alias.clone()),
+            col_oids: [25],
         }
         return (env, rows)
     }
     let env = RowEnv {
-        col_names: ["name", "setting"],
-        col_tables: Vec.filled(2, alias.clone()),
-        col_oids: [25, 25],
+        col_names: ["oid", "name", "setting"],
+        col_tables: Vec.filled(3, alias.clone()),
+        col_oids: [23, 25, 25],
     }
-    rows.push([.Text("server_version"), .Text("17.2")])
-    rows.push([.Text("client_encoding"), .Text("UTF8")])
     (env, rows)
 }

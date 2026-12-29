@@ -66,6 +66,22 @@ pub fn TypeId.name(t: TypeId) -> str {
     }
 }
 
+pub fn TypeId.sql_name(t: TypeId) -> str {
+    match t {
+        .Bool => "boolean"
+        .Int2 => "smallint"
+        .Int4 => "integer"
+        .Int8 => "bigint"
+        .Float4 => "real"
+        .Float8 => "double precision"
+        .Text => "text"
+        .Bytea => "bytea"
+        .Date => "date"
+        .Timestamp => "timestamp without time zone"
+        .Numeric => "numeric"
+    }
+}
+
 pub fn TypeId.tag(t: TypeId) -> u8 {
     match t {
         .Bool => 1
@@ -412,7 +428,16 @@ pub fn ColDef.default_value(c: ColDef) -> Value {
 }
 
 pub fn ColDef.has_default(c: ColDef) -> bool {
-    c.has_default_int || c.has_default_text || c.has_default_float || c.has_default_bool || c.is_serial
+    c.is_serial || c.has_default_int || c.has_default_text || c.has_default_float || c.has_default_bool
+}
+
+pub fn ColDef.default_expr_text(c: ColDef, table_name: str) -> str {
+    if c.is_serial { "nextval('${table_name}_${c.name}_seq'::regclass)" }
+    else if c.has_default_int { "${c.default_int}" }
+    else if c.has_default_text { "'${c.default_text}'::text" }
+    else if c.has_default_float { "${c.default_float}" }
+    else if c.has_default_bool { if c.default_bool { "true" } else { "false" } }
+    else { "" }
 }
 
 pub struct TableSchema {

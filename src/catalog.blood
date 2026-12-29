@@ -4,6 +4,7 @@ pub struct CatalogCore {
     pub tables_by_name: Map<str, u32>
     pub tables: Vec<Table>
     pub indexes_by_name: Map<str, (u32, u64)>
+    pub index_schemas: Vec<IndexSchema>
     pub db_name: str
     pub data_dir: str
 }
@@ -82,7 +83,7 @@ pub fn Database.share(db: Database) -> Database {
 pub fn Database.release(move db: Database) needs { std.sys.Fs } {
     let Database { catalog, wal, tx_mgr, plan_cache, data_dir: _, db_name: _, active_conns, total_queries, shutdown_flag, listen_port } = db
     Shared.release_mutex_with(move catalog) { move core =>
-        let CatalogCore { tables_by_name: _, tables, indexes_by_name: _, db_name: _, data_dir: _ } = core
+        let CatalogCore { tables_by_name: _, tables, indexes_by_name: _, index_schemas: _, db_name: _, data_dir: _ } = core
         Vec.drain_with(move tables) { move t => Table.release(move t) }
     }
     WalWriter.release(move wal)
@@ -100,6 +101,7 @@ pub fn Database.memory(db_name: str) -> Database needs { std.sys.Random } fails 
         tables_by_name: Map.new(),
         tables: Vec.new_linear(),
         indexes_by_name: Map.new(),
+        index_schemas: [],
         db_name: db_name.clone(),
         data_dir: "",
     }
@@ -136,6 +138,7 @@ pub fn Database.open(data_dir: str, db_name: str, sync_on: bool) -> Database nee
             tables_by_name: Map.new(),
             tables: Vec.new_linear(),
             indexes_by_name: Map.new(),
+            index_schemas: [],
             db_name: db_name.clone(),
             data_dir: data_dir.clone(),
         }),
@@ -270,6 +273,260 @@ pub fn Database.list_table_schemas(db: Database) -> Vec<TableSchema> {
     schemas
 }
 
+pub fn Database.list_table_indexes(db: Database) -> Vec<IndexSchema> {
+    let out: Vec<IndexSchema> = []
+    Shared.with_mutex(db.catalog) { core =>
+        for idx in core.index_schemas {
+            out.push(IndexSchema {
+                id: idx.id,
+                name: idx.name.clone(),
+                table_id: idx.table_id,
+                table_name: idx.table_name.clone(),
+                col_idx: idx.col_idx,
+                unique: idx.unique,
+                kind: idx.kind,
+            })
+        }
+    }
+    out
+}
+
+priv fn clone_index_schema(idx: IndexSchema) -> IndexSchema {
+    IndexSchema {
+        id: idx.id,
+        name: idx.name.clone(),
+        table_id: idx.table_id,
+        table_name: idx.table_name.clone(),
+        col_idx: idx.col_idx,
+        unique: idx.unique,
+        kind: idx.kind,
+    }
+}
+
+priv fn apply_drop_index_local(db: Database, name: str) -> bool {
+    let lower = to_ascii_lower(name)
+    let found = false
+    Shared.with_mutex(db.catalog) { mut core =>
+        if core.indexes_by_name.remove(lower) is .Some(_) {
+            found = true
+            let kept: Vec<IndexSchema> = []
+            for idx in core.index_schemas {
+                if idx.name != lower { kept.push(clone_index_schema(idx)) }
+            }
+            core.index_schemas = kept
+        }
+    }
+    found
+}
+
+pub fn Database.drop_index(db: Database, name: str, if_exists: bool) needs { std.sys.Fs } fails { PgError } {
+    let lower = to_ascii_lower(name)
+    let removed = apply_drop_index_local(db, lower)
+    if !removed {
+        if if_exists { return }
+        fail pg_err_owned("42704", "index \"$lower\" does not exist")
+    }
+    let p = std.bytes.Bytes.with_capacity(lower.len() + 8)
+    p.push_u32_le(lower.len().to_u32())
+    p.push_str(lower)
+    let wb = std.bytes.Bytes.with_capacity(p.len() + 32)
+    let _ = frame_wal_record(mut wb, 0, WAL_DROP_INDEX, p.view_of())
+    let _ = db.wal.append(mut wb, .Some(true)) catch { _ => fail pg_err("XX000", "failed to write WAL for DROP INDEX") }
+    let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
+}
+
+priv fn apply_drop_column_local(db: Database, tid: u32, col_name: str) -> Option<bool> {
+    let .Some(t) = db.get_table_by_id(tid) else { return .None }
+    let schema = t.schema_copy()
+    let .Some(ci) = schema.find_col(col_name) else {
+        Table.release(move t)
+        return .Some(false)
+    }
+    let new_cols: Vec<ColDef> = []
+    for i in 0..schema.cols.len() {
+        if i != ci { new_cols.push(schema.cols[i].clone()) }
+    }
+    let new_pk: Option<u64> = match schema.pk_col {
+        .Some(pk) => {
+            if pk == ci { .None }
+            else if pk > ci { .Some(pk - 1) }
+            else { .Some(pk) }
+        }
+        .None => .None
+    }
+    let drop_pk = schema.pk_col is .Some(pk) && pk == ci
+    Shared.with_mutex(t.meta) { mut m =>
+        m.schema.cols = new_cols
+        m.schema.pk_col = new_pk
+    }
+    let sv = t.shards.view_linear()
+    for si in 0..sv.len() {
+        Shared.with_mutex(sv[si]) { mut sh =>
+            if drop_pk {
+                sh.pk_int.clear()
+                sh.pk_text.clear()
+            }
+            for bi in 0..sh.blocks.len() {
+                let old_cols = std.mem.replace(mut sh.blocks[bi].cols, [])
+                let kept_cols: Vec<ColumnBlock> = Vec.with_capacity(old_cols.len() - 1)
+                let idx: u64 = 0
+                Vec.drain_with(move old_cols) { move cb =>
+                    if idx != ci { kept_cols.push(move cb) }
+                    idx += 1
+                }
+                sh.blocks[bi].cols = kept_cols
+            }
+        }
+    }
+    Shared.with_mutex(db.catalog) { mut core =>
+        let kept_idx: Vec<IndexSchema> = []
+        for idx in core.index_schemas {
+            if idx.table_id == tid {
+                if idx.col_idx == ci {
+                    let _ = core.indexes_by_name.remove(idx.name)
+                } else {
+                    let c = clone_index_schema(idx)
+                    if c.col_idx > ci { c.col_idx -= 1 }
+                    kept_idx.push(c)
+                }
+            } else {
+                kept_idx.push(clone_index_schema(idx))
+            }
+        }
+        core.index_schemas = kept_idx
+    }
+    Table.release(move t)
+    .Some(true)
+}
+
+pub fn Database.drop_column(db: Database, table_name: str, col_name: str, if_exists: bool) needs { std.sys.Fs } fails { PgError } {
+    let .Some(t) = db.get_table(table_name) else {
+        fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
+    }
+    let tid = t.id
+    let schema = t.schema_copy()
+    Table.release(move t)
+    let lower_col = to_ascii_lower(col_name)
+    if schema.cols.len() <= 1 && schema.find_col(lower_col) is .Some(_) {
+        fail pg_err("0A000", "cannot drop the only column of a table")
+    }
+    match apply_drop_column_local(db, tid, lower_col) {
+        .Some(true) => {
+            if !schema.is_temp {
+                let p = std.bytes.Bytes.with_capacity(lower_col.len() + 12)
+                p.push_u32_le(tid)
+                p.push_u32_le(lower_col.len().to_u32())
+                p.push_str(lower_col)
+                let wb = std.bytes.Bytes.with_capacity(p.len() + 32)
+                let _ = frame_wal_record(mut wb, 0, WAL_DROP_COLUMN, p.view_of())
+                let _ = db.wal.append(mut wb, .Some(true)) catch { _ => fail pg_err("XX000", "failed to write WAL for DROP COLUMN") }
+            }
+            let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
+        }
+        .Some(false) => {
+            if !if_exists { fail pg_err_owned("42703", "column \"$lower_col\" of relation \"$table_name\" does not exist") }
+        }
+        .None => fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
+    }
+}
+
+priv fn apply_rename_column_local(db: Database, tid: u32, old_name: str, new_name: str) -> Option<PgError> {
+    let .Some(t) = db.get_table_by_id(tid) else {
+        return .Some(pg_err("42P01", "relation does not exist"))
+    }
+    let err: Option<PgError> = .None
+    Shared.with_mutex(t.meta) { mut m =>
+        let found: Option<u64> = m.schema.find_col(old_name)
+        if found is .None {
+            err = .Some(pg_err_owned("42703", "column \"$old_name\" does not exist"))
+        } else if m.schema.find_col(new_name) is .Some(_) {
+            err = .Some(pg_err_owned("42701", "column \"$new_name\" already exists"))
+        } else if found is .Some(ci) {
+            m.schema.cols[ci].name = new_name.clone()
+        }
+    }
+    Table.release(move t)
+    err
+}
+
+pub fn Database.rename_column(db: Database, table_name: str, old_name: str, new_name: str) needs { std.sys.Fs } fails { PgError } {
+    let .Some(t) = db.get_table(table_name) else {
+        fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
+    }
+    let tid = t.id
+    let is_temp = t.is_temp
+    Table.release(move t)
+    let lo = to_ascii_lower(old_name)
+    let ln = to_ascii_lower(new_name)
+    if apply_rename_column_local(db, tid, lo, ln) is .Some(e) { fail e }
+    if !is_temp {
+        let p = std.bytes.Bytes.with_capacity(lo.len() + ln.len() + 16)
+        p.push_u32_le(tid)
+        p.push_u32_le(lo.len().to_u32())
+        p.push_str(lo)
+        p.push_u32_le(ln.len().to_u32())
+        p.push_str(ln)
+        let wb = std.bytes.Bytes.with_capacity(p.len() + 32)
+        let _ = frame_wal_record(mut wb, 0, WAL_RENAME_COLUMN, p.view_of())
+        let _ = db.wal.append(mut wb, .Some(true)) catch { _ => fail pg_err("XX000", "failed to write WAL for RENAME COLUMN") }
+    }
+    let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
+}
+
+priv fn apply_rename_table_local(db: Database, tid: u32, new_name: str) -> bool {
+    let lower_new = to_ascii_lower(new_name)
+    let ok = false
+    Shared.with_mutex(db.catalog) { mut core =>
+        if core.tables_by_name.contains(lower_new) {
+            ok = false
+        } else {
+            let tv = core.tables.view_linear()
+            for i in 0..tv.len() {
+                if tv[i].id == tid {
+                    let old_name = ""
+                    Shared.with_mutex(tv[i].meta) { mut m =>
+                        old_name = m.schema.name.clone()
+                        m.schema.name = lower_new.clone()
+                    }
+                    let _ = core.tables_by_name.remove(old_name)
+                    core.tables_by_name.insert(lower_new.clone(), tid)
+                    for j in 0..core.index_schemas.len() {
+                        if core.index_schemas[j].table_id == tid {
+                            core.index_schemas[j].table_name = lower_new.clone()
+                        }
+                    }
+                    ok = true
+                    break
+                }
+            }
+        }
+    }
+    ok
+}
+
+pub fn Database.rename_table(db: Database, table_name: str, new_name: str) needs { std.sys.Fs } fails { PgError } {
+    let .Some(t) = db.get_table(table_name) else {
+        fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
+    }
+    let tid = t.id
+    let is_temp = t.is_temp
+    Table.release(move t)
+    let ln = to_ascii_lower(new_name)
+    if !apply_rename_table_local(db, tid, ln) {
+        fail pg_err_owned("42P07", "relation \"$ln\" already exists")
+    }
+    if !is_temp {
+        let p = std.bytes.Bytes.with_capacity(ln.len() + 12)
+        p.push_u32_le(tid)
+        p.push_u32_le(ln.len().to_u32())
+        p.push_str(ln)
+        let wb = std.bytes.Bytes.with_capacity(p.len() + 32)
+        let _ = frame_wal_record(mut wb, 0, WAL_RENAME_TABLE, p.view_of())
+        let _ = db.wal.append(mut wb, .Some(true)) catch { _ => fail pg_err("XX000", "failed to write WAL for RENAME TABLE") }
+    }
+    let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
+}
+
 pub fn Database.create_table(db: Database, name: str, cols: [ColDef], if_not_exists: bool, is_temp: bool) -> u32 needs { std.sys.Fs } fails { PgError } {
     let lower = to_ascii_lower(name)
     match move db.get_table(lower) {
@@ -330,6 +587,15 @@ pub fn Database.drop_table(db: Database, name: str, if_exists: bool) needs { std
             }
             let empty_old = std.mem.replace(mut core.tables, move kept)
             Vec.drain_with(move empty_old) { move t => Table.release(move t) }
+            let kept_idx: Vec<IndexSchema> = []
+            for idx in core.index_schemas {
+                if idx.table_id == tid {
+                    let _ = core.indexes_by_name.remove(idx.name)
+                } else {
+                    kept_idx.push(clone_index_schema(idx))
+                }
+            }
+            core.index_schemas = kept_idx
         }
     }
     if dropped_id == 0 {
@@ -514,10 +780,12 @@ pub fn Database.create_index(
             fail pg_err("XX000", "failed to write WAL for CREATE INDEX")
         }
     }
+    let sec_meta = clone_index_schema(sec.schema)
     let idx_slot = t.indexes.len_linear()
     t.indexes.push_linear(Shared.new_mutex(move sec))
     Shared.with_mutex(db.catalog) { mut core =>
         core.indexes_by_name.insert(lower_idx, (t.id, idx_slot))
+        core.index_schemas.push(sec_meta)
     }
     Table.release(move t)
     let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
@@ -704,9 +972,13 @@ priv fn Database.load_checkpoint(db: Database, raw: [u8]) -> (u64, u32, u32) fai
                                 }
                             }
                         }
+                        let sec_meta = clone_index_schema(sec.schema)
                         let slot = t.indexes.len_linear()
                         t.indexes.push_linear(Shared.new_mutex(move sec))
-                        Shared.with_mutex(db.catalog) { mut core => core.indexes_by_name.insert(name.clone(), (tid, slot)) }
+                        Shared.with_mutex(db.catalog) { mut core =>
+                            core.indexes_by_name.insert(name.clone(), (tid, slot))
+                            core.index_schemas.push(sec_meta)
+                        }
                     }
                 }
                 Table.release(move t)
@@ -955,12 +1227,36 @@ priv fn Database.replay_wal(
                             }
                         }
                     }
+                    let sec_meta = clone_index_schema(sec.schema)
                     let slot = t.indexes.len_linear()
                     t.indexes.push_linear(Shared.new_mutex(move sec))
-                    Shared.with_mutex(db.catalog) { mut core => core.indexes_by_name.insert(name, (tid, slot)) }
+                    Shared.with_mutex(db.catalog) { mut core =>
+                        core.indexes_by_name.insert(name, (tid, slot))
+                        core.index_schemas.push(sec_meta)
+                    }
                     Table.release(move t)
                     }
                 }
+            }
+            WAL_DROP_INDEX => {
+                let name = read_str_u32(slice, mut pos)?
+                let _ = apply_drop_index_local(db, name)
+            }
+            WAL_DROP_COLUMN => {
+                let tid = read_u32_le(slice, mut pos)?
+                let col_name = read_str_u32(slice, mut pos)?
+                let _ = apply_drop_column_local(db, tid, col_name)
+            }
+            WAL_RENAME_COLUMN => {
+                let tid = read_u32_le(slice, mut pos)?
+                let old_name = read_str_u32(slice, mut pos)?
+                let new_name = read_str_u32(slice, mut pos)?
+                let _ = apply_rename_column_local(db, tid, old_name, new_name)
+            }
+            WAL_RENAME_TABLE => {
+                let tid = read_u32_le(slice, mut pos)?
+                let new_name = read_str_u32(slice, mut pos)?
+                let _ = apply_rename_table_local(db, tid, new_name)
             }
             _ => ()
         }

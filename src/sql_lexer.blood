@@ -26,6 +26,12 @@ pub enum TokKind {
     Ge
     ColonColon
     Concat
+    Tilde
+    TildeStar
+    NotTilde
+    NotTildeStar
+    LBracket
+    RBracket
     Eof
 }
 
@@ -63,6 +69,29 @@ pub fn lex_sql(src: [u8]) -> Vec<Token> fails { PgError } {
             i += 2
             continue
         }
+        // E'...' escaped string literal (must precede identifier start check)
+        if (c == 'E' || c == 'e') && i + 1 < n && src[i + 1] == '\'' {
+            let start = i + 2
+            i += 2
+            while i < n {
+                if src[i] == '\\' && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if src[i] == '\'' {
+                    if i + 1 < n && src[i + 1] == '\'' {
+                        i += 2
+                        continue
+                    }
+                    break
+                }
+                i += 1
+            }
+            if i >= n { fail pg_err("42601", "unterminated string literal") }
+            tokens.push(Token { kind: .StrLit, start, end: i })
+            i += 1
+            continue
+        }
         // Identifier or keyword
         if is_ident_start(c) {
             let start = i
@@ -95,29 +124,6 @@ pub fn lex_sql(src: [u8]) -> Vec<Token> fails { PgError } {
             let start = i + 1
             i += 1
             while i < n {
-                if src[i] == '\'' {
-                    if i + 1 < n && src[i + 1] == '\'' {
-                        i += 2
-                        continue
-                    }
-                    break
-                }
-                i += 1
-            }
-            if i >= n { fail pg_err("42601", "unterminated string literal") }
-            tokens.push(Token { kind: .StrLit, start, end: i })
-            i += 1
-            continue
-        }
-        // E'...' escaped string literal
-        if (c == 'E' || c == 'e') && i + 1 < n && src[i + 1] == '\'' {
-            let start = i + 2
-            i += 2
-            while i < n {
-                if src[i] == '\\' && i + 1 < n {
-                    i += 2
-                    continue
-                }
                 if src[i] == '\'' {
                     if i + 1 < n && src[i + 1] == '\'' {
                         i += 2
@@ -178,6 +184,28 @@ pub fn lex_sql(src: [u8]) -> Vec<Token> fails { PgError } {
             tokens.push(Token { kind: .Param, start, end: i, int_val: num })
             continue
         }
+        // Dollar-quoted string literal: $$...$$ or $tag$...$tag$
+        if c == '$' {
+            let tag_end = i + 1
+            while tag_end < n && (is_ident_cont(src[tag_end]) && src[tag_end] != '$') { tag_end += 1 }
+            if tag_end < n && src[tag_end] == '$' {
+                let tag_len = tag_end - i + 1
+                let body_start = tag_end + 1
+                let p = body_start
+                let closed = false
+                while p + tag_len <= n {
+                    if src[p..p + tag_len] == src[i..i + tag_len] {
+                        tokens.push(Token { kind: .StrLit, start: body_start, end: p })
+                        i = p + tag_len
+                        closed = true
+                        break
+                    }
+                    p += 1
+                }
+                if !closed { fail pg_err("42601", "unterminated dollar-quoted string") }
+                continue
+            }
+        }
         // Punctuation & operators
         match c {
             '(' => { tokens.push(Token { kind: .LParen, start: i, end: i + 1 }); i += 1 }
@@ -207,9 +235,22 @@ pub fn lex_sql(src: [u8]) -> Vec<Token> fails { PgError } {
                     tokens.push(Token { kind: .Gt, start: i, end: i + 1 }); i += 1
                 }
             }
+            '[' => { tokens.push(Token { kind: .LBracket, start: i, end: i + 1 }); i += 1 }
+            ']' => { tokens.push(Token { kind: .RBracket, start: i, end: i + 1 }); i += 1 }
+            '~' => {
+                if i + 1 < n && src[i + 1] == '*' {
+                    tokens.push(Token { kind: .TildeStar, start: i, end: i + 2 }); i += 2
+                } else {
+                    tokens.push(Token { kind: .Tilde, start: i, end: i + 1 }); i += 1
+                }
+            }
             '!' => {
                 if i + 1 < n && src[i + 1] == '=' {
                     tokens.push(Token { kind: .Ne, start: i, end: i + 2 }); i += 2
+                } else if i + 2 < n && src[i + 1] == '~' && src[i + 2] == '*' {
+                    tokens.push(Token { kind: .NotTildeStar, start: i, end: i + 3 }); i += 3
+                } else if i + 1 < n && src[i + 1] == '~' {
+                    tokens.push(Token { kind: .NotTilde, start: i, end: i + 2 }); i += 2
                 } else {
                     fail pg_err("42601", "unexpected character '!'")
                 }

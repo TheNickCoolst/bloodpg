@@ -669,3 +669,150 @@ test "agg: coalesce, scalar subqueries, and streaming copy chunks" {
         Database.release(move db)
     }
 }
+
+test "pg_compat: regex, dollar quotes, sql features, joins, set ops, aggs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 20, "postgres")
+
+        // Dollar-quoted strings and regex operators
+        let dq = must_q(db, mut sess, r"SELECT $$hello 'pg'$$, $tag$line1$tag$")
+        assert(expect_text(dq, 0, 0) == "hello 'pg'")
+        assert(expect_text(dq, 0, 1) == "line1")
+
+        let rx = must_q(db, mut sess, "SELECT 'pg_toast_1' ~ '^pg_toast', 'PG_TOAST' ~* '^pg_toast', 'public' !~ '^pg_toast', 'abc123' ~ '^[a-z]+[0-9]{2,4}$', 'foo' OPERATOR(pg_catalog.~) '^(foo|bar)$' COLLATE pg_catalog.default")
+        assert(rx[0].rows[0][0].as_bool() == .Some(true))
+        assert(rx[0].rows[0][1].as_bool() == .Some(true))
+        assert(rx[0].rows[0][2].as_bool() == .Some(true))
+        assert(rx[0].rows[0][3].as_bool() == .Some(true))
+        assert(rx[0].rows[0][4].as_bool() == .Some(true))
+
+        // Standard scalar & date/math/array functions
+        let fns = must_q(db, mut sess, "SELECT EXTRACT(YEAR FROM '2026-12-29 14:35:00'), POSITION('pg' IN 'bloodpg'), SUBSTRING('abcdef' FROM 2 FOR 3), TRIM(LEADING 'x' FROM 'xxxhi'), LPAD('7', 3, '0'), SPLIT_PART('a,b,c', ',', 2), ROUND(3.14159, 2), SQRT(16), POWER(2, 5), CONCAT_WS('-', 'a', NULL, 'b')")
+        assert(expect_int(fns, 0, 0) == 2026)
+        assert(expect_int(fns, 0, 1) == 6)
+        assert(expect_text(fns, 0, 2) == "bcd")
+        assert(expect_text(fns, 0, 3) == "hi")
+        assert(expect_text(fns, 0, 4) == "007")
+        assert(expect_text(fns, 0, 5) == "b")
+        assert((fns[0].rows[0][6].as_f64() ?? 0.0) == 3.14)
+        assert((fns[0].rows[0][7].as_f64() ?? 0.0) == 4.0)
+        assert((fns[0].rows[0][8].as_f64() ?? 0.0) == 32.0)
+        assert(expect_text(fns, 0, 9) == "a-b")
+
+        let arr = must_q(db, mut sess, "SELECT ARRAY_TO_STRING(ARRAY['x', 'y', 'z'], '|'), 'b' = ANY(ARRAY['a', 'b', 'c'])")
+        assert(expect_text(arr, 0, 0) == "x|y|z")
+        assert(arr[0].rows[0][1].as_bool() == .Some(true))
+
+        // VALUES, INSERT ... SELECT, FULL OUTER JOIN, EXISTS, DISTINCT ON, SetOps, FETCH FIRST
+        let vals = must_q(db, mut sess, "VALUES (1, 'a'), (2, 'b')")
+        assert(vals[0].rows.len() == 2)
+        assert(expect_int(vals, 0, 0) == 1)
+        assert(expect_text(vals, 1, 1) == "b")
+
+        let _ = must_q(db, mut sess, "CREATE TABLE l_tbl (id INT PRIMARY KEY, grp INT, name TEXT, flag BOOL)")
+        let _ = must_q(db, mut sess, "CREATE TABLE r_tbl (id INT PRIMARY KEY, note TEXT)")
+        let _ = must_q(db, mut sess, "INSERT INTO l_tbl VALUES (1, 1, 'a', true), (2, 1, 'b', false), (3, 2, 'c', true)")
+        let _ = must_q(db, mut sess, "CREATE TABLE l_copy (id INT PRIMARY KEY, grp INT, name TEXT, flag BOOL)")
+        let is_res = must_q(db, mut sess, "INSERT INTO l_copy SELECT id, grp, name, flag FROM l_tbl WHERE id <= 2")
+        assert(is_res[0].tag == "INSERT 0 2")
+        let _ = must_q(db, mut sess, "INSERT INTO r_tbl VALUES (2, 'two'), (4, 'four')")
+
+        let fj = must_q(db, mut sess, "SELECT l.id, r.id FROM l_tbl l FULL OUTER JOIN r_tbl r ON l.id = r.id")
+        assert(fj[0].rows.len() == 4)
+
+        let ex = must_q(db, mut sess, "SELECT id FROM l_tbl l WHERE EXISTS (SELECT 1 FROM r_tbl r WHERE r.id = l.id)")
+        assert(ex[0].rows.len() == 1)
+        assert(expect_int(ex, 0, 0) == 2)
+
+        let nex = must_q(db, mut sess, "SELECT id FROM l_tbl l WHERE NOT EXISTS (SELECT 1 FROM r_tbl r WHERE r.id = l.id) ORDER BY id")
+        assert(nex[0].rows.len() == 2)
+        assert(expect_int(nex, 0, 0) == 1)
+
+        let don = must_q(db, mut sess, "SELECT DISTINCT ON (grp) grp, id FROM l_tbl ORDER BY grp, id DESC")
+        assert(don[0].rows.len() == 2)
+        assert(expect_int(don, 0, 1) == 2)
+        assert(expect_int(don, 1, 1) == 3)
+
+        let isec = must_q(db, mut sess, "SELECT id FROM l_tbl INTERSECT SELECT id FROM r_tbl")
+        assert(isec[0].rows.len() == 1)
+        assert(expect_int(isec, 0, 0) == 2)
+
+        let exc = must_q(db, mut sess, "SELECT id FROM l_tbl EXCEPT SELECT id FROM r_tbl ORDER BY id")
+        assert(exc[0].rows.len() == 2)
+        assert(expect_int(exc, 0, 0) == 1)
+
+        let ff = must_q(db, mut sess, "SELECT id FROM l_tbl ORDER BY id FETCH FIRST 2 ROWS ONLY FOR UPDATE")
+        assert(ff[0].rows.len() == 2)
+
+        // STRING_AGG, BOOL_AND, EVERY, BOOL_OR, ARRAY_AGG
+        let aggs = must_q(db, mut sess, "SELECT STRING_AGG(name, ','), BOOL_AND(flag), EVERY(flag), BOOL_OR(flag), ARRAY_AGG(id) FROM l_tbl WHERE grp = 1")
+        assert(expect_text(aggs, 0, 0) == "a,b")
+        assert(aggs[0].rows[0][1].as_bool() == .Some(false))
+        assert(aggs[0].rows[0][2].as_bool() == .Some(false))
+        assert(aggs[0].rows[0][3].as_bool() == .Some(true))
+        assert(expect_text(aggs, 0, 4) == "{1,2}")
+
+        Database.release(move db)
+    }
+}
+
+test "pg_compat: catalog, ddl, gucs, and psql introspection queries" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 21, "postgres")
+
+        let _ = must_q(db, mut sess, "CREATE TABLE users (id INT PRIMARY KEY, email TEXT NOT NULL, age INT DEFAULT 18, note TEXT)")
+        let _ = must_q(db, mut sess, "CREATE UNIQUE INDEX idx_users_email ON users (email)")
+        let _ = must_q(db, mut sess, "INSERT INTO users VALUES (1, 'a@b.c', 25, 'hi')")
+
+        // GUCs: SET / SHOW / SHOW ALL / RESET / current_setting / set_config
+        let _ = must_q(db, mut sess, "SET TimeZone = 'Europe/Berlin'")
+        let tz = must_q(db, mut sess, "SHOW TimeZone")
+        assert(expect_text(tz, 0, 0) == "Europe/Berlin")
+        let cs = must_q(db, mut sess, "SELECT current_setting('timezone'), current_setting('missing.opt', true)")
+        assert(expect_text(cs, 0, 0) == "Europe/Berlin")
+        assert(cs[0].rows[0][1] is .Null)
+        let _ = must_q(db, mut sess, "SELECT set_config('work_mem', '64MB', false)")
+        assert(expect_text(must_q(db, mut sess, "SHOW work_mem"), 0, 0) == "64MB")
+        let all_g = must_q(db, mut sess, "SHOW ALL")
+        assert(all_g[0].rows.len() >= 20)
+        let _ = must_q(db, mut sess, "RESET TimeZone")
+        assert(expect_text(must_q(db, mut sess, "SHOW TimeZone"), 0, 0) == "UTC")
+
+        // pg_catalog & information_schema & catalog functions
+        let cat_dt = must_q(db, mut sess, "SELECT n.nspname, c.relname, pg_catalog.pg_get_userbyid(c.relowner) FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','p','') AND n.nspname <> 'pg_catalog' AND n.nspname !~ '^pg_toast' AND n.nspname <> 'information_schema' AND pg_catalog.pg_table_is_visible(c.oid)")
+        assert(cat_dt[0].rows.len() == 1)
+        assert(expect_text(cat_dt, 0, 1) == "users")
+
+        let attrs = must_q(db, mut sess, "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), (SELECT pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) FROM pg_catalog.pg_attrdef d WHERE d.adrelid = a.attrelid AND d.adnum = a.attnum AND a.atthasdef), a.attnotnull FROM pg_catalog.pg_attribute a WHERE a.attrelid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = 'users' AND relkind = 'r') AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum")
+        assert(attrs[0].rows.len() == 4)
+        assert(expect_text(attrs, 0, 0) == "id")
+        assert(expect_text(attrs, 0, 1) == "integer")
+        assert(expect_text(attrs, 2, 2) == "18")
+
+        let idxs = must_q(db, mut sess, "SELECT c2.relname, pg_catalog.pg_get_indexdef(i.indexrelid, 0, true), pg_catalog.pg_get_constraintdef(con.oid, true), i.indisprimary FROM pg_catalog.pg_class c, pg_catalog.pg_class c2, pg_catalog.pg_index i LEFT JOIN pg_catalog.pg_constraint con ON (conrelid = i.indrelid AND conindid = i.indexrelid AND contype IN ('p','u','x')) WHERE c.relname = 'users' AND c.relkind = 'r' AND c.oid = i.indrelid AND i.indexrelid = c2.oid ORDER BY i.indisprimary DESC, c2.relname")
+        assert(idxs[0].rows.len() == 2)
+        assert(expect_text(idxs, 0, 0) == "users_pkey")
+        assert(expect_text(idxs, 0, 2) == "PRIMARY KEY (id)")
+        assert(expect_text(idxs, 1, 0) == "idx_users_email")
+        assert(expect_text(idxs, 1, 2) == "UNIQUE (email)")
+
+        let info_c = must_q(db, mut sess, "SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_name = 'users' ORDER BY ordinal_position")
+        assert(info_c[0].rows.len() == 4)
+        assert(expect_text(info_c, 0, 1) == "integer")
+        assert(expect_text(info_c, 2, 3) == "18")
+
+        // DDL: DROP INDEX, ALTER TABLE DROP/RENAME COLUMN, RENAME TO
+        let _ = must_q(db, mut sess, "DROP INDEX idx_users_email")
+        assert(must_q(db, mut sess, "SELECT indexname FROM pg_indexes WHERE tablename = 'users'")[0].rows.len() == 1)
+        let _ = must_q(db, mut sess, "ALTER TABLE users DROP COLUMN note")
+        let _ = must_q(db, mut sess, "ALTER TABLE users RENAME COLUMN email TO mail")
+        let _ = must_q(db, mut sess, "ALTER TABLE users RENAME TO members")
+        let mem = must_q(db, mut sess, "SELECT id, mail, age FROM members")
+        assert(mem[0].rows.len() == 1)
+        assert(expect_text(mem, 0, 1) == "a@b.c")
+
+        Database.release(move db)
+    }
+}

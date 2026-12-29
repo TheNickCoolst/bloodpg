@@ -48,6 +48,7 @@ pub struct SessionState {
     pub app_name: str = ""
     pub l1_plans: Vec<L1PlanEntry> = []
     pub local_queries: u64 = 0
+    pub gucs: Map<str, str> = Map.new()
 }
 
 pub fn SessionState.new(sync_commit: bool, pid: i32, db_name: str) -> SessionState {
@@ -64,7 +65,127 @@ pub fn SessionState.new(sync_commit: bool, pid: i32, db_name: str) -> SessionSta
         app_name: "",
         l1_plans: [],
         local_queries: 0,
+        gucs: Map.new(),
     }
+}
+
+pub fn guc_default(name: str) -> Option<str> {
+    match name {
+        "server_version" => .Some("17.2")
+        "server_version_num" => .Some("170002")
+        "server_encoding" | "client_encoding" => .Some("UTF8")
+        "standard_conforming_strings" => .Some("on")
+        "integer_datetimes" => .Some("on")
+        "datestyle" => .Some("ISO, MDY")
+        "timezone" => .Some("UTC")
+        "search_path" => .Some("\"$$user\", public")
+        "transaction_isolation" | "default_transaction_isolation" => .Some("read committed")
+        "synchronous_commit" => .Some("on")
+        "wal_level" => .Some("replica")
+        "max_connections" => .Some("1024")
+        "statement_timeout" => .Some("0")
+        "application_name" => .Some("")
+        "block_size" => .Some("8192")
+        "is_superuser" => .Some("on")
+        "lc_collate" | "lc_ctype" => .Some("C.UTF-8")
+        "extra_float_digits" => .Some("1")
+        "intervalstyle" => .Some("postgres")
+        "lock_timeout" => .Some("0")
+        "idle_in_transaction_session_timeout" => .Some("0")
+        _ => .None
+    }
+}
+
+pub fn all_guc_names() -> Vec<str> {
+    [
+        "application_name",
+        "block_size",
+        "client_encoding",
+        "datestyle",
+        "default_transaction_isolation",
+        "extra_float_digits",
+        "idle_in_transaction_session_timeout",
+        "integer_datetimes",
+        "intervalstyle",
+        "is_superuser",
+        "lc_collate",
+        "lc_ctype",
+        "lock_timeout",
+        "max_connections",
+        "search_path",
+        "server_encoding",
+        "server_version",
+        "server_version_num",
+        "standard_conforming_strings",
+        "statement_timeout",
+        "synchronous_commit",
+        "timezone",
+        "transaction_isolation",
+        "wal_level",
+    ]
+}
+
+pub fn SessionState.get_guc(sess: SessionState, name: str) -> Option<str> {
+    let key = to_ascii_lower(name)
+    if key == "synchronous_commit" {
+        return .Some(if sess.sync_commit { "on" } else { "off" })
+    }
+    if key == "application_name" {
+        return .Some(sess.app_name.clone())
+    }
+    if key == "transaction_isolation" {
+        return .Some(match sess.tx.isolation {
+            .ReadCommitted => "read committed"
+            .RepeatableRead => "repeatable read"
+            .Serializable => "serializable"
+        })
+    }
+    if key == "default_transaction_isolation" {
+        return .Some(match sess.isolation {
+            .ReadCommitted => "read committed"
+            .RepeatableRead => "repeatable read"
+            .Serializable => "serializable"
+        })
+    }
+    if sess.gucs.lookup(key) is .Some(v) {
+        return .Some(v)
+    }
+    guc_default(key)
+}
+
+pub fn SessionState.set_guc(mut sess: SessionState, name: str, value: str) {
+    let key = to_ascii_lower(name)
+    let lv = to_ascii_lower(value)
+    if key == "synchronous_commit" {
+        sess.sync_commit = !(lv == "off" || lv == "false" || lv == "0")
+    } else if key == "application_name" {
+        sess.app_name = value.clone()
+    } else if key == "default_transaction_isolation" {
+        if lv.contains("repeatable") { sess.isolation = .RepeatableRead }
+        else if lv.contains("serial") { sess.isolation = .Serializable }
+        else { sess.isolation = .ReadCommitted }
+    } else if key == "transaction_isolation" {
+        if lv.contains("repeatable") { sess.tx.isolation = .RepeatableRead }
+        else if lv.contains("serial") { sess.tx.isolation = .Serializable }
+        else { sess.tx.isolation = .ReadCommitted }
+    } else {
+        sess.gucs.insert(move key, value.clone())
+    }
+}
+
+pub fn SessionState.reset_guc(mut sess: SessionState, name: str) {
+    let key = to_ascii_lower(name)
+    if key == "synchronous_commit" { sess.sync_commit = true }
+    else if key == "application_name" { sess.app_name = "" }
+    else if key == "default_transaction_isolation" { sess.isolation = .ReadCommitted }
+    else if key == "transaction_isolation" { sess.tx.isolation = sess.isolation }
+    else { let _ = sess.gucs.remove(key) }
+}
+
+pub fn SessionState.reset_all_gucs(mut sess: SessionState) {
+    sess.app_name = ""
+    sess.isolation = .ReadCommitted
+    sess.gucs = Map.new()
 }
 
 pub fn flush_local_queries(db: Database, mut sess: SessionState) {
@@ -1190,44 +1311,39 @@ pub fn exec_stmt(
             QueryResult.empty("RELEASE")
         }
         .Set { name, value } => {
-            let lv = to_ascii_lower(value)
-            if name == "synchronous_commit" {
-                sess.sync_commit = !(lv == "off" || lv == "false" || lv == "0")
-            } else if name == "application_name" {
-                sess.app_name = value.clone()
-            } else if name == "default_transaction_isolation" {
-                if lv.contains("repeatable") { sess.isolation = .RepeatableRead }
-                else if lv.contains("serial") { sess.isolation = .Serializable }
-                else { sess.isolation = .ReadCommitted }
-            }
+            sess.set_guc(name, value)
             QueryResult.empty("SET")
         }
         .Show(name) => {
-            let val: str = if name == "synchronous_commit" {
-                if sess.sync_commit { "on" } else { "off" }
-            } else if name == "server_version" {
-                "17.2"
-            } else if name == "server_encoding" || name == "client_encoding" {
-                "UTF8"
-            } else if name == "transaction_isolation" {
-                match sess.tx.isolation {
-                    .ReadCommitted => "read committed"
-                    .RepeatableRead => "repeatable read"
-                    .Serializable => "serializable"
+            let key = to_ascii_lower(name)
+            if key == "all" {
+                let rows: Vec<Vec<Value>> = []
+                for gn in all_guc_names() {
+                    let gv = sess.get_guc(gn) ?? ""
+                    rows.push([.Text(gn.clone()), .Text(gv), .Text("")])
                 }
-            } else if name == "wal_level" {
-                "replica"
-            } else if name == "max_connections" {
-                "1024"
-            } else { "" }
-            QueryResult {
-                cols: [(name.clone(), 25)],
-                rows: [[.Text(val)]],
-                tag: "SHOW",
-                copy_out: std.bytes.Bytes.new(),
+                let n = rows.len()
+                QueryResult {
+                    cols: [("name", 25), ("setting", 25), ("description", 25)],
+                    rows,
+                    tag: "SELECT $n",
+                    copy_out: std.bytes.Bytes.new(),
+                }
+            } else {
+                let val = sess.get_guc(key) ?? ""
+                QueryResult {
+                    cols: [(key, 25)],
+                    rows: [[.Text(val)]],
+                    tag: "SHOW",
+                    copy_out: std.bytes.Bytes.new(),
+                }
             }
         }
-        .Reset(_) => QueryResult.empty("RESET")
+        .Reset(name) => {
+            if ascii_eq_ci(name, "all") { sess.reset_all_gucs() }
+            else { sess.reset_guc(name) }
+            QueryResult.empty("RESET")
+        }
         .CreateTable { name, if_not_exists, is_temp, cols } => {
             let _ = db.create_table(name, cols.view_of(), if_not_exists, is_temp)?
             QueryResult.empty("CREATE TABLE")
@@ -1252,17 +1368,59 @@ pub fn exec_stmt(
             exec_alter_add_pk(db, table, col_name)?
             QueryResult.empty("ALTER TABLE")
         }
+        .AlterDropColumn { table, col_name, if_exists } => {
+            db.drop_column(table, col_name, if_exists)?
+            QueryResult.empty("ALTER TABLE")
+        }
+        .AlterRenameColumn { table, old_name, new_name } => {
+            db.rename_column(table, old_name, new_name)?
+            QueryResult.empty("ALTER TABLE")
+        }
+        .AlterRenameTable { table, new_name } => {
+            db.rename_table(table, new_name)?
+            QueryResult.empty("ALTER TABLE")
+        }
         .CreateIndex { name, if_not_exists, unique, table, col_name, kind } => {
             db.create_index(name, table, col_name, unique, kind, if_not_exists)?
             QueryResult.empty("CREATE INDEX")
         }
         .DropIndex { name, if_exists } => {
-            let _ = name
-            let _ = if_exists
+            db.drop_index(name, if_exists)?
             QueryResult.empty("DROP INDEX")
         }
         .Insert { table, cols, values, on_conflict, returning } => {
             exec_insert(db, mut sess, table, cols, values, on_conflict, returning, params)?
+        }
+        .InsertSelect { table, cols, query, on_conflict, returning } => {
+            let sr = exec_select(db, mut sess, query.view().clone(), params)?
+            exec_insert_values(db, mut sess, table, cols, sr.rows, on_conflict, returning, params)?
+        }
+        .Values(raw_rows) => {
+            let empty_env = RowEnv { col_names: [], col_tables: [], col_oids: [] }
+            let empty_row: [Value] = []
+            let cols: Vec<(str, u32)> = []
+            let rows: Vec<Vec<Value>> = Vec.with_capacity(raw_rows.len())
+            for r_exprs in raw_rows {
+                let rv: Vec<Value> = Vec.with_capacity(r_exprs.len())
+                for e in r_exprs {
+                    rv.push(eval_expr_with_db(db, mut sess, e, empty_row, empty_env, params)?)
+                }
+                if cols.len() == 0 {
+                    for ci in 0..rv.len() {
+                        let oid: u32 = match rv[ci] {
+                            .Bool(_) => 16
+                            .Int(_) => 20
+                            .Float(_) => 701
+                            .Bytes(_) => 17
+                            _ => 25
+                        }
+                        cols.push(("column${ci + 1}", oid))
+                    }
+                }
+                rows.push(move rv)
+            }
+            let n = rows.len()
+            QueryResult { cols, rows, tag: "SELECT $n", copy_out: std.bytes.Bytes.new() }
         }
         .Update { table, sets, where_expr, returning } => {
             exec_update(db, mut sess, table, sets, where_expr, returning, params)?
@@ -1793,6 +1951,93 @@ priv fn exec_alter_add_col(db: Database, table_name: str, col: ColDef) needs { s
     }
     Table.release(move t)
     let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
+}
+
+priv fn exec_insert_values(
+    db: Database,
+    mut sess: SessionState,
+    table_name: str,
+    col_names: Option<Vec<str>>,
+    src_rows: Vec<Vec<Value>>,
+    on_conflict: OnConflict,
+    returning: Vec<SelectItem>,
+    params: [Value],
+) -> QueryResult needs { std.sys.Fs } fails { PgError } {
+    let .Some(t) = db.get_table(table_name) else {
+        fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
+    }
+    let schema = t.schema_copy()
+    let ncols = schema.cols.len()
+    let col_map: Vec<u64> = []
+    if col_names is .Some(names) {
+        for n in names {
+            let .Some(ci) = schema.find_col(n) else {
+                Table.release(move t)
+                fail pg_err_owned("42703", "column \"$n\" of relation \"$table_name\" does not exist")
+            }
+            col_map.push(ci)
+        }
+    } else {
+        for c in 0..ncols { col_map.push(c) }
+    }
+    let inserted: u64 = 0
+    let ret_rows: Vec<Vec<Value>> = []
+    let row_vals: Vec<Value> = Vec.with_capacity(ncols)
+    let res: Result<(), PgError> = try {
+        for srow in src_rows {
+            if srow.len() > col_map.len() {
+                fail pg_err("42601", "INSERT has more expressions than target columns")
+            }
+            row_vals.clear()
+            for c in 0..ncols {
+                if schema.cols[c].is_serial {
+                    row_vals.push(.Int(t.next_serial()))
+                } else {
+                    row_vals.push(schema.cols[c].default_value())
+                }
+            }
+            for i in 0..srow.len() {
+                let ci = col_map[i]
+                let v = srow[i].clone()
+                if schema.cols[ci].is_serial && v is .Int(sv) {
+                    t.bump_serial_if_below(sv)
+                }
+                row_vals[ci] = coerce_value(v, schema.cols[ci].ty)?
+            }
+            let ins_res = try insert_row_into_table(db, mut sess, t, schema, row_vals.view_of())
+            match move ins_res {
+                .Ok(_) => {
+                    inserted += 1
+                    if returning.len() > 0 {
+                        ret_rows.push(eval_returning_row(returning, schema, row_vals.view_of(), params)?)
+                    }
+                }
+                .Err(e) => {
+                    if e.code == "23505" {
+                        match on_conflict {
+                            .DoNothing => ()
+                            .DoUpdate { target_col: _, sets } => {
+                                if schema.pk_col is .Some(pk_c) {
+                                    let _ = upsert_existing_row(db, mut sess, t, schema, pk_c, row_vals[pk_c], sets, params)?
+                                    inserted += 1
+                                    if returning.len() > 0 {
+                                        ret_rows.push(eval_returning_row(returning, schema, row_vals.view_of(), params)?)
+                                    }
+                                }
+                            }
+                            .None => fail e
+                        }
+                    } else {
+                        fail e
+                    }
+                }
+            }
+        }
+    }
+    Table.release(move t)
+    res?
+    let cols = if returning.len() > 0 { build_returning_cols(returning, schema) } else { [] }
+    QueryResult { cols, rows: ret_rows, tag: "INSERT 0 $inserted", copy_out: std.bytes.Bytes.new() }
 }
 
 priv fn exec_insert(
