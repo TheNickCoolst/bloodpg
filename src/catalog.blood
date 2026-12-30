@@ -265,9 +265,8 @@ pub fn Database.get_table_by_id(db: Database, tid: u32) -> Option<Table> {
 pub fn Database.gc_table(db: Database, t: Table, only_worthwhile: bool) {
     let schema = t.schema_copy()
     let safe = db.tx_mgr.safe_ts()
-    let sv = t.shards.view_linear()
-    for si in 0..sv.len() {
-        Shared.with_mutex(sv[si]) { mut sh => if !only_worthwhile || sh.needs_gc() { sh.gc_undo(schema, safe) } }
+    for si in 0..TABLE_SHARDS {
+        t.shard(si) { mut sh => if !only_worthwhile || sh.needs_gc() { sh.gc_undo(schema, safe) } }
     }
 }
 
@@ -370,7 +369,7 @@ pub fn attach_recovered_index(db: Database, move ix: IndexSchema) {
         if ix.primary {
             Shared.with_mutex(t.meta) { mut m => for c in ix.cols { m.schema.cols[c].nullable = false } }
         }
-        register_index(db, t, SecondaryIndex.new(move ix))
+        register_index(db, t, SecondaryIndex.new(move ix, schema))
     }
     Table.release(move t)
 }
@@ -443,9 +442,8 @@ priv fn apply_drop_column_local(db: Database, tid: u32, col_name: str) -> Option
         m.schema.cols = new_cols
         m.schema.pk_col = new_pk
     }
-    let sv = t.shards.view_linear()
-    for si in 0..sv.len() {
-        Shared.with_mutex(sv[si]) { mut sh =>
+    for si in 0..TABLE_SHARDS {
+        t.shard(si) { mut sh =>
             if drop_pk {
                 sh.pk_int.clear()
                 sh.pk_text.clear()
@@ -855,9 +853,14 @@ priv fn Database.create_index_on(
         fail pg_err_owned("42P16", "multiple primary keys for table \"$table_name\" are not allowed")
     }
     let iid = s_atomic_add_u32(db.tx_mgr.next_index_id, 1, .Relaxed)
-    let ix = SecondaryIndex.new(IndexSchema { id: iid, name: name.clone(), table_id: t.id, table_name: schema.name.clone(), cols, unique, kind, primary })
+    let ix = SecondaryIndex.new(IndexSchema { id: iid, name: name.clone(), table_id: t.id, table_name: schema.name.clone(), cols, unique, kind, primary }, schema)
     if primary && table_has_null(t, ix.schema.cols) {
         fail pg_err_owned("23502", "column of relation \"$table_name\" contains null values")
+    }
+    for si in 0..TABLE_SHARDS {
+        let rows: u64 = 0
+        t.shard(si) { mut sh => rows = sh.blocks.len() * BLOCK_SIZE }
+        if rows > INDEX_ROWS { fail pg_err("54000", "too many rows for an index") }
     }
     t.fill_index(mut ix, false)
     if unique && index_has_duplicate(t, ix) {
@@ -878,9 +881,8 @@ priv fn Database.create_index_on(
 
 priv fn table_has_null(t: Table, cols: Vec<u64>) -> bool {
     let found = false
-    let sv = t.shards.view_linear()
-    for si in 0..sv.len() {
-        Shared.with_mutex(sv[si]) { mut sh =>
+    for si in 0..TABLE_SHARDS {
+        t.shard(si) { mut sh =>
             for bi in 0..sh.blocks.len() {
                 for r in 0..sh.blocks[bi].row_count {
                     if (sh.blocks[bi].flags[r] & ROW_DELETED) != 0 { continue }
@@ -892,26 +894,34 @@ priv fn table_has_null(t: Table, cols: Vec<u64>) -> bool {
     found
 }
 
-/// Equal index keys are only candidates (hashes can collide), so compare the actual rows.
+/// Equal index keys are only candidates (different values can share a word), so compare the actual rows.
 priv fn index_has_duplicate(t: Table, ix: SecondaryIndex) -> bool {
-    let run_key: i64 = 0
+    let words = ix.btree.words
+    let run_key: [i64; 4] = [0; 4]
     let run: Vec<Vec<Value>> = []
-    let leaf = ix.btree.first_leaf
-    while leaf != std.u64.MAX {
-        let n = ix.btree.leaves[leaf].keys.len()
-        for i in 0..n {
-            let k = ix.btree.leaves[leaf].keys[i]
-            if run.len() == 0 || k != run_key { run.clear(); run_key = k }
-            let gid = ix.btree.leaves[leaf].vals[i]
+    let leaf: u64 = 0
+    // Built in key order, the leaves follow each other.
+    while leaf < ix.btree.leaves.len() {
+        for i in 0..ix.btree.leaves[leaf].len.to_u64() {
+            let k = ix.btree.leaves[leaf].key(words, i)
+            let same = run.len() > 0
+            for j in 0..words { if k[j] != run_key[j] { same = false } }
+            if !same { run.clear(); run_key = k }
+            let next_same = i + 1 < ix.btree.leaves[leaf].len.to_u64()
+            if next_same { let n = ix.btree.leaves[leaf].key(words, i + 1); for j in 0..words { if n[j] != k[j] { next_same = false } } }
+            // Alone with its key: nothing to compare. The last entry of a leaf may continue in the next one.
+            if !same && !next_same && i + 1 < ix.btree.leaves[leaf].len.to_u64() { continue }
+            let gid = long_row(ix.btree.leaves[leaf].row(words, i))
             let row: Vec<Value> = []
-            Shared.with_mutex(t.shards.view_linear()[global_shard(gid)]) { mut sh =>
+            t.shard(global_shard(gid)) { mut sh =>
                 let lr = global_local(gid)
                 sh.read_row_current(row_block(lr), row_slot(lr), sh.blocks[row_block(lr)].cols.len(), mut row)
             }
+            if ix.has_null(row.view_of()) { continue }
             for other in run { if ix.same_key(row.view_of(), other.view_of()) { return true } }
             run.push(move row)
         }
-        leaf = ix.btree.leaves[leaf].next
+        leaf += 1
     }
     false
 }
@@ -952,13 +962,13 @@ priv fn Database.load_checkpoint(db: Database, raw: [u8]) -> (u64, u32, u32) fai
                     row_buf.push(upgrade_value(decode_value(raw, mut pos)?, schema.cols[ci].ty))
                 }
                 if is_v3 {
-                    Shared.with_mutex(tbl.shards.view_linear()[global_shard(gid) & SHARD_MASK]) { mut sh =>
+                    tbl.shard(global_shard(gid) & SHARD_MASK) { mut sh =>
                         sh.place_row(schema, row_buf.view_of(), global_local(gid), commit_ts)
                     }
                     continue
                 }
                 let shard_idx = choose_insert_shard(schema, row_buf.view_of(), r)
-                Shared.with_mutex(tbl.shards.view_linear()[shard_idx]) { mut sh =>
+                tbl.shard(shard_idx) { mut sh =>
                     let _ = sh.insert_row(schema, row_buf.view_of(), 0, commit_ts)
                 }
             }
@@ -989,8 +999,8 @@ priv fn Database.load_checkpoint(db: Database, raw: [u8]) -> (u64, u32, u32) fai
 /// Append a column to every stored row; serial columns number the existing rows.
 pub fn apply_add_column(t: Table, col: ColDef, fill: Value) {
     Shared.with_mutex(t.meta) { mut m => m.schema.cols.push(col.clone()) }
-    for si in 0..t.shards.view_linear().len() {
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+    for si in 0..TABLE_SHARDS {
+        t.shard(si) { mut sh =>
             for bi in 0..sh.blocks.len() {
                 let rc = sh.blocks[bi].row_count
                 let cb = ColumnBlock.new(col.ty, rc)
@@ -1021,8 +1031,8 @@ priv fn Database.finish_recovery(db: Database) {
     for s in db.list_table_schemas() {
         if db.get_table_by_id(s.id) is .Some(t) {
             let live: u64 = 0
-            for si in 0..t.shards.view_linear().len() {
-                Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+            for si in 0..TABLE_SHARDS {
+                t.shard(si) { mut sh =>
                     sh.rebuild_free_slots()
                     live += sh.live_rows
                 }
@@ -1120,8 +1130,8 @@ pub fn Database.replay_ddl(db: Database, raw: [u8], r: WalRecord, mut max_tid: u
                     let rows: Vec<Vec<Value>> = []
                     let rb: Vec<Value> = []
                     let snap = db.tx_mgr.latest_ts()
-                    for si in 0..t.shards.view_linear().len() {
-                        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+                    for si in 0..TABLE_SHARDS {
+                        t.shard(si) { mut sh =>
                             for bi in 0..sh.blocks.len() {
                                 for r in 0..sh.blocks[bi].row_count {
                                     if sh.is_row_visible(bi, r, 0, snap) {
@@ -1144,7 +1154,7 @@ pub fn Database.replay_ddl(db: Database, raw: [u8], r: WalRecord, mut max_tid: u
                     let seq: u64 = 0
                     for row in rows {
                         let dst = choose_insert_shard(ns, row.view_of(), seq)
-                        Shared.with_mutex(t.shards.view_linear()[dst]) { mut sh =>
+                        t.shard(dst) { mut sh =>
                             let _ = sh.insert_row(ns, row.view_of(), 0, cts)
                         }
                         seq += 1

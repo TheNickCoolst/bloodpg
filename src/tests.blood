@@ -53,28 +53,19 @@ test "index: IntHashIndex insert lookup update remove resize" {
 }
 
 test "index: BPlusTree splits and range scans" {
-    let bt = BPlusTree.new()
+    let bt = BPlusTree.new(1)
     for i in 0..3000 {
-        let k = ((i * 73) % 3000).to_i64()
-        bt.insert(k, k.to_u64() + 1)
+        let k = (i * 73) % 3000
+        bt.insert([k.to_i64(), 0, 0, 0], (k + 1).to_u32())
     }
-    let out: Vec<u64> = []
-    bt.range_scan_ex(0, true, true, 0, true, true, std.u64.MAX, mut out)
-    assert(out.len() == 1 && out[0] == 1)
-    out.clear()
-    bt.range_scan_ex(1500, true, true, 1500, true, true, std.u64.MAX, mut out)
-    assert(out.len() == 1 && out[0] == 1501)
-    out.clear()
-    bt.range_scan_ex(2999, true, true, 2999, true, true, std.u64.MAX, mut out)
-    assert(out.len() == 1 && out[0] == 3000)
-    out.clear()
-    bt.range_scan_ex(3000, true, true, 3000, true, true, std.u64.MAX, mut out)
-    assert(out.len() == 0)
-    out.clear()
-    bt.range_scan_ex(100, true, true, 109, true, true, std.u64.MAX, mut out)
-    assert(out.len() == 10)
-    assert(out[0] == 101)
-    assert(out[9] == 110)
+    for (lo, hi, first, n) in [(0i64, 0i64, 1u64, 1u64), (1500, 1500, 1501, 1), (2999, 2999, 3000, 1), (3000, 3000, 0, 0), (100, 109, 101, 10), (2995, 9000, 2996, 5)] {
+        let out: Vec<u64> = []
+        let _ = bt.scan([lo, 0, 0, 0], 1, [hi, 0, 0, 0], 1, false, std.u64.MAX, mut out)
+        assert(out.len() == n && (n == 0 || (out[0] == first && out[n - 1] == first + n - 1)))
+        out.clear()
+        let _ = bt.scan([lo, 0, 0, 0], 1, [hi, 0, 0, 0], 1, true, std.u64.MAX, mut out)
+        assert(out.len() == n && (n == 0 || (out[0] == first + n - 1 && out[n - 1] == first)))
+    }
 }
 
 test "sql: DDL DML constraints ON CONFLICT RETURNING ALTER COPY" {
@@ -523,6 +514,47 @@ test "wal: torn tail keeps committed history and DDL replays" {
         let dup_after_reopen = try run_q(db4, mut s4, "INSERT INTO good_pk VALUES (10, 'dup', 'bad')")
         assert(dup_after_reopen is .Err(_))
         Database.release(move db4)
+    }
+}
+
+/// The WAL is written into a file already filled with zeros. A power failure can leave a gap in the last
+/// batch: what lies behind it was never confirmed and must not come back, not even much later.
+priv fn wal_gap(dir: str) needs { std.sys.Host, std.tasks.Tasks } fails { PgError, std.sys.IoError } {
+    let path = "$dir/pg_wal.log"
+    let sql = "SELECT count(*), sum(v) FROM g"
+    let db = Database.open(dir, "postgres", true)?
+    let sess = SessionState.new(true, 71, "postgres")
+    let _ = must_q(db, mut sess, "CREATE TABLE g (id int PRIMARY KEY, v int)")
+    let _ = must_q(db, mut sess, "INSERT INTO g VALUES (1, 10)")
+    let short = std.sys.Fs.read(path) ?? []
+    let _ = must_q(db, mut sess, "INSERT INTO g VALUES (2, 20)")
+    let _ = must_q(db, mut sess, "INSERT INTO g VALUES (3, 30)")
+    let full = std.sys.Fs.read(path) ?? []
+    // Written ahead: later records did not make the file longer.
+    assert(full.len() == short.len() && full[full.len() - 1] == 0)
+    Database.release(move db)
+    let end = std.sys.Fs.stat(path)?.len
+    assert(end < full.len())
+    // The records of the second and third row; only the first half of them gets lost.
+    let from: u64 = 0
+    while short[from] == full[from] { from += 1 }
+    let half = from + (end - from) / 2
+    for i in from..half { full[i] = 0 }
+    std.sys.Fs.write(path, full)?
+    let want: [str; 3] = ["1|10", "2|50", "3|90"]
+    for round in 0..3 {
+        let again = Database.open(dir, "postgres", true)?
+        let s2 = SessionState.new(true, 72, "postgres")
+        assert(q_text(again, mut s2, sql) == want[round])
+        // Takes exactly the place of the lost row, right in front of the leftovers.
+        let _ = must_q(again, mut s2, "INSERT INTO g VALUES (${round + 5}, 40)")
+        Database.release(move again)
+    }
+}
+
+test "wal: rows behind a gap in the last batch never come back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        wal_gap("${std.test.TempDir.keep(std.test.TempDir.new()?)}/db")?
     }
 }
 
@@ -1096,7 +1128,7 @@ test "mvcc: a running statement keeps its snapshot while others commit, then old
         let _ = must_q(db, mut wr, "VACUUM")
         if db.get_table("m") is .Some(t) {
             for si in 0..TABLE_SHARDS {
-                Shared.with_mutex(t.shards.view_linear()[si]) { mut sh => assert(sh.undo_log.len() == 0 && sh.dead_rows.len() == 0) }
+                t.shard(si) { mut sh => assert(sh.undo_log.len() == 0 && sh.dead_rows.len() == 0) }
             }
             Table.release(move t)
         }
@@ -1192,6 +1224,10 @@ test "query: joins, grouping, subqueries, set operations and ordering match Post
         assert(q_text(db, mut sess, "SELECT a.x, count(*) FROM a JOIN b ON a.x = b.bid WHERE a.id >= 100000 GROUP BY a.x ORDER BY 1") == "1|1000/2|1000/3|1000/4|1000")
         // More groups than the first hash table has room for, from every thread.
         assert(q_text(db, mut sess, "SELECT count(*), sum(n), sum(s) FROM (SELECT x, count(*) n, sum(id) s FROM g GROUP BY x) q") == "3001|40000|800020000")
+        // Large limits, kept and sorted by many threads.
+        assert(q_text(db, mut sess, "SELECT count(*), sum(id), min(id), max(id) FROM (SELECT id FROM a WHERE id >= 100000 ORDER BY x DESC, id LIMIT 3000) q") == "3000|307501500|100002|104999")
+        assert(q_text(db, mut sess, "SELECT id FROM a WHERE id >= 100000 ORDER BY id LIMIT 2 OFFSET 4000") == "104000/104001")
+        assert(q_text(db, mut sess, "SELECT id FROM a WHERE id >= 100000 ORDER BY t, x, id LIMIT 2 OFFSET 4000") == "104998/100004")
         // Every thread finds more partners than ORDER BY .. LIMIT keeps.
         let _ = must_q(db, mut sess, "CREATE TABLE big (id int PRIMARY KEY, x int)")
         let _ = must_q(db, mut sess, "INSERT INTO big SELECT g, g % 5 FROM generate_series(1, 40000) g")

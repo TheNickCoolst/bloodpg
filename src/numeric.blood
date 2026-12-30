@@ -98,6 +98,9 @@ pub fn Dec.from_i64(v: i64) -> Dec {
 
 const POW10: [i64; 19] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000]
 
+@inline
+pub fn pow10(n: u64) -> i64 { POW10[n] }
+
 /// Mantissa and scale of a plain decimal with at most 18 digits: most numbers need no big arithmetic.
 pub fn small_decimal(s: [u8]) -> Option<(i64, u64)> {
     let i: u64 = if s.len() > 0 && s[0] == '-' { 1 } else { 0 }

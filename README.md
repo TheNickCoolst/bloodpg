@@ -67,9 +67,18 @@ columns, tables outside schema `public`, large objects, and sequences that are s
   before that, so sessions that change the same rows share one `fsync`.
 - Every statement reads one snapshot. Old row versions are released when no session can see them any more.
 - Checkpoints run in the background when the WAL exceeds 128 MB (or the size of the last checkpoint), and at shutdown.
+- The WAL file is filled with zeros a little ahead of the records, so that a commit does not change its size: one disk
+  access instead of three. Recovery and a clean shutdown cut the rest off.
 - If the WAL cannot be written, nothing more is confirmed and the server has to be restarted.
 - `psql -c shutdown` lets running statements finish (up to 3 s) and disconnects idle clients.
 - Data directories of earlier versions are converted at the first checkpoint; older builds cannot read them afterwards.
+
+## Indexes
+
+`CREATE INDEX` and keys over several columns keep their order. They serve equal values in the first columns followed by
+a range, `IN` lists, `IS NULL`, and `ORDER BY … LIMIT` in both directions, also below a join. An entry takes about 8 bytes
+for one column and 12 for two. Texts are ordered by their first four bytes in an index and compared in full afterwards.
+Columns stored in order, such as serial keys, need no index for ranges, `MIN`, `MAX` and `ORDER BY … LIMIT`.
 
 ## Clients
 
@@ -82,7 +91,9 @@ TLS, no password check and no query cancellation: listen on trusted interfaces o
 - DDL takes effect immediately. `DROP TABLE` and `DROP COLUMN` on tables with rows are refused inside a transaction block.
 - Types without native support (enums, arrays, `json`, `time`, `interval`, ...) are stored as text exactly as written.
 - `COPY` supports the text format only.
-- Text sorts by bytes (collation `C`). `WITH RECURSIVE` and window functions are not supported.
+- Text sorts by bytes (collation `C`). `WITH RECURSIVE`, window functions, `UPDATE … FROM` and `ORDER BY` inside an
+  aggregate are not supported.
+- An index can hold up to 67 million rows per shard, about 4 billion rows per table.
 
 ## Test & Check
 
@@ -91,11 +102,12 @@ blood check --all-errors
 blood test --show-output
 ./bench/check.py race ./bloodpg    # readers against writers
 ./bench/check.py crash ./bloodpg   # confirmed commits survive a crash, also during a checkpoint
+./bench/compare.py 5432 5433       # same results as a running PostgreSQL, times side by side
 lean lean/Efficiency.lean          # Lean 4.37, no libraries needed
 ```
 
 [`lean/Efficiency.lean`](lean/Efficiency.lean) holds the cost models behind the tuning constants: threads per query,
-when to flush the WAL, size of the primary key index, fill of ordered indexes, checkpoint distance and grouping. Bounds
+when to flush the WAL and how far to write ahead, layout and size of indexes, reading in order, checkpoint distance and grouping. Bounds
 are proved, predictions are computed from measured inputs. Change a constant there first.
 
 ## Benchmark
