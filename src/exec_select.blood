@@ -1460,6 +1460,7 @@ priv fn select_in_scope(
             } else {
                 if try_exec_fast_agg(db, mut sess, tname, sel, params, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
                 if try_exec_fast_pk_select(db, mut sess, tname, alias.clone() ?? tname, sel, params, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
+                if try_exec_fast_pk_range(db, tname, alias.clone() ?? tname, sel, params, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
             }
         }
     }
@@ -2522,10 +2523,32 @@ priv fn merge_set_op(mut dst: Vec<Vec<Value>>, move src: Vec<Vec<Value>>, op: Se
     }
 }
 
+/// Largest power of two dividing TABLE_SHARDS (64) that is <= `ways`,
+/// capped for wide dense arrays so worker zeroing/merging stays cache-friendly.
+@inline
+priv fn balanced_shard_workers(ways: u64, cap: u64) -> u64 {
+    let lim = if ways < cap { ways } else { cap }
+    if lim >= 32 { 32 }
+    else if lim >= 16 { 16 }
+    else if lim >= 8 { 8 }
+    else if lim >= 4 { 4 }
+    else if lim >= 2 { 2 }
+    else { 1 }
+}
+
+@inline
+priv fn dense_group_count(g: DenseI64Group, idx: u64) -> u64 {
+    match g.mode {
+        .CountOnly32 => g.counts32[idx].to_u64()
+        .CountOnly => g.counts[idx]
+        .SumI32Safe => g.agg_slots32[idx].count.to_u64()
+        .SumChecked => g.agg_slots[idx].count
+    }
+}
+
 @inline
 priv fn build_dense_group_row(g: DenseI64Group, idx: u64, is_null: bool, sel: SelectStmt) -> Vec<Value> {
     let row: Vec<Value> = Vec.with_capacity(sel.items.len())
-    let is_count = g.mode is .CountOnly
     for item in sel.items {
         if item is .Expr { expr, alias: _ } {
             if expr is .Col { .. } {
@@ -2533,10 +2556,15 @@ priv fn build_dense_group_row(g: DenseI64Group, idx: u64, is_null: bool, sel: Se
             }
             if expr is .Call { name, args: _, distinct: _, star_arg: _ } {
                 if name == "count" {
-                    row.push(.Int(if is_count { g.counts[idx].to_i64() } else { g.agg_slots[idx].count.to_i64() }))
+                    row.push(.Int(dense_group_count(g, idx).to_i64()))
                 } else if name == "sum" {
-                    let s = g.agg_slots[idx]
-                    row.push(if s.nonnull == 0 { .Null } else { .Int(s.sum) })
+                    if g.mode is .SumI32Safe {
+                        let s = g.agg_slots32[idx]
+                        row.push(if s.nonnull == 0 { .Null } else { .Int(s.sum) })
+                    } else {
+                        let s = g.agg_slots[idx]
+                        row.push(if s.nonnull == 0 { .Null } else { .Int(s.sum) })
+                    }
                 }
             }
         }
@@ -2556,26 +2584,21 @@ priv fn emit_dense_group_rows(
     let rows: Vec<Vec<Value>> = Vec.with_capacity(if n <= 65_536 { n } else { 64 })
     if n == 0 { return rows }
     let null_at = n - 1
-    let is_count = g.mode is .CountOnly
     if order_by_group && desc {
-        let nc = if is_count { g.counts[null_at] } else { g.agg_slots[null_at].count }
-        if nc > 0 { rows.push(build_dense_group_row(g, null_at, true, sel)) }
+        if dense_group_count(g, null_at) > 0 { rows.push(build_dense_group_row(g, null_at, true, sel)) }
         let i = null_at
         while i > 0 {
             i -= 1
-            let c = if is_count { g.counts[i] } else { g.agg_slots[i].count }
-            if c == 0 { continue }
+            if dense_group_count(g, i) == 0 { continue }
             rows.push(build_dense_group_row(g, i, false, sel))
         }
         return rows
     }
     for i in 0..null_at {
-        let c = if is_count { g.counts[i] } else { g.agg_slots[i].count }
-        if c == 0 { continue }
+        if dense_group_count(g, i) == 0 { continue }
         rows.push(build_dense_group_row(g, i, false, sel))
     }
-    let nc = if is_count { g.counts[null_at] } else { g.agg_slots[null_at].count }
-    if nc > 0 { rows.push(build_dense_group_row(g, null_at, true, sel)) }
+    if dense_group_count(g, null_at) > 0 { rows.push(build_dense_group_row(g, null_at, true, sel)) }
     if !order_by_group && sel.order_by.len() > 0 {
         rows = top_rows(move rows, [SortKey { slot: sort_at, desc, nulls_first: desc }], std.u64.MAX, active_snaps)
     }
@@ -2730,12 +2753,15 @@ priv fn try_exec_fast_group_agg(
     let desc = if sel.order_by.len() > 0 { sel.order_by[0].desc } else { false }
     if use_dense {
         let (lo, hi) = dense_range ?? (0, 0)
-        let i32_safe = group_rows < 2_000_000_000 && match schema.cols[vc].ty { .Int2 | .Int4 => true, _ => false }
-        let mode: DenseSumMode = if !want_sum { .CountOnly } else if i32_safe { .SumI32Safe } else { .SumChecked }
-        let dparts = std.tasks.par_map(numbers(n).view_of()) { k =>
+        let span = i64_span(lo, hi)
+        let fits_u32 = group_rows < 2_000_000_000
+        let i32_safe = fits_u32 && match schema.cols[vc].ty { .Int2 | .Int4 => true, _ => false }
+        let mode: DenseSumMode = if !want_sum { if fits_u32 { .CountOnly32 } else { .CountOnly } } else if i32_safe { .SumI32Safe } else { .SumChecked }
+        let dw = balanced_shard_workers(ways, if span >= 1024 { 16 } else { 32 })
+        let dparts = std.tasks.par_map(numbers(dw).view_of()) { k =>
             let local = DenseI64Group.new(lo, hi, mode)
             let ok = true
-            for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
+            for i in share_start(TABLE_SHARDS, dw, k)..share_start(TABLE_SHARDS, dw, k + 1) {
                 t.shard(i) { mut shard =>
                     if ok && !shard.scan_dense_i64_group_sum(gcol, vc, mode, my_tx, snap_ts, mut local) { ok = false }
                 }
@@ -2857,10 +2883,12 @@ priv fn try_exec_fast_join_count(
     let build = thread_count(build_rows * 40, db.tx_mgr.active_snapshots())
     if use_bitset {
         let (lo, hi) = join_range ?? (0, 0)
-        let bparts = std.tasks.par_map(numbers(build).view_of()) { k =>
+        let bspan = i64_span(lo, hi)
+        let bways = balanced_shard_workers(build, if bspan >= 262_144 { 16 } else { 32 })
+        let bparts = std.tasks.par_map(numbers(bways).view_of()) { k =>
             let local = I64JoinBitset.new(lo, hi)
             let ok = true
-            for i in share_start(TABLE_SHARDS, build, k)..share_start(TABLE_SHARDS, build, k + 1) {
+            for i in share_start(TABLE_SHARDS, bways, k)..share_start(TABLE_SHARDS, bways, k + 1) {
                 rs.shard(i) { mut shard =>
                     if ok && !shard.scan_i64_join_bitset_build(rc, my_tx, snap_ts, mut local) { ok = false }
                 }
@@ -2872,17 +2900,30 @@ priv fn try_exec_fast_join_count(
         if all_ok && bparts.len() > 0 {
             let bs = I64JoinBitset.new(lo, hi)
             for p in bparts { bs.or_with(p.0) }
-            let ways = thread_count(s_atomic_load_u64(ls.row_count, .Relaxed) * 15, db.tx_mgr.active_snapshots())
-            let tiles = pieces(ways, false)
-            let counts = spread(tiles, ways) { k =>
-                let n: u64 = 0
-                for i in share_start(TABLE_SHARDS, tiles, k)..share_start(TABLE_SHARDS, tiles, k + 1) {
-                    ls.shard(i) { mut shard => n += shard.scan_i64_join_bitset_count(lc, bs, my_tx, snap_ts) }
-                }
-                n
-            }
+            let probe_rows = s_atomic_load_u64(ls.row_count, .Relaxed)
+            let ways = thread_count(probe_rows * 15, db.tx_mgr.active_snapshots())
+            let tiles = balanced_shard_workers(ways, 32)
             let total: u64 = 0
-            for n in counts { total += n }
+            if bs.is_full() {
+                let pways = balanced_shard_workers(thread_count(probe_rows * 6, db.tx_mgr.active_snapshots()), 32)
+                let counts = std.tasks.par_map(numbers(pways).view_of()) { k =>
+                    let n: u64 = 0
+                    for i in share_start(TABLE_SHARDS, pways, k)..share_start(TABLE_SHARDS, pways, k + 1) {
+                        ls.shard(i) { mut shard => n += shard.scan_i64_range_count(lc, lo, hi, my_tx, snap_ts) }
+                    }
+                    n
+                }
+                for n in counts { total += n }
+            } else {
+                let counts = std.tasks.par_map(numbers(tiles).view_of()) { k =>
+                    let n: u64 = 0
+                    for i in share_start(TABLE_SHARDS, tiles, k)..share_start(TABLE_SHARDS, tiles, k + 1) {
+                        ls.shard(i) { mut shard => n += shard.scan_i64_join_bitset_count(lc, bs, my_tx, snap_ts) }
+                    }
+                    n
+                }
+                for n in counts { total += n }
+            }
             Table.release(move ls)
             Table.release(move rs)
             let cn = alias.clone() ?? "count"
@@ -3090,12 +3131,15 @@ priv fn try_exec_fast_join_group_agg(
     }
     let desc = if sel.order_by.len() > 0 { sel.order_by[0].desc } else { false }
     if use_dense {
-        let i32_safe = probe_rows < 2_000_000_000 && match pschema.cols[vc].ty { .Int2 | .Int4 => true, _ => false }
-        let mode: DenseSumMode = if !want_sum { .CountOnly } else if i32_safe { .SumI32Safe } else { .SumChecked }
-        let dparts = std.tasks.par_map(numbers(n).view_of()) { k =>
+        let gspan = i64_span(g_lo, g_hi)
+        let fits_u32 = probe_rows < 2_000_000_000
+        let i32_safe = fits_u32 && match pschema.cols[vc].ty { .Int2 | .Int4 => true, _ => false }
+        let mode: DenseSumMode = if !want_sum { if fits_u32 { .CountOnly32 } else { .CountOnly } } else if i32_safe { .SumI32Safe } else { .SumChecked }
+        let dw = balanced_shard_workers(ways, if gspan >= 1024 { 16 } else { 32 })
+        let dparts = std.tasks.par_map(numbers(dw).view_of()) { k =>
             let local = DenseI64Group.new(g_lo, g_hi, mode)
             let ok = true
-            for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
+            for i in share_start(TABLE_SHARDS, dw, k)..share_start(TABLE_SHARDS, dw, k + 1) {
                 probe_t.shard(i) { mut shard =>
                     if ok && !shard.scan_dense_i64_join_group_sum(pcol, vc, mode, map, my_tx, snap_ts, mut local) { ok = false }
                 }
@@ -3379,14 +3423,18 @@ priv fn try_exec_fast_agg(
         }
     }
 
-    let ways = thread_count(s_atomic_load_u64(t.row_count, .Relaxed) * (if filter is .None { 4 } else { 11 }), db.tx_mgr.active_snapshots())
+    let need_sum = val_col.is_some()
+    let need_mm = mm_scan.is_some()
+    let agg_need: AggNeed = if need_sum && need_mm { .SumAndMinMax } else if need_sum { .SumOnly } else if need_mm { .MinMaxOnly } else { .CountOnly }
+    let row_ns: u64 = if agg_need is .CountOnly { 6 } else if filter is .None { 4 } else { 11 }
+    let ways = thread_count(s_atomic_load_u64(t.row_count, .Relaxed) * row_ns, db.tx_mgr.active_snapshots())
     let n = pieces(ways, false)
     let partials = spread(n, ways) { k =>
         let a = I64AggPartial.empty()
         let b = I64AggPartial.empty()
         for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
             t.shard(i) { mut shard =>
-                let r = shard.scan_i64_agg(scan_col, mm_scan, filter, my_tx, snap_ts)
+                let r = shard.scan_i64_agg(scan_col, mm_scan, filter, agg_need, my_tx, snap_ts)
                 a.merge(r.0)
                 b.merge(r.1)
             }
@@ -3497,6 +3545,372 @@ priv fn try_exec_fast_pk_select(
     Table.release(move t)
     let tag = if rows.len() == 1 { "SELECT 1" } else { "SELECT 0" }
     .Some(QueryResult { cols, rows, tag, copy_out: std.bytes.Bytes.new() })
+}
+
+priv fn col_matches_table(table: Option<str>, alias: str, tname: str) -> bool {
+    match table {
+        .None => true
+        .Some(tn) => ascii_eq_ci(tn, alias) || ascii_eq_ci(tn, tname)
+    }
+}
+
+/// Lightweight single-pass zone-map-pruned top-K scan for integer PK range pagination:
+/// `SELECT cols FROM t [WHERE pk {>,>=,<,<=,BETWEEN} const] ORDER BY pk [ASC|DESC] LIMIT K [OFFSET M]`.
+/// Avoids `first_window`, ScanPlan allocation, expression evaluation, and materializing non-winning rows.
+priv fn try_exec_fast_pk_range(
+    db: Database,
+    tname: str,
+    alias: str,
+    sel: SelectStmt,
+    params: [Value],
+    my_tx: u64,
+    snap_ts: u64,
+) -> Option<QueryResult> needs { std.tasks.Tasks } {
+    if sel.order_by.len() != 1 { return .None }
+    let .Some(lim_e) = sel.limit else { return .None }
+    let .Some(lim_i) = eval_const_i64(lim_e, params) else { return .None }
+    if lim_i < 0 { return .None }
+    let off_i: i64 = 0
+    if sel.offset is .Some(off_e) {
+        let .Some(o) = eval_const_i64(off_e, params) else { return .None }
+        if o < 0 { return .None }
+        off_i = o
+    }
+    let lim = lim_i.to_u64()
+    let off = off_i.to_u64()
+    if off > 4096 || lim > 4096 || off + lim > 4096 { return .None }
+    let need = off + lim
+    let oi = sel.order_by[0]
+    if oi.nulls_first.is_some() { return .None }
+    let desc = oi.desc
+    let .Some(t) = db.get_table(tname) else { return .None }
+    let schema = t.schema_copy()
+    let .Some(pk_c) = schema.pk_col else { Table.release(move t); return .None }
+    match schema.cols[pk_c].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move t); return .None } }
+    let pk_name = schema.cols[pk_c].name.clone()
+    let ok_order = match oi.expr {
+        .Col { table, name } => col_matches_table(table, alias, tname) && ascii_eq_ci(name, pk_name)
+        _ => false
+    }
+    if !ok_order { Table.release(move t); return .None }
+
+    let has_lo = false
+    let lo_v: i64 = 0
+    let lo_incl = false
+    let has_hi = false
+    let hi_v: i64 = 0
+    let hi_incl = false
+    if sel.where_expr is .Some(we) {
+        match we {
+            .Between { expr, lo, hi, negated } if !negated => {
+                let .Col { table, name } = expr.view() else { Table.release(move t); return .None }
+                if !col_matches_table(table, alias, tname) || !ascii_eq_ci(name, pk_name) { Table.release(move t); return .None }
+                let .Some(lv) = eval_const_i64(lo.view(), params) else { Table.release(move t); return .None }
+                let .Some(hv) = eval_const_i64(hi.view(), params) else { Table.release(move t); return .None }
+                has_lo = true
+                lo_v = lv
+                lo_incl = true
+                has_hi = true
+                hi_v = hv
+                hi_incl = true
+            }
+            .Bin { op, left, right } => {
+                let .Col { table, name } = left.view() else { Table.release(move t); return .None }
+                if !col_matches_table(table, alias, tname) || !ascii_eq_ci(name, pk_name) { Table.release(move t); return .None }
+                let .Some(v) = eval_const_i64(right.view(), params) else { Table.release(move t); return .None }
+                match op {
+                    .Gt => { has_lo = true; lo_v = v; lo_incl = false }
+                    .Ge => { has_lo = true; lo_v = v; lo_incl = true }
+                    .Lt => { has_hi = true; hi_v = v; hi_incl = false }
+                    .Le => { has_hi = true; hi_v = v; hi_incl = true }
+                    _ => { Table.release(move t); return .None }
+                }
+            }
+            _ => { Table.release(move t); return .None }
+        }
+    }
+
+    let proj_cols: Vec<u64> = []
+    let cols: Vec<(str, u32)> = []
+    for item in sel.items {
+        match item {
+            .Star => {
+                for c in 0..schema.cols.len() {
+                    proj_cols.push(c)
+                    cols.push((schema.cols[c].name.clone(), schema.cols[c].ty.oid()))
+                }
+            }
+            .Expr { expr, alias: al } => {
+                if expr is .Col { table, name } {
+                    if !col_matches_table(table, alias, tname) { Table.release(move t); return .None }
+                    if schema.find_col(name) is .Some(ci) {
+                        proj_cols.push(ci)
+                        cols.push((al.clone() ?? schema.cols[ci].name.clone(), schema.cols[ci].ty.oid()))
+                    } else { Table.release(move t); return .None }
+                } else { Table.release(move t); return .None }
+            }
+            _ => { Table.release(move t); return .None }
+        }
+    }
+    if lim == 0 || (has_lo && has_hi && (lo_v > hi_v || (lo_v == hi_v && (!lo_incl || !hi_incl)))) {
+        Table.release(move t)
+        return .Some(QueryResult { cols, rows: [], tag: "SELECT 0", copy_out: std.bytes.Bytes.new() })
+    }
+
+    // Fast path for bounded integer PK order: probe consecutive PK values directly
+    // via the hash-sharded PK map. Fall back to the parallel zone-map scan if we see
+    // an invisible/replaced PK entry (safe under REPEATABLE READ) or sparse gaps.
+    if (has_lo && !desc) || (has_hi && desc) {
+        let probe_cap = std.num.min(need * 4 + 64, 4096)
+        let asc_probe = has_lo && !desc
+        let start_ok = if asc_probe { lo_incl || lo_v < std.i64.MAX } else { hi_incl || hi_v > std.i64.MIN }
+        if !start_ok {
+            Table.release(move t)
+            return .Some(QueryResult { cols, rows: [], tag: "SELECT 0", copy_out: std.bytes.Bytes.new() })
+        }
+        let cur_k = if asc_probe {
+            if lo_incl { lo_v } else { lo_v + 1 }
+        } else {
+            if hi_incl { hi_v } else { hi_v - 1 }
+        }
+        let found_rows: Vec<Vec<Value>> = Vec.with_capacity(need)
+        let probe_ok = true
+        let finished = false
+        for _ in 0..probe_cap {
+            if asc_probe && has_hi && (cur_k > hi_v || (!hi_incl && cur_k == hi_v)) {
+                finished = true
+                break
+            }
+            if !asc_probe && has_lo && (cur_k < lo_v || (!lo_incl && cur_k == lo_v)) {
+                finished = true
+                break
+            }
+            let si = pk_shard_for_int(cur_k)
+            let hit_row: Option<Vec<Value>> = .None
+            let mvcc_ambig = false
+            t.shard(si) { mut sh =>
+                if pk_lookup_in_shard(sh, .Int(cur_k)) is .Some(lr) {
+                    let bi = row_block(lr)
+                    let sl = row_slot(lr)
+                    if bi >= sh.blocks.len() || sl >= sh.blocks[bi].row_count {
+                        mvcc_ambig = true
+                        return
+                    }
+                    let state = sh.row_state(bi, sl, my_tx, snap_ts)
+                    if state == 1 {
+                        let b = sh.blocks[bi]
+                        let pk_cb = b.cols[pk_c]
+                        if pk_cb.is_null(sl) || pk_cb.get_i64_fast(sl) != cur_k {
+                            mvcc_ambig = true
+                            return
+                        }
+                        let r: Vec<Value> = Vec.with_capacity(proj_cols.len())
+                        for ci in proj_cols { r.push(b.cols[ci].get_value(sl)) }
+                        hit_row = .Some(move r)
+                    } else if state == 2 {
+                        if sh.read_col_mvcc(bi, sl, pk_c, my_tx, snap_ts).as_i64() != .Some(cur_k) {
+                            mvcc_ambig = true
+                            return
+                        }
+                        let r: Vec<Value> = Vec.with_capacity(proj_cols.len())
+                        for ci in proj_cols { r.push(sh.read_col_mvcc(bi, sl, ci, my_tx, snap_ts)) }
+                        hit_row = .Some(move r)
+                    } else {
+                        mvcc_ambig = true
+                    }
+                }
+            }
+            if mvcc_ambig {
+                probe_ok = false
+                break
+            }
+            if hit_row is .Some(r) {
+                found_rows.push(move r)
+                if found_rows.len() == need {
+                    finished = true
+                    break
+                }
+            }
+            if asc_probe {
+                if cur_k == std.i64.MAX { finished = true; break }
+                cur_k += 1
+            } else {
+                if cur_k == std.i64.MIN { finished = true; break }
+                cur_k -= 1
+            }
+        }
+        if probe_ok && finished {
+            Table.release(move t)
+            let m = found_rows.len()
+            if off >= m {
+                return .Some(QueryResult { cols, rows: [], tag: "SELECT 0", copy_out: std.bytes.Bytes.new() })
+            }
+            let rows: Vec<Vec<Value>> = Vec.with_capacity(m - off)
+            for pos in off..m {
+                rows.push(std.mem.replace(mut found_rows[pos], []))
+            }
+            return .Some(QueryResult { cols, rows, tag: "SELECT ${rows.len()}", copy_out: std.bytes.Bytes.new() })
+        }
+    }
+
+    let total_rows = s_atomic_load_u64(t.row_count, .Relaxed)
+    let pw: u64 = if total_rows >= 32_768 {
+        balanced_shard_workers(thread_count(total_rows * 6, db.tx_mgr.active_snapshots()), 32)
+    } else {
+        1
+    }
+    let parts = std.tasks.par_map(numbers(pw).view_of()) { wk =>
+        let top_keys: Vec<i64> = Vec.with_capacity(need)
+        let top_rows_v: Vec<Vec<Value>> = Vec.with_capacity(need)
+        let worst_i: u64 = 0
+        let worst_k: i64 = 0
+        for si in share_start(TABLE_SHARDS, pw, wk)..share_start(TABLE_SHARDS, pw, wk + 1) {
+            t.shard(si) { mut sh =>
+                for bi in 0..sh.blocks.len() {
+                    let b = sh.blocks[bi]
+                    let cb = b.cols[pk_c]
+                    if cb.has_stats && !cb.has_nulls {
+                        if has_lo && (cb.max_i64 < lo_v || (!lo_incl && cb.max_i64 == lo_v)) { continue }
+                        if has_hi && (cb.min_i64 > hi_v || (!hi_incl && cb.min_i64 == hi_v)) { continue }
+                        if top_keys.len() == need {
+                            if !desc && cb.min_i64 > worst_k { continue }
+                            if desc && cb.max_i64 < worst_k { continue }
+                        }
+                    }
+                    if b.is_all_visible(snap_ts) && !cb.has_nulls {
+                        if cb.kind is .I32 {
+                            let xs = cb.i32s.view_of()
+                            for sl in 0..b.row_count {
+                                let k = xs[sl].to_i64()
+                                if has_lo && (k < lo_v || (!lo_incl && k == lo_v)) { continue }
+                                if has_hi && (k > hi_v || (!hi_incl && k == hi_v)) { continue }
+                                if top_keys.len() < need {
+                                    let r: Vec<Value> = Vec.with_capacity(proj_cols.len())
+                                    for ci in proj_cols { r.push(b.cols[ci].get_value(sl)) }
+                                    let idx = top_keys.len()
+                                    top_keys.push(k)
+                                    top_rows_v.push(move r)
+                                    if idx == 0 || (!desc && k > worst_k) || (desc && k < worst_k) {
+                                        worst_i = idx
+                                        worst_k = k
+                                    }
+                                } else if (!desc && k < worst_k) || (desc && k > worst_k) {
+                                    let r: Vec<Value> = Vec.with_capacity(proj_cols.len())
+                                    for ci in proj_cols { r.push(b.cols[ci].get_value(sl)) }
+                                    top_keys[worst_i] = k
+                                    top_rows_v[worst_i] = move r
+                                    worst_i = 0
+                                    worst_k = top_keys[0]
+                                    for j in 1..need {
+                                        let jk = top_keys[j]
+                                        if (!desc && jk > worst_k) || (desc && jk < worst_k) {
+                                            worst_i = j
+                                            worst_k = jk
+                                        }
+                                    }
+                                }
+                            }
+                            continue
+                        }
+                        if cb.kind is .I64 {
+                            let xs = cb.i64s.view_of()
+                            for sl in 0..b.row_count {
+                                let k = xs[sl]
+                                if has_lo && (k < lo_v || (!lo_incl && k == lo_v)) { continue }
+                                if has_hi && (k > hi_v || (!hi_incl && k == hi_v)) { continue }
+                                if top_keys.len() < need {
+                                    let r: Vec<Value> = Vec.with_capacity(proj_cols.len())
+                                    for ci in proj_cols { r.push(b.cols[ci].get_value(sl)) }
+                                    let idx = top_keys.len()
+                                    top_keys.push(k)
+                                    top_rows_v.push(move r)
+                                    if idx == 0 || (!desc && k > worst_k) || (desc && k < worst_k) {
+                                        worst_i = idx
+                                        worst_k = k
+                                    }
+                                } else if (!desc && k < worst_k) || (desc && k > worst_k) {
+                                    let r: Vec<Value> = Vec.with_capacity(proj_cols.len())
+                                    for ci in proj_cols { r.push(b.cols[ci].get_value(sl)) }
+                                    top_keys[worst_i] = k
+                                    top_rows_v[worst_i] = move r
+                                    worst_i = 0
+                                    worst_k = top_keys[0]
+                                    for j in 1..need {
+                                        let jk = top_keys[j]
+                                        if (!desc && jk > worst_k) || (desc && jk < worst_k) {
+                                            worst_i = j
+                                            worst_k = jk
+                                        }
+                                    }
+                                }
+                            }
+                            continue
+                        }
+                    }
+                    for sl in 0..b.row_count {
+                        if !sh.is_row_visible(bi, sl, my_tx, snap_ts) { continue }
+                        let .Some(k) = sh.read_col_mvcc(bi, sl, pk_c, my_tx, snap_ts).as_i64() else { continue }
+                        if has_lo && (k < lo_v || (!lo_incl && k == lo_v)) { continue }
+                        if has_hi && (k > hi_v || (!hi_incl && k == hi_v)) { continue }
+                        if top_keys.len() < need {
+                            let r: Vec<Value> = Vec.with_capacity(proj_cols.len())
+                            for ci in proj_cols { r.push(sh.read_col_mvcc(bi, sl, ci, my_tx, snap_ts)) }
+                            let idx = top_keys.len()
+                            top_keys.push(k)
+                            top_rows_v.push(move r)
+                            if idx == 0 || (!desc && k > worst_k) || (desc && k < worst_k) {
+                                worst_i = idx
+                                worst_k = k
+                            }
+                        } else if (!desc && k < worst_k) || (desc && k > worst_k) {
+                            let r: Vec<Value> = Vec.with_capacity(proj_cols.len())
+                            for ci in proj_cols { r.push(sh.read_col_mvcc(bi, sl, ci, my_tx, snap_ts)) }
+                            top_keys[worst_i] = k
+                            top_rows_v[worst_i] = move r
+                            worst_i = 0
+                            worst_k = top_keys[0]
+                            for j in 1..need {
+                                let jk = top_keys[j]
+                                if (!desc && jk > worst_k) || (desc && jk < worst_k) {
+                                    worst_i = j
+                                    worst_k = jk
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (top_keys, top_rows_v)
+    }
+    Table.release(move t)
+    let top_keys: Vec<i64> = []
+    let top_rows_v: Vec<Vec<Value>> = []
+    for pi in 0..parts.len() {
+        let ks = parts[pi].0
+        for j in 0..ks.len() {
+            top_keys.push(ks[j])
+            top_rows_v.push(std.mem.replace(mut parts[pi].1[j], []))
+        }
+    }
+    let m = top_keys.len()
+    if off >= m {
+        return .Some(QueryResult { cols, rows: [], tag: "SELECT 0", copy_out: std.bytes.Bytes.new() })
+    }
+    let order: Vec<u64> = Vec.with_capacity(m)
+    for i in 0..m { order.push(i) }
+    order.sort_by { a, b =>
+        let ka = top_keys[a]
+        let kb = top_keys[b]
+        if desc { kb.cmp(ka) } else { ka.cmp(kb) }
+    }
+    let end_pos = std.num.min(need, m)
+    let rows: Vec<Vec<Value>> = Vec.with_capacity(end_pos - off)
+    for pos in off..end_pos {
+        let idx = order[pos]
+        rows.push(std.mem.replace(mut top_rows_v[idx], []))
+    }
+    .Some(QueryResult { cols, rows, tag: "SELECT ${rows.len()}", copy_out: std.bytes.Bytes.new() })
 }
 
 /// Replace subqueries that do not depend on the current row by their result, and correlated

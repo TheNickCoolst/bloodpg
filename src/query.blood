@@ -1242,7 +1242,11 @@ pub fn run_scan(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_
     }
     let narrowed = c.cut_int.is_some()
     for t in p.preds { if t.fast is .Ints { .. } { narrowed = true } }
-    let ways = thread_count((if narrowed { rows_ahead(t, p, next, TABLE_SHARDS, c) } else { total }) * cost, p.active)
+    let ways = if p.probe.len() == 0 && p.agg.is_none() && p.preds.len() == 0 && !top && (total <= 16_384 || p.limit <= 16_384) {
+        1
+    } else {
+        thread_count((if narrowed { rows_ahead(t, p, next, TABLE_SHARDS, c) } else { total }) * cost, p.active)
+    }
     let grouped = if p.probe.len() > 0 { p.probe[0].sink.agg is .Some(a) && a.has_groups() } else { p.agg is .Some(a) && a.has_groups() }
     if grouped && ways > 1 {
         let probe = Collected.new()

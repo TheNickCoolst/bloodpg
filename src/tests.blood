@@ -680,6 +680,137 @@ test "fast paths: IS NULL count, indexed equality count, dense ORDER BY, and PK 
     }
 }
 
+test "fast paths wave 4: dense 32b groups, par counting/radix index, full bitset join, pk range, wire encode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let s1 = SessionState.new(false, 12, "postgres")
+        let s2 = SessionState.new(false, 12, "postgres")
+
+        // 1. Dense PK join with bs.is_full() (including probe NULL & out-of-range), then delete 1 PK row to break density.
+        let _ = must_q(db, mut s1, "CREATE TABLE w4_dim (id INT PRIMARY KEY, grp INT)")
+        let _ = must_q(db, mut s1, "CREATE TABLE w4_fact (id INT PRIMARY KEY, did INT, val INT)")
+        let dsql = "INSERT INTO w4_dim VALUES "
+        for i in 1..=64 {
+            if i > 1 { dsql.push(", ") }
+            dsql.push("($i, ${(i % 8).to_i64() - 3})")
+        }
+        let _ = must_q(db, mut s1, dsql)
+        let fsql = "INSERT INTO w4_fact VALUES "
+        for i in 1..=200 {
+            if i > 1 { fsql.push(", ") }
+            let did = if i % 20 == 0 { "NULL" } else if i % 25 == 0 { "999" } else { "${(i % 64) + 1}" }
+            let val = if i % 10 == 0 { "NULL" } else { "${i * 3}" }
+            fsql.push("($i, $did, $val)")
+        }
+        let _ = must_q(db, mut s1, fsql)
+        // Rows with NULL did: 20,40,..,200 (10 rows).
+        // Rows with did=999 (not div by 20): 25,50,75,125,150,175 (6 rows). Matches = 200 - 16 = 184.
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_fact f INNER JOIN w4_dim d ON f.did = d.id"), 0, 0) == 184)
+        // Fused join-group CountOnly32 and SumI32Safe with negative group keys.
+        let jgc = must_q(db, mut s1, "SELECT d.grp, COUNT(*) FROM w4_fact f INNER JOIN w4_dim d ON f.did = d.id GROUP BY d.grp ORDER BY d.grp")
+        assert(jgc[0].rows.len() == 8)
+        let sum_c: i64 = 0
+        for r in jgc[0].rows { sum_c += match r[1] { .Int(x) => x, _ => 0 } }
+        assert(sum_c == 184)
+        let jgs = must_q(db, mut s1, "SELECT d.grp, COUNT(*), SUM(f.val) FROM w4_fact f INNER JOIN w4_dim d ON f.did = d.id GROUP BY d.grp ORDER BY d.grp DESC")
+        assert(jgs[0].rows.len() == 8)
+        assert(expect_int(jgs, 0, 0) == 4)
+        let _ = must_q(db, mut s1, "DELETE FROM w4_dim WHERE id = 10")
+        let after_del = expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_fact f INNER JOIN w4_dim d ON f.did = d.id"), 0, 0)
+        // Rows matching did=10 have i%64 == 9 => 9, 73, 137 (3 rows; none div by 20 or 25). 184 - 3 = 181.
+        assert(after_del == 181)
+
+        // 2. Parallel counting-sort CREATE INDEX (>=2048 rows, span<=65535) with NULLs, negatives, duplicates, and deletes.
+        let _ = must_q(db, mut s1, "CREATE TABLE w4_idx (id INT PRIMARY KEY, k INT, skew INT, wide BIGINT)")
+        let bsql = "INSERT INTO w4_idx VALUES "
+        for i in 0..2600 {
+            if i > 0 { bsql.push(", ") }
+            let k = if i % 13 == 0 { "NULL" } else { "${((i * 17) % 100).to_i64() - 40}" }
+            let sk = if i % 50 == 0 { "NULL" } else if i % 10 == 0 { "7" } else { "1" }
+            let w = if i % 19 == 0 { "NULL" } else if i == 3 { "-9223372036854775808" } else if i == 5 { "9223372036854775807" } else { "${(i.to_i64() - 1300) * 100000}" }
+            bsql.push("($i, $k, $sk, $w)")
+        }
+        let _ = must_q(db, mut s1, bsql)
+        let _ = must_q(db, mut s1, "DELETE FROM w4_idx WHERE id = 17")
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_w4_k ON w4_idx (k)")
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_w4_skew ON w4_idx (skew)")
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_w4_wide ON w4_idx (wide)")
+        let exp_k0 = expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE k >= 0 AND k <= 0"), 0, 0)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE k = 0"), 0, 0) == exp_k0)
+        let exp_sk1 = expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE skew >= 1 AND skew <= 1"), 0, 0)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE skew = 1"), 0, 0) == exp_sk1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE wide = -9223372036854775808"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE wide = 9223372036854775807"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE wide = 0"), 0, 0) == 1)
+        // Verify AggNeed paths with BETWEEN (CountOnly, SumOnly, MinMaxOnly, SumAndMinMax)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE id BETWEEN 100 AND 199"), 0, 0) == 100)
+        let rsum = must_q(db, mut s1, "SELECT COUNT(*), SUM(k) FROM w4_idx WHERE id BETWEEN 100 AND 199")
+        assert(expect_int(rsum, 0, 0) == 100)
+        let rmm = must_q(db, mut s1, "SELECT MIN(k), MAX(k) FROM w4_idx WHERE id BETWEEN 100 AND 199")
+        assert(expect_int(rmm, 0, 0) == -40)
+        assert(expect_int(rmm, 0, 1) == 59)
+
+        // 3. PK range pagination fast path (ASC, DESC, >, >=, <, <=, BETWEEN, OFFSET, LIMIT 0, MVCC DELETE).
+        let p_asc = must_q(db, mut s1, "SELECT id, k FROM w4_idx WHERE id > 2595 ORDER BY id LIMIT 3")
+        assert(p_asc[0].rows.len() == 3)
+        assert(expect_int(p_asc, 0, 0) == 2596)
+        assert(expect_int(p_asc, 1, 0) == 2597)
+        assert(expect_int(p_asc, 2, 0) == 2598)
+        let p_desc = must_q(db, mut s1, "SELECT id FROM w4_idx WHERE id <= 2599 ORDER BY id DESC LIMIT 2 OFFSET 1")
+        assert(p_desc[0].rows.len() == 2)
+        assert(expect_int(p_desc, 0, 0) == 2598)
+        assert(expect_int(p_desc, 1, 0) == 2597)
+        let p_btw = must_q(db, mut s1, "SELECT id FROM w4_idx WHERE id BETWEEN 15 AND 19 ORDER BY id LIMIT 10")
+        // id=17 was deleted so 15, 16, 18, 19
+        assert(p_btw[0].rows.len() == 4)
+        assert(expect_int(p_btw, 2, 0) == 18)
+        let p_zero = must_q(db, mut s1, "SELECT id FROM w4_idx ORDER BY id LIMIT 0")
+        assert(p_zero[0].rows.len() == 0)
+        let p_past = must_q(db, mut s1, "SELECT id FROM w4_idx WHERE id > 2598 ORDER BY id LIMIT 5 OFFSET 5")
+        assert(p_past[0].rows.len() == 0)
+        let _ = must_q(db, mut s2, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+        let _ = must_q(db, mut s2, "SELECT id FROM w4_idx WHERE id > 2596 ORDER BY id LIMIT 3")
+        let _ = must_q(db, mut s1, "DELETE FROM w4_idx WHERE id = 2598")
+        let p_s1 = must_q(db, mut s1, "SELECT id FROM w4_idx WHERE id > 2596 ORDER BY id LIMIT 3")
+        assert(expect_int(p_s1, 0, 0) == 2597)
+        assert(expect_int(p_s1, 1, 0) == 2599)
+        let p_s2 = must_q(db, mut s2, "SELECT id FROM w4_idx WHERE id > 2596 ORDER BY id LIMIT 3")
+        assert(expect_int(p_s2, 1, 0) == 2598)
+        let _ = must_q(db, mut s2, "COMMIT")
+
+        // 4. Direct text wire encoding of ints (0, negative, i64 MIN/MAX, NULL).
+        let out = std.bytes.Bytes.new()
+        let cell = std.bytes.Bytes.new()
+        let row: Vec<Value> = [.Int(0), .Int(-42), .Int(std.i64.MIN), .Int(std.i64.MAX), .Null]
+        let cols: Vec<(str, u32)> = [("a", 20), ("b", 23), ("c", 20), ("d", 20), ("e", 20)]
+        let fmts: Vec<i16> = []
+        encode_data_row(mut out, row.view_of(), cols.view_of(), fmts.view_of(), mut cell)
+        let view = out.view_of()
+        assert(view[0] == 'D')
+        assert(read_u32_be(view, 1).to_u64() == view.len() - 1)
+        assert(read_u16_be(view, 5) == 5)
+        let pos: u64 = 7
+        let got: Vec<str> = []
+        for ci in 0..5 {
+            let l = read_u32_be(view, pos)
+            pos += 4
+            if l == 0xFFFF_FFFF { got.push("<NULL>") }
+            else {
+                got.push(std.text.from_utf8_slice(view[pos..pos + l.to_u64()]) ?? "")
+                pos += l.to_u64()
+            }
+            let _ = ci
+        }
+        assert(got[0] == "0")
+        assert(got[1] == "-42")
+        assert(got[2] == "-9223372036854775808")
+        assert(got[3] == "9223372036854775807")
+        assert(got[4] == "<NULL>")
+
+        Database.release(move db)
+    }
+}
+
 test "plan_cache: typed templates negative minimum and statement boundaries" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = Database.memory("postgres")?
