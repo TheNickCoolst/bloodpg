@@ -750,7 +750,7 @@ test "fast paths wave 4: dense 32b groups, par counting/radix index, full bitset
         assert(expect_int(rmm, 0, 0) == -40)
         assert(expect_int(rmm, 0, 1) == 59)
 
-        // 3. PK range pagination fast path (ASC, DESC, >, >=, <, <=, BETWEEN, OFFSET, LIMIT 0, MVCC DELETE).
+        // 3. PK range pagination (ASC, DESC, >, >=, <, <=, BETWEEN, OFFSET, LIMIT 0, MVCC DELETE).
         let p_asc = must_q(db, mut s1, "SELECT id, k FROM w4_idx WHERE id > 2595 ORDER BY id LIMIT 3")
         assert(p_asc[0].rows.len() == 3)
         assert(expect_int(p_asc, 0, 0) == 2596)
@@ -764,6 +764,12 @@ test "fast paths wave 4: dense 32b groups, par counting/radix index, full bitset
         // id=17 was deleted so 15, 16, 18, 19
         assert(p_btw[0].rows.len() == 4)
         assert(expect_int(p_btw, 2, 0) == 18)
+        // ORDER BY means the output name, not the primary key of the same name.
+        let p_alias = must_q(db, mut s1, "SELECT -id AS id FROM w4_idx WHERE id BETWEEN 15 AND 19 ORDER BY id LIMIT 1")
+        assert(expect_int(p_alias, 0, 0) == -19)
+        let p_alias2 = must_q(db, mut s1, "SELECT k AS id FROM w4_idx WHERE id > 0 ORDER BY id LIMIT 1")
+        let p_mink = must_q(db, mut s1, "SELECT min(k) FROM w4_idx WHERE id > 0")
+        assert(expect_int(p_alias2, 0, 0) == expect_int(p_mink, 0, 0))
         let p_zero = must_q(db, mut s1, "SELECT id FROM w4_idx ORDER BY id LIMIT 0")
         assert(p_zero[0].rows.len() == 0)
         let p_past = must_q(db, mut s1, "SELECT id FROM w4_idx WHERE id > 2598 ORDER BY id LIMIT 5 OFFSET 5")
