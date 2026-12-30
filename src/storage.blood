@@ -414,19 +414,6 @@ pub fn ColumnBlock.push_text_direct(mut cb: ColumnBlock, raw: [u8]) {
     cb.push_text_bytes(raw)
 }
 
-pub fn ColumnBlock.push_f64_direct(mut cb: ColumnBlock, f: f64) {
-    cb.f64s.push(f)
-    cb.update_stats_f64(f)
-}
-
-pub fn ColumnBlock.push_bool_direct(mut cb: ColumnBlock, b: bool) {
-    cb.bools.push(if b { 1 } else { 0 })
-}
-
-pub fn ColumnBlock.push_bytes_direct(mut cb: ColumnBlock, move raw: Vec<u8>) {
-    cb.blobs.push(move raw)
-}
-
 pub fn ColumnBlock.set_value(mut cb: ColumnBlock, slot: u64, v: Value) {
     let is_null = v is .Null
     let was_null = cb.is_null(slot)
@@ -497,28 +484,6 @@ pub fn ColumnBlock.get_i64_fast(cb: ColumnBlock, slot: u64) -> i64 {
     }
 }
 
-@inline
-pub fn ColumnBlock.set_i64_fast(mut cb: ColumnBlock, slot: u64, val: i64) {
-    cb.set_null(slot, false)
-    match cb.kind {
-        .I32 => {
-            let v = val.to_i32()
-            cb.i32s[slot] = v
-            cb.update_stats_i64(v.to_i64())
-        }
-        .I64 => {
-            cb.i64s[slot] = val
-            cb.update_stats_i64(val)
-        }
-        .F64 => {
-            let f = val.to_f64()
-            cb.f64s[slot] = f
-            cb.update_stats_f64(f)
-        }
-        _ => ()
-    }
-}
-
 pub fn ColumnBlock.len(cb: ColumnBlock) -> u64 {
     match cb.kind {
         .I32 => cb.i32s.len()
@@ -557,46 +522,6 @@ pub fn simd_sum_i32(xs: [i32], count: u64) -> i64 {
     }
     while i < count {
         acc += xs[i].to_i64()
-        i += 1
-    }
-    acc
-}
-
-/// SIMD AVX2 sum of f64 column block (zero-null, all-visible fast path).
-pub fn simd_sum_f64(xs: [f64], count: u64) -> f64 {
-    let i: u64 = 0
-    let acc_v = std.simd.f64x4.splat(0.0)
-    while i + 4 <= count {
-        let v = std.simd.f64x4.load_slice(xs, i)
-        acc_v = std.simd.f64x4.add(acc_v, v)
-        i += 4
-    }
-    let acc = std.simd.f64x4.reduce_add(acc_v)
-    while i < count {
-        acc += xs[i]
-        i += 1
-    }
-    acc
-}
-
-/// Tight loop sum of i64 column block (auto-vectorized by LLVM with AVX2).
-@overflow(wrap)
-pub fn fast_sum_i64(xs: [i64], count: u64) -> i64 {
-    let acc0: i64 = 0
-    let acc1: i64 = 0
-    let acc2: i64 = 0
-    let acc3: i64 = 0
-    let i: u64 = 0
-    while i + 4 <= count {
-        acc0 += xs[i]
-        acc1 += xs[i + 1]
-        acc2 += xs[i + 2]
-        acc3 += xs[i + 3]
-        i += 4
-    }
-    let acc = (acc0 + acc1) + (acc2 + acc3)
-    while i < count {
-        acc += xs[i]
         i += 1
     }
     acc
@@ -773,53 +698,6 @@ pub fn I64AggPartial.merge(mut a: I64AggPartial, b: I64AggPartial) {
     else if b.sum > 0 && a.sum > std.i64.MAX - b.sum { a.overflow = true }
     else if b.sum < 0 && a.sum < std.i64.MIN - b.sum { a.overflow = true }
     else { a.sum += b.sum }
-}
-
-@derive(Copy)
-pub struct F64AggPartial {
-    pub rows: u64 = 0
-    pub nonnull: u64 = 0
-    pub sum: f64 = 0.0
-    pub min: f64 = 0.0
-    pub max: f64 = 0.0
-    pub has_value: bool = false
-}
-
-pub fn F64AggPartial.empty() -> F64AggPartial { F64AggPartial {} }
-
-pub fn F64AggPartial.add(mut a: F64AggPartial, v: Option<f64>) {
-    a.rows += 1
-    match v {
-        .None => (),
-        .Some(x) => {
-            a.nonnull += 1
-            a.sum += x
-            if !a.has_value {
-                a.min = x
-                a.max = x
-                a.has_value = true
-            } else {
-                if x < a.min { a.min = x }
-                if x > a.max { a.max = x }
-            }
-        }
-    }
-}
-
-pub fn F64AggPartial.merge(mut a: F64AggPartial, b: F64AggPartial) {
-    a.rows += b.rows
-    a.nonnull += b.nonnull
-    a.sum += b.sum
-    if b.has_value {
-        if !a.has_value {
-            a.min = b.min
-            a.max = b.max
-            a.has_value = true
-        } else {
-            if b.min < a.min { a.min = b.min }
-            if b.max > a.max { a.max = b.max }
-        }
-    }
 }
 
 /// I64 filter operators use 0 `=`, 1 `!=`, 2 `<`, 3 `<=`, 4 `>`, 5 `>=`.
@@ -1461,11 +1339,6 @@ pub fn TableShard.read_row_current(
     for c in 0..ncols { out.push(s.blocks[bi].cols[c].get_value(sl)) }
 }
 
-/// Direct i64 read for all-visible execution paths.
-pub fn TableShard.read_i64_col_direct(s: TableShard, bi: u64, sl: u64, ci: u64) -> Option<i64> {
-    column_i64(s.blocks[bi].cols[ci], sl)
-}
-
 pub fn TableShard.reserve_pk_int(mut s: TableShard, expected: u64) {
     s.pk_int.reserve(expected)
 }
@@ -2006,10 +1879,6 @@ pub fn pk_shard_for_int(key: i64) -> u64 {
 @inline
 pub fn pk_shard_for_text(key: [u8]) -> u64 {
     hash_bytes(key) & SHARD_MASK
-}
-
-pub fn Table.with_shard<R: ?Discard>(t: Table, idx: u64, f: |mut TableShard| -> R from { f } fails E) -> R fails E {
-    Shared.with_mutex(t.shards.view_linear()[idx], f)?
 }
 
 pub fn Table.clear_all(t: Table) {

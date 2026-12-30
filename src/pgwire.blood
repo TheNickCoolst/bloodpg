@@ -430,6 +430,7 @@ pub fn handle_connection(
     let copy_stream: Option<CopyStreamState> = .None
     let copy_failed_err: Option<PgError> = .None
     let in_copy_in = false
+    let copy_buf = std.bytes.Bytes.new()
     let no_params: [Value] = []
     let no_fmts: [i16] = []
     let ignore_until_sync = false
@@ -518,11 +519,20 @@ pub fn handle_connection(
         // Handle COPY FROM STDIN mode messages (streaming line-by-line!)
         if in_copy_in {
             if tag == 'd' {
+                // Clients send one message per row: take all that have arrived in one go.
+                let used: u64 = 0
+                copy_buf.clear()
+                while used + 5 <= rx.len() && rx.view_of()[used] == 'd' {
+                    let n = read_u32_be(rx.view_of(), used + 1).to_u64()
+                    if n < 4 || used + 1 + n > rx.len() { break }
+                    copy_buf.push_bytes(rx.view_range(used + 5, used + 1 + n))
+                    used += 1 + n
+                }
                 if copy_failed_err.is_none() {
                     let prev_cs = std.mem.replace(mut copy_stream, .None)
                     match move prev_cs {
                         .Some(cs) => {
-                            let fr = try cs.feed(db, mut sess, rx.view_range(5, total))
+                            let fr = try cs.feed(db, mut sess, copy_buf.view_of())
                             if fr is .Err(e) {
                                 copy_failed_err = .Some(move e)
                             }
@@ -532,7 +542,7 @@ pub fn handle_connection(
                         .None => ()
                     }
                 }
-                rx.consume(total)
+                rx.consume(used)
                 continue
             } else if tag == 'c' {
                 rx.consume(total)

@@ -80,12 +80,6 @@ priv fn negate_value(v: Value) -> Value fails { PgError } {
     }
 }
 
-/// Evaluate a scalar expression against a TableSchema (used by INSERT/UPDATE/DELETE).
-pub fn eval_expr_simple(e: Expr, row: [Value], schema: TableSchema, params: [Value]) -> Value fails { PgError } {
-    let env = RowEnv.from_schema(schema, schema.name)
-    eval_expr_env(e, row, env, params)?
-}
-
 /// Evaluate an expression whose names are resolved. The common operators are handled here without
 /// copying their operands; everything else goes to eval_expr_env.
 pub fn eval_expr(e: Expr, row: [Value], params: [Value]) -> Value fails { PgError } {
@@ -2768,39 +2762,6 @@ priv fn try_exec_fast_agg(
         let _ = ci
     }
     .Some(QueryResult { cols, rows: [move out_row], tag: "SELECT 1", copy_out: std.bytes.Bytes.new() })
-}
-
-@inline
-priv fn accum_one(
-    kind: u8,
-    cb: ColumnBlock,
-    r: u64,
-    k: u64,
-    mut sums_i: Vec<i64>,
-    mut sums_f: Vec<f64>,
-    mut cnts: Vec<u64>,
-    mut mins_i: Vec<i64>,
-    mut maxs_i: Vec<i64>,
-    mut mins_f: Vec<f64>,
-    mut maxs_f: Vec<f64>,
-) {
-    cnts[k] += 1
-    if kind == 5 { return }
-    match cb.kind {
-        .F64 => {
-            let f = cb.f64s[r]
-            if kind == 1 || kind == 2 { sums_f[k] += f }
-            else if kind == 3 { if f < mins_f[k] { mins_f[k] = f } }
-            else if kind == 4 { if f > maxs_f[k] { maxs_f[k] = f } }
-        }
-        _ => {
-            let v = cb.get_i64_fast(r)
-            if kind == 1 { sums_i[k] += v }
-            else if kind == 2 { sums_f[k] += v.to_f64() }
-            else if kind == 3 { if v < mins_i[k] { mins_i[k] = v } }
-            else if kind == 4 { if v > maxs_i[k] { maxs_i[k] = v } }
-        }
-    }
 }
 
 priv fn try_exec_fast_pk_select(

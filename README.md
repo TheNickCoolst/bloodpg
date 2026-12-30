@@ -61,11 +61,28 @@ views and functions are not active. `to-bloodpg` lists them. PostgreSQL checks a
 `to-bloodpg` refuses databases it cannot hold completely: partitioned or foreign tables, table inheritance, generated
 columns, tables outside schema `public`, large objects, and sequences that are shared or do not count in steps of one.
 
+## Durability and memory
+
+- A commit is confirmed, and becomes visible to others, once its WAL is on disk (`--sync on`). Row locks are released
+  before that, so sessions that change the same rows share one `fsync`.
+- Every statement reads one snapshot. Old row versions are released when no session can see them any more.
+- Checkpoints run in the background when the WAL exceeds 128 MB (or the size of the last checkpoint), and at shutdown.
+- If the WAL cannot be written, nothing more is confirmed and the server has to be restarted.
+- `psql -c shutdown` lets running statements finish (up to 3 s) and disconnects idle clients.
+- Data directories of earlier versions are converted at the first checkpoint; older builds cannot read them afterwards.
+
+## Clients
+
+Simple and extended protocol, prepared statements with text or binary parameters, arrays as parameters, cursors through
+row-limited execution, up to 1000 connections. Tested with `psql`, `pgbench`, node-postgres and postgres.js. There is no
+TLS, no password check and no query cancellation: listen on trusted interfaces only.
+
 ## Differences from PostgreSQL
 
 - DDL takes effect immediately. `DROP TABLE` and `DROP COLUMN` on tables with rows are refused inside a transaction block.
 - Types without native support (enums, arrays, `json`, `time`, `interval`, ...) are stored as text exactly as written.
 - `COPY` supports the text format only.
+- Text sorts by bytes (collation `C`). `WITH RECURSIVE` and window functions are not supported.
 
 ## Test & Check
 

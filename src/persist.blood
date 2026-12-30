@@ -350,7 +350,7 @@ priv fn Database.replay_rows(db: Database, raw: [u8], recs: Vec<WalRecord>, ts: 
                 let p = r.payload_start
                 let id = read_u32_le(raw, mut p)?
                 let key = read_u64_le(raw, mut p)?
-                let si = (if r.op == WAL_INSERT_AT { global_shard(key) } else { key }) & SHARD_MASK
+                let si = (if r.op == WAL_INSERT_AT || r.op == WAL_INSERT_MANY { global_shard(key) } else { key }) & SHARD_MASK
                 if si % n != k { continue }
                 for ti in 0..schemas.len() {
                     if schemas[ti].id != id { continue }
@@ -376,18 +376,21 @@ priv fn Database.replay_rows(db: Database, raw: [u8], recs: Vec<WalRecord>, ts: 
 /// Apply one row change; `rest` is the payload after table id and position.
 priv fn replay_row(mut sh: TableShard, s: TableSchema, op: u8, key: u64, rest: [u8], ts: u64, mut vals: Vec<Value>, mut serial: i64) fails { PgError } {
     let p: u64 = 0
-    if op == WAL_INSERT || op == WAL_INSERT_AT {
+    if op == WAL_INSERT || op == WAL_INSERT_AT || op == WAL_INSERT_MANY {
         let n = read_u32_le(rest, mut p)?.to_u64()
-        vals.clear()
-        for c in 0..n {
-            let v = decode_value(rest, mut p)?
-            if c < s.cols.len() {
-                if op == WAL_INSERT { v = upgrade_value(v, s.cols[c].ty) }
-                if s.cols[c].is_serial && v is .Int(x) && x > serial { serial = x }
+        let rows: u64 = if op == WAL_INSERT_MANY { read_u32_le(rest, mut p)?.to_u64() } else { 1 }
+        for r in 0..rows {
+            vals.clear()
+            for c in 0..n {
+                let v = decode_value(rest, mut p)?
+                if c < s.cols.len() {
+                    if op == WAL_INSERT { v = upgrade_value(v, s.cols[c].ty) }
+                    if s.cols[c].is_serial && v is .Int(x) && x > serial { serial = x }
+                }
+                vals.push(move v)
             }
-            vals.push(move v)
+            if op == WAL_INSERT { let _ = sh.insert_row(s, vals.view_of(), 0, ts) } else { sh.place_row(s, vals.view_of(), global_local(key) + r, ts) }
         }
-        if op == WAL_INSERT { let _ = sh.insert_row(s, vals.view_of(), 0, ts) } else { sh.place_row(s, vals.view_of(), global_local(key), ts) }
         return
     }
     let lr = read_u64_le(rest, mut p)?

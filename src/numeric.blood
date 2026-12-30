@@ -539,8 +539,6 @@ pub fn canonical_numeric(raw: [u8]) -> Option<str> {
     }
 }
 
-priv fn dec_of(s: str) -> Dec { Dec.parse(s) ?? Dec {} }
-
 /// Split a shortest-roundtrip float rendering into (negative, significant digits, exponent of the first digit).
 priv fn float_parts(s: [u8]) -> (bool, Vec<u8>, i64) {
     let neg = false

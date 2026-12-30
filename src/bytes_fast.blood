@@ -49,10 +49,6 @@ pub fn push_i64_fast(mut out: std.bytes.Bytes, x: i64) {
     }
 }
 
-pub fn push_i32_fast(mut out: std.bytes.Bytes, x: i32) {
-    push_i64_fast(mut out, x.to_i64())
-}
-
 pub fn push_hex_lower(mut out: std.bytes.Bytes, data: [u8]) {
     for b in data {
         out.push_byte(HEX_DIGITS[(b >> 4).to_u64()])
@@ -100,11 +96,6 @@ pub fn hash_i64(x: i64) -> u64 {
 @inline
 pub fn hash_bytes(data: [u8]) -> u64 {
     std.hash.xxh64(data, 0x517cc1b727220a95u64)
-}
-
-@inline
-pub fn crc32c(data: [u8]) -> u32 {
-    std.hash.crc32c(data)
 }
 
 /// Fast ASCII case-insensitive equality (zero allocation).

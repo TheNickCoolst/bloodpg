@@ -160,10 +160,6 @@ pub const DATE_INF: i64 = 2147483647
 pub const DATE_NEG_INF: i64 = -2147483648
 const MAX_TS_DAYS: i64 = 106751990
 
-pub fn Value.is_null(v: Value) -> bool {
-    v is .Null
-}
-
 pub fn Value.as_i64(v: Value) -> Option<i64> {
     match v {
         .Int(n) => .Some(n)
@@ -1149,6 +1145,21 @@ pub fn IndexSchema.col_names(ix: IndexSchema, s: TableSchema) -> Vec<str> {
 }
 
 /// Encode a Value into a binary buffer (used by WAL and checkpoint persistence).
+/// Integers take 1, 2, 4 or 8 bytes after the tag.
+@inline
+pub fn encode_int(n: i64, mut out: std.bytes.Bytes) {
+    if n >= -128 && n <= 127 { out.push_byte(10); out.push_byte((n + 128).to_u8()) }
+    else if n >= -32768 && n <= 32767 { out.push_byte(11); out.push_u16_le((n + 32768).to_u16()) }
+    else if n >= -2147483648 && n <= 2147483647 { out.push_byte(12); out.push_u32_le((n + 2147483648).to_u32()) }
+    else { out.push_byte(2); out.push_u64_le(n.to_u64()) }
+}
+
+@inline
+pub fn encode_text(s: [u8], mut out: std.bytes.Bytes) {
+    if s.len() < 256 { out.push_byte(13); out.push_byte(s.len().to_u8()) } else { out.push_byte(4); out.push_u32_le(s.len().to_u32()) }
+    out.push_bytes(s)
+}
+
 pub fn encode_value(v: Value, mut out: std.bytes.Bytes) {
     match v {
         .Null => out.push_byte(0)
@@ -1156,27 +1167,19 @@ pub fn encode_value(v: Value, mut out: std.bytes.Bytes) {
             out.push_byte(1)
             out.push_byte(if b { 1 } else { 0 })
         }
-        .Int(n) => {
-            out.push_byte(2)
-            out.push_u64_le(n.to_u64())
-        }
+        .Int(n) => encode_int(n, mut out)
         .Float(f) => {
             out.push_byte(3)
             out.push_u64_le(f.to_bits())
         }
-        .Text(s) => {
-            out.push_byte(4)
-            out.push_u32_le(s.len().to_u32())
-            out.push_str(s)
-        }
+        .Text(s) => encode_text(s, mut out)
         .Bytes(raw) => {
             out.push_byte(5)
             out.push_u32_le(raw.len().to_u32())
             out.push_bytes(raw.view_of())
         }
         .Num(s) => {
-            out.push_byte(6)
-            out.push_u32_le(s.len().to_u32())
+            if s.len() < 256 { out.push_byte(14); out.push_byte(s.len().to_u8()) } else { out.push_byte(6); out.push_u32_le(s.len().to_u32()) }
             out.push_str(s)
         }
         .Date(d) => { out.push_byte(7); out.push_u64_le(d.to_u64()) }
@@ -1185,12 +1188,23 @@ pub fn encode_value(v: Value, mut out: std.bytes.Bytes) {
     }
 }
 
+priv fn take_bytes(src: [u8], mut pos: u64, n: u64) -> [u8] fails { PgError } {
+    if src.len() < pos || src.len() - pos < n { fail pg_err("XX000", "truncated stored value") }
+    pos += n
+    src[pos - n..pos]
+}
+
 pub fn decode_value(src: [u8], mut pos: u64) -> Value fails { PgError } {
     if pos >= src.len() { fail pg_err("XX000", "truncated WAL value tag") }
     let tag = src[pos]
     pos += 1
     match tag {
         0 => .Null
+        10 => { let b = take_bytes(src, mut pos, 1)?; .Int(b[0].to_i64() - 128) }
+        11 => { let b = take_bytes(src, mut pos, 2)?; .Int((b[0].to_i64() | (b[1].to_i64() << 8)) - 32768) }
+        12 => .Int(read_u32_le(src, mut pos)?.to_i64() - 2147483648)
+        13 => { let n = take_bytes(src, mut pos, 1)?[0].to_u64(); .Text(std.text.from_utf8_slice(take_bytes(src, mut pos, n)?) catch { _ => fail pg_err("XX000", "invalid text in stored value") }) }
+        14 => { let n = take_bytes(src, mut pos, 1)?[0].to_u64(); .Num(std.text.from_utf8_slice(take_bytes(src, mut pos, n)?) catch { _ => fail pg_err("XX000", "invalid number in stored value") }) }
         1 => {
             if pos >= src.len() { fail pg_err("XX000", "truncated WAL bool") }
             let b = src[pos] != 0

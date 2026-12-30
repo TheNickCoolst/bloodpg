@@ -230,10 +230,6 @@ priv fn s_atomic_store_u32(s: Shared<Atomic<u32>>, val: u32, order: std.sync.Ord
     Shared.with(s) { a => a.store(val, order) }
 }
 
-priv fn s_atomic_load_u32(s: Shared<Atomic<u32>>, order: std.sync.Ordering) -> u32 {
-    Shared.with(s) { a => a.load(order) }
-}
-
 /// Find a table by name and return a shared handle (releases catalog lock immediately).
 pub fn Database.get_table(db: Database, name: str) -> Option<Table> {
     // Return directly from the catalog scan. The old temporary Vec caused one heap
@@ -1039,7 +1035,7 @@ priv fn Database.finish_recovery(db: Database) {
 }
 
 /// Repeat one schema change from the WAL.
-pub fn Database.replay_ddl(db: Database, raw: [u8], r: WalRecord, mut max_tid: u32, mut max_iid: u32) fails { PgError } {
+pub fn Database.replay_ddl(db: Database, raw: [u8], r: WalRecord, mut max_tid: u32, mut max_iid: u32) needs { std.tasks.Tasks } fails { PgError } {
     let slice = raw[r.payload_start..r.payload_start + r.payload_len]
     let pos: u64 = 0
         match r.op {
@@ -1114,8 +1110,10 @@ pub fn Database.replay_ddl(db: Database, raw: [u8], r: WalRecord, mut max_tid: u
                     Shared.with_mutex(t.meta) { mut m => m.schema = ns.clone() }
                     match ns.cols[col_idx].ty {
                         .Int2 | .Int4 | .Int8 => {
-                            let (fresh, _, ok) = t.keyed_shards(ns, col_idx)
-                            if ok { t.put_shards(move fresh); Table.release(move t); return }
+                            match move t.keyed_shards(ns, col_idx) {
+                                .Some((fresh, _)) => { t.put_shards(move fresh); Table.release(move t); return }
+                                .None => ()
+                            }
                         }
                         _ => ()
                     }

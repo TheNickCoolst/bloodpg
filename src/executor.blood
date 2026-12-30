@@ -1037,36 +1037,6 @@ pub fn write_pg_cmd_complete_fast(mut out: std.bytes.Bytes, tag: str) {
     out.push_byte(0)
 }
 
-pub fn write_pg_i64_cell(mut out: std.bytes.Bytes, v: i64) {
-    out.push_byte('D')
-    let len_at = out.len()
-    out.push_u32_be(0)
-    out.push_u16_be(1)
-    let clen_at = out.len()
-    out.push_u32_be(0)
-    let vstart = out.len()
-    out.push_i64(v)
-    out.put_u32_be(clen_at, (out.len() - vstart).to_u32())
-    out.put_u32_be(len_at, (out.len() - len_at).to_u32())
-}
-
-pub fn write_pg_text_cell(mut out: std.bytes.Bytes, s: str) {
-    out.push_byte('D')
-    let len_at = out.len()
-    out.push_u32_be(0)
-    out.push_u16_be(1)
-    out.push_u32_be(s.len().to_u32())
-    out.push_str(s)
-    out.put_u32_be(len_at, (out.len() - len_at).to_u32())
-}
-
-pub fn write_pg_null_cell(mut out: std.bytes.Bytes) {
-    out.push_byte('D')
-    out.push_u32_be(10)
-    out.push_u16_be(1)
-    out.push_u32_be(0xffffffff)
-}
-
 priv fn wire_text_formats(formats: [i16]) -> bool {
     for f in formats { if f != 0 { return false } }
     true
@@ -1508,7 +1478,7 @@ priv fn table_has_hash_pk(db: Database, table: str) -> bool {
 }
 
 /// PRIMARY KEY / UNIQUE: a single integer or text primary key uses the key hash, the rest a unique index.
-priv fn add_table_key(db: Database, table: str, k: KeyDef) needs { std.sys.Fs } fails { PgError } {
+priv fn add_table_key(db: Database, table: str, k: KeyDef) needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
     if k.primary && k.cols.len() == 1 && db.get_table(table) is .Some(t) {
         let s = t.schema_copy()
         Table.release(move t)
@@ -2091,56 +2061,54 @@ priv fn column_default(db: Database, mut sess: SessionState, t: Table, c: ColDef
     coerce_col(c.default_value(), c)?
 }
 
-/// The rows of a table spread by a new integer key: (shards, rows, key is unique and never NULL).
-/// Runs with the write gate closed.
-pub fn Table.keyed_shards(t: Table, new_schema: TableSchema, pk_c: u64) -> (Vec<TableShard>, u64, bool) {
-    let estimated_rows: u64 = 0
-    for si in 0..TABLE_SHARDS { Shared.with_mutex(t.shards.view_linear()[si]) { mut sh => estimated_rows += sh.live_rows } }
-    let raw_fresh: Vec<TableShard> = Vec.with_capacity(TABLE_SHARDS)
-    let per_shard = estimated_rows / TABLE_SHARDS + 1
+/// The rows of a table spread by a new integer key; None if the key is not unique or NULL somewhere.
+/// Runs with the write gate closed. Recovery repeats this: the position of each row in its new shard
+/// only depends on the old positions, not on the threads.
+pub fn Table.keyed_shards(t: Table, new_schema: TableSchema, pk_c: u64) -> Option<(Vec<TableShard>, u64)> needs { std.tasks.Tasks } {
+    let rows: u64 = 0
+    let old = t.shards.view_linear()
+    for si in 0..TABLE_SHARDS { Shared.with_mutex(old[si]) { mut sh => rows += sh.live_rows } }
+    let per_shard = rows / TABLE_SHARDS + 1
     let init_cap: u64 = if per_shard > 256 { BLOCK_SIZE } else { 16 }
-    for _ in 0..TABLE_SHARDS {
-        let ns = TableShard.new()
-        ns.reserve_pk_int(per_shard)
-        raw_fresh.push(move ns)
-    }
-    // The rows only move: every snapshot keeps seeing them.
-    let snap = std.u64.MAX - 1
-    let migrate_cts: u64 = 1
-    let old_sv = t.shards.view_linear()
-    let valid_pk = true
-    let count: u64 = 0
-    for si in 0..old_sv.len() {
-        if !valid_pk { break }
-        Shared.with_mutex(old_sv[si]) { mut sh =>
-            for bi in 0..sh.blocks.len() {
-                if !valid_pk { break }
-                let rc = sh.blocks[bi].row_count
-                let all_vis = sh.blocks[bi].is_all_visible(snap)
-                let pk_cb = sh.blocks[bi].cols[pk_c]
-                for r in 0..rc {
-                    if !all_vis && !sh.is_row_visible(bi, r, 0, snap) { continue }
-                    if pk_cb.is_null(r) {
-                        valid_pk = false
-                        break
+    let ways: u64 = if rows < 20_000 { 1 } else { 16 }
+    let ids: Vec<u64> = []
+    for k in 0..ways { ids.push(k) }
+    // Each thread reads all old shards in order and fills its own share of the new ones.
+    let parts = std.tasks.par_map(ids.view_of()) { k =>
+        let fresh: Vec<TableShard> = []
+        for _ in 0..TABLE_SHARDS / ways {
+            let ns = TableShard.new()
+            ns.reserve_pk_int(per_shard)
+            fresh.push(move ns)
+        }
+        let ok = true
+        let count: u64 = 0
+        for si in 0..TABLE_SHARDS {
+            if !ok { break }
+            Shared.with_mutex(old[si]) { mut sh =>
+                for bi in 0..sh.blocks.len() {
+                    // Every snapshot keeps seeing the rows: they only move.
+                    let all_vis = sh.blocks[bi].is_all_visible(std.u64.MAX - 1)
+                    let pk_cb = sh.blocks[bi].cols[pk_c]
+                    for r in 0..sh.blocks[bi].row_count {
+                        let null = pk_cb.is_null(r)
+                        let key = if null { 0 } else { pk_cb.get_i64_fast(r) }
+                        let dst = pk_shard_for_int(key)
+                        if dst % ways != k { continue }
+                        if !all_vis && !sh.is_row_visible(bi, r, 0, std.u64.MAX - 1) { continue }
+                        if null || !sh.copy_row_into_new_int_pk(bi, r, pk_c, key, new_schema, mut fresh[dst / ways], 1, init_cap) { ok = false; return }
+                        count += 1
                     }
-                    let pk_k: i64 = match pk_cb.kind {
-                        .I32 => pk_cb.i32s[r].to_i64()
-                        .I64 => pk_cb.i64s[r]
-                        _ => { valid_pk = false; break }
-                    }
-                    let dst = pk_shard_for_int(pk_k)
-                    let ok = sh.copy_row_into_new_int_pk(bi, r, pk_c, pk_k, new_schema, mut raw_fresh[dst], migrate_cts, init_cap)
-                    if !ok {
-                        valid_pk = false
-                        break
-                    }
-                    count += 1
                 }
             }
         }
+        (fresh, count, ok)
     }
-    (raw_fresh, count, valid_pk)
+    let out: Vec<TableShard> = Vec.with_capacity(TABLE_SHARDS)
+    let total: u64 = 0
+    for k in 0..ways { total += parts[k].1; if !parts[k].2 { return .None } }
+    for si in 0..TABLE_SHARDS { out.push(std.mem.replace(mut parts[si % ways].0[si / ways], TableShard.new())) }
+    .Some((out, total))
 }
 
 pub fn Table.put_shards(t: Table, move fresh: Vec<TableShard>) {
@@ -2160,7 +2128,7 @@ pub fn Table.put_shards(t: Table, move fresh: Vec<TableShard>) {
     }
 }
 
-priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { std.sys.Fs } fails { PgError } {
+priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
     let .Some(t) = db.get_table(table_name) else {
         fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
     }
@@ -2186,11 +2154,14 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
         new_schema.cols[pk_c].is_pk = true
         new_schema.cols[pk_c].is_unique = true
         new_schema.cols[pk_c].nullable = false
-        let (raw_fresh, count, valid_pk) = t.keyed_shards(new_schema, pk_c)
-        if !valid_pk {
+        let moved = t.keyed_shards(new_schema, pk_c)
+        if moved is .None {
             Table.release(move t)
             fail pg_err("23505", "cannot create primary key with null or duplicate values")
         }
+        let raw_fresh: Vec<TableShard> = []
+        let count: u64 = 0
+        match move moved { .Some((fresh, n)) => { raw_fresh = fresh; count = n }, .None => () }
         if !old_schema.is_temp {
             let payload = std.bytes.Bytes.with_capacity(16)
             payload.push_u32_le(t.id)
@@ -2846,15 +2817,9 @@ priv fn parse_copy_field(raw: [u8], c: ColDef) -> Value fails { PgError } {
 }
 
 /// Fast path: append one line directly to the active block and its WAL image.
-priv fn copy_fast_line(line: [u8], schema: TableSchema, delimiter: u8, with_wal: bool, table_id: u32, tx_id: u64, si: u64, bi: u64, mut sh: TableShard, mut wal: std.bytes.Bytes, mut max_serial: i64) fails { PgError } {
+priv fn copy_fast_line(line: [u8], schema: TableSchema, delimiter: u8, with_wal: bool, tx_id: u64, bi: u64, mut sh: TableShard, mut wal: std.bytes.Bytes, mut max_serial: i64) fails { PgError } {
     let wal_start = wal.len()
     let ncols = schema.cols.len()
-    if with_wal {
-        let _ = frame_wal_record(mut wal, tx_id, WAL_INSERT_AT, b"")
-        wal.push_u32_le(table_id)
-        wal.push_u64_le(pack_global_row(si, pack_local_row(bi, sh.blocks[bi].row_count)))
-        wal.push_u32_le(ncols.to_u32())
-    }
     let ci: u64 = 0
     let res: Result<(), PgError> = try {
         let f_start: u64 = 0
@@ -2875,11 +2840,11 @@ priv fn copy_fast_line(line: [u8], schema: TableSchema, delimiter: u8, with_wal:
             } else if (c.ty is .Int4 || c.ty is .Int8) && parse_i64_slice(field) is .Some(n) && (c.ty is .Int8 || (n >= -2147483648 && n <= 2147483647)) {
                 if c.is_serial && n > max_serial { max_serial = n }
                 sh.blocks[bi].cols[ci].push_i64_direct(n)
-                if with_wal { wal.push_byte(2); wal.push_u64_le(n.to_u64()) }
+                if with_wal { encode_int(n, mut wal) }
             } else if c.ty is .Text && (c.sem == SEM_NONE || field.len() == 0) && c.sem != SEM_UUID && c.sem != SEM_JSON && !contains_byte(field, '\\') {
                 std.bytes.validate_utf8(field) catch { _ => fail pg_err("22021", "invalid UTF-8 in COPY") }
                 sh.blocks[bi].cols[ci].push_text_direct(field)
-                if with_wal { wal.push_byte(4); wal.push_u32_le(field.len().to_u32()); wal.push_bytes(field) }
+                if with_wal { encode_text(field, mut wal) }
             } else {
                 let v = parse_copy_field(field, c)?
                 if c.is_serial && v is .Int(n) && n > max_serial { max_serial = n }
@@ -2896,7 +2861,6 @@ priv fn copy_fast_line(line: [u8], schema: TableSchema, delimiter: u8, with_wal:
         wal.truncate(wal_start)
         fail e
     }
-    if with_wal { wal.put_u32_le(wal_start + 21, (wal.len() - wal_start - WAL_HDR_LEN).to_u32()) }
     // Bulk rows need no undo entry: locked, owned by the transaction and without history.
     sh.blocks[bi].push_meta(0, ROW_LOCKED, tx_id, NO_UNDO)
     sh.blocks[bi].dirty_count += 1
@@ -2981,9 +2945,19 @@ priv fn CopyStreamState.consume_lines(mut cs: CopyStreamState, db: Database, mut
                 cs.active_bi = bi
                 cs.active_start_sl = sh.blocks[bi].row_count
             }
+            // One WAL record for all rows of this turn: they are neighbours.
+            let first = sh.blocks[bi].row_count
+            let rec = cs.wal_batch.len()
+            if cs.wal_enabled {
+                let _ = frame_wal_record(mut cs.wal_batch, sess.tx.tx_id, WAL_INSERT_MANY, b"")
+                cs.wal_batch.push_u32_le(cs.table.id)
+                cs.wal_batch.push_u64_le(pack_global_row(si, pack_local_row(bi, first)))
+                cs.wal_batch.push_u32_le(cs.schema.cols.len().to_u32())
+                cs.wal_batch.push_u32_le(0)
+            }
             // Drain all buffered lines that fit while the shard is locked anyway.
             loop {
-                copy_fast_line(buf[at..end], cs.schema, cs.delimiter, cs.wal_enabled, cs.table.id, sess.tx.tx_id, si, bi, mut sh, mut cs.wal_batch, mut cs.max_serial_seen)?
+                copy_fast_line(buf[at..end], cs.schema, cs.delimiter, cs.wal_enabled, sess.tx.tx_id, bi, mut sh, mut cs.wal_batch, mut cs.max_serial_seen)?
                 cs.active_rows += 1
                 cs.count += 1
                 at = next
@@ -2993,6 +2967,10 @@ priv fn CopyStreamState.consume_lines(mut cs: CopyStreamState, db: Database, mut
                 next = n2
                 if buf[at..end] == b"\\." { cs.done = true; at = next; break }
                 if end == at && !cs.allow_empty_line { break }
+            }
+            if cs.wal_enabled {
+                cs.wal_batch.put_u32_le(rec + WAL_HDR_LEN + 16, (sh.blocks[bi].row_count - first).to_u32())
+                cs.wal_batch.put_u32_le(rec + 21, (cs.wal_batch.len() - rec - WAL_HDR_LEN).to_u32())
             }
             full = sh.blocks[bi].row_count >= BLOCK_SIZE
         }
