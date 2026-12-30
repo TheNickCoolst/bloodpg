@@ -441,12 +441,15 @@ pub fn BPlusTree.build(words: u64, n: u64, entry: |u64| -> ([i64; 4], u32) from 
     bt
 }
 
-/// Pack a leaf of `n` sorted 1-word entries whose keys all lie within `[lo, hi]` with `hi - lo <= 0xFFFF_FFFF`.
+/// Pack a leaf of `n` sorted 1-word entries whose keys all lie within `[keys_lo, keys_lo + 0xFFFF_FFFF]`.
+/// Precondition: `n >= 1`, `keys_lo <= first_key <= last_key`, and `word_gap(keys_lo, last_key) <= 0xFFFF_FFFF`.
 @overflow(wrap)
 pub fn pack_leaf_1w_narrow(keys_lo: i64, first_key: i64, last_key: i64, n: u64, move data: Vec<u32>) -> BTreeLeaf {
     let gap = word_gap(first_key, last_key)
     let room = ((0xFFFF_FFFF - gap) / 2).to_i64()
     let base0 = if first_key < std.i64.MIN + room { std.i64.MIN } else { first_key - room }
+    // Keep base0 <= keys_lo so `shift` never wraps negative even if `first_key - keys_lo > room`.
+    if base0 > keys_lo { base0 = keys_lo }
     let shift = (keys_lo.to_u64() - base0.to_u64()).to_u32()
     if shift != 0 {
         let i: u64 = 0

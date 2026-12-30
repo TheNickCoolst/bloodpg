@@ -808,28 +808,6 @@ priv fn dense_i64_agg(cb: ColumnBlock, count: u64, need_minmax: bool) -> I64AggP
 }
 
 
-@overflow(wrap)
-@inline
-priv fn popcount64(x: u64) -> u64 {
-    let v = x - ((x >> 1) & 0x5555_5555_5555_5555u64)
-    let w = (v & 0x3333_3333_3333_3333u64) + ((v >> 2) & 0x3333_3333_3333_3333u64)
-    let z = (w + (w >> 4)) & 0x0f0f_0f0f_0f0f_0f0fu64
-    (z * 0x0101_0101_0101_0101u64) >> 56
-}
-
-@inline
-priv fn msb_index64(x: u64) -> u64 {
-    let r: u64 = 0
-    let v = x
-    if (v >> 32) != 0 { v = v >> 32; r += 32 }
-    if (v >> 16) != 0 { v = v >> 16; r += 16 }
-    if (v >> 8) != 0 { v = v >> 8; r += 8 }
-    if (v >> 4) != 0 { v = v >> 4; r += 4 }
-    if (v >> 2) != 0 { v = v >> 2; r += 2 }
-    if (v >> 1) != 0 { r += 1 }
-    r
-}
-
 /// Aggregate a nullable numeric column directly from typed storage and null bits
 /// without boxing each row in an `Option`. Single-block i32 sums cannot overflow
 /// i64 (`BLOCK_SIZE <= 4096`).
@@ -879,7 +857,7 @@ priv fn nullable_i64_agg(cb: ColumnBlock, count: u64, need_minmax: bool) -> I64A
                         j += 4
                     }
                     sum += s0 + s1 + s2 + s3
-                    nonnull += popcount64(inv)
+                    nonnull += std.u64.popcount(inv)
                 }
             }
             let rem = full_words << 6
@@ -1023,6 +1001,7 @@ pub fn can_skip_range_i64(
     has_hi: bool,
     hi_incl: bool,
 ) -> bool {
+    if has_lo && has_hi && (lo > hi || (lo == hi && (!lo_incl || !hi_incl))) { return true }
     let c = b.cols[col]
     if !c.has_stats { return false }
     if has_lo && (c.max_i64 < lo || (!lo_incl && c.max_i64 == lo)) { return true }
@@ -1096,7 +1075,7 @@ pub fn TableShard.scan_i64_agg(
     let fcol = filter_col(filter)
     let count_only = need is .CountOnly
     let val_minmax = (need is .SumAndMinMax || need is .MinMaxOnly) && match min_max_col { .Some(mc) => mc == val_col, .None => false }
-    let need_sum_val = !(need is .CountOnly)
+    let need_sum_val = need is .SumOnly || need is .SumAndMinMax
     for bi in 0..s.blocks.len() {
         let b = s.blocks[bi]
         let all_visible = b.is_all_visible(snap_ts)
@@ -1122,6 +1101,7 @@ pub fn TableShard.scan_i64_agg(
                         continue
                     }
                     if count_only && lo_incl && hi_incl {
+                        if lo > hi { continue }
                         let fcb = b.cols[col]
                         if !fcb.has_nulls && fcb.kind is .I32 {
                             let xs = fcb.i32s.view_of()
@@ -1193,7 +1173,7 @@ pub fn TableShard.scan_i64_agg(
                 }
                 if !matches { continue }
                 if count_only { va.rows += 1; continue }
-                va.add(column_i64(b.cols[val_col], sl))
+                if need_sum_val { va.add(column_i64(b.cols[val_col], sl)) } else { va.rows += 1 }
                 if min_max_col is .Some(mc) { ma.add(column_i64(b.cols[mc], sl)) }
             }
         } else {
@@ -1620,45 +1600,12 @@ pub fn TableShard.scan_dense_i64_group_sum(
                 continue
             }
             if is_count64 {
-                if gcb.kind is .I32 {
-                    let gs = gcb.i32s.view_of()
-                    if !g_has_nulls {
-                        if g_cov {
-                            for sl in 0..b.row_count { g.counts[i64_span(off, gs[sl].to_i64())] += 1 }
-                        } else {
-                            for sl in 0..b.row_count {
-                                let p = i64_span(off, gs[sl].to_i64())
-                                if p >= lim { return false }
-                                g.counts[p] += 1
-                            }
-                        }
-                    } else {
-                        let gn = gcb.nulls.view_of()
-                        for sl in 0..b.row_count {
-                            if ((gn[sl >> 6] >> (sl & 63)) & 1) != 0 { g.counts[lim] += 1 }
-                            else {
-                                let p = i64_span(off, gs[sl].to_i64())
-                                if p >= lim { return false }
-                                g.counts[p] += 1
-                            }
-                        }
-                    }
-                    continue
-                }
-                if !g_has_nulls {
-                    for sl in 0..b.row_count {
+                for sl in 0..b.row_count {
+                    if g_has_nulls && gcb.is_null(sl) { g.counts[lim] += 1 }
+                    else {
                         let p = i64_span(off, gcb.get_i64_fast(sl))
                         if p >= lim { return false }
                         g.counts[p] += 1
-                    }
-                } else {
-                    for sl in 0..b.row_count {
-                        if gcb.is_null(sl) { g.counts[lim] += 1 }
-                        else {
-                            let p = i64_span(off, gcb.get_i64_fast(sl))
-                            if p >= lim { return false }
-                            g.counts[p] += 1
-                        }
                     }
                 }
                 continue
@@ -2041,6 +1988,7 @@ pub fn I64JoinBitset.is_full(b: I64JoinBitset) -> bool {
 /// Exact count of rows whose integer join key lies in `[lo, hi]` (used when a
 /// PK bitset is proven 100% dense so every key in `[lo, hi]` matches).
 pub fn TableShard.scan_i64_range_count(s: TableShard, key_col: u64, lo: i64, hi: i64, tx_id: u64, snap_ts: u64) -> u64 {
+    if lo > hi { return 0 }
     let span = i64_span(lo, hi)
     let total: u64 = 0
     for bi in 0..s.blocks.len() {
@@ -3581,11 +3529,12 @@ pub fn Table.fill_index_par(t: Table, mut ix: SecondaryIndex, history: bool) nee
                         ix.limit = std.num.max(ix.btree.len * 2, 4096)
                         return
                     }
+                } else if hi >= lo {
+                    if t.fill_tree_radix_par(mut ix, col, lo, hi, total_rows) {
+                        ix.limit = std.num.max(ix.btree.len * 2, 4096)
+                        return
+                    }
                 }
-            }
-            if t.fill_tree_radix_par(mut ix, col) {
-                ix.limit = std.num.max(ix.btree.len * 2, 4096)
-                return
             }
         }
     }
@@ -3868,18 +3817,116 @@ priv fn Table.fill_tree_counting_par(
     true
 }
 
-priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) -> bool needs { std.tasks.Tasks } {
+@inline
+priv fn msb_shift_for_diff(diff_bits: u64) -> u64 {
+    if diff_bits == 0 { return 0 }
+    let msb = 63 - std.u64.leading_zeros(diff_bits)
+    if msb >= 7 { msb - 7 } else { 0 }
+}
+
+@inline
+priv fn radix_bucket_of(w: i64, msb_shift: u64) -> u64 {
+    ((w.to_u64() ^ 0x8000_0000_0000_0000u64) >> msb_shift) & 0xff
+}
+
+/// Recursively parallel-sort a single skewed bucket whose entries span many values.
+priv fn parallel_sort_bucket(mut bvec: Vec<(i64, u32)>, diff_bits: u64, workers: u64, depth: u64) needs { std.tasks.Tasks } {
+    let n = bvec.len()
+    if n < 32_768 || diff_bits == 0 || depth >= 6 || workers <= 1 {
+        radix_sort_i64_u32(mut bvec, diff_bits)
+        return
+    }
+    let msb_shift = msb_shift_for_diff(diff_bits)
+    let w_runs = std.tasks.par_map(numbers(workers).view_of()) { wk =>
+        let subs: Vec<Vec<(i64, u32)>> = Vec.with_capacity(256)
+        for _ in 0..256 { subs.push([]) }
+        let src = bvec.view_of()
+        for i in share_start(n, workers, wk)..share_start(n, workers, wk + 1) {
+            let e = src[i]
+            subs[radix_bucket_of(e.0, msb_shift)].push(e)
+        }
+        subs
+    }
+    // Free `bvec` before building merged sub-buckets so peak memory stays <= 2x.
+    let _ = std.mem.replace(mut bvec, [])
+    let global_hist: Vec<u64> = Vec.filled(256, 0)
+    for wk in 0..workers {
+        for b in 0..256 { global_hist[b] += w_runs[wk][b].len() }
+    }
+    let sorted_chunks = std.tasks.par_map(numbers(workers).view_of()) { pw =>
+        let b_start = share_start(256, workers, pw)
+        let b_end = share_start(256, workers, pw + 1)
+        let out: Vec<(Vec<(i64, u32)>, u64, bool)> = Vec.with_capacity(b_end - b_start)
+        let scratch: Vec<(i64, u32)> = []
+        let counts: Vec<u64> = Vec.filled(256, 0)
+        for b in b_start..b_end {
+            let bn = global_hist[b]
+            if bn == 0 { out.push(([], 0, false)); continue }
+            let sb: Vec<(i64, u32)> = Vec.with_capacity(bn)
+            let first_u: u64 = 0
+            let has_first = false
+            let sub_diff: u64 = 0
+            for wk in 0..workers {
+                let sv = w_runs[wk][b].view_of()
+                for j in 0..sv.len() {
+                    let e = sv[j]
+                    let uk = e.0.to_u64() ^ 0x8000_0000_0000_0000u64
+                    if !has_first { first_u = uk; has_first = true } else { sub_diff = sub_diff | (uk ^ first_u) }
+                    sb.push(e)
+                }
+            }
+            let still_skewed = bn >= 32_768 && bn * 4 >= n && sub_diff != 0 && sub_diff != diff_bits
+            if !still_skewed && bn >= 2 && sub_diff != 0 {
+                if bn < 64 { sb.sort() }
+                else {
+                    if scratch.len() < bn { scratch = Vec.filled(bn, (0, 0)) }
+                    radix_sort_i64_u32_buf(mut sb, mut scratch, mut counts, sub_diff)
+                }
+            }
+            out.push((move sb, sub_diff, still_skewed))
+        }
+        out
+    }
+    let _ = std.mem.replace(mut w_runs, [])
+    let merged: Vec<(i64, u32)> = Vec.with_capacity(n)
+    for ci in 0..sorted_chunks.len() {
+        for bj in 0..sorted_chunks[ci].len() {
+            let sub = std.mem.replace(mut sorted_chunks[ci][bj].0, [])
+            if sorted_chunks[ci][bj].2 {
+                parallel_sort_bucket(mut sub, sorted_chunks[ci][bj].1, workers, depth + 1)
+            }
+            merged.append_move(move sub)
+        }
+    }
+    bvec = move merged
+}
+
+/// Parallel 1-pass 256-bucket MSB radix index build for single-column integer keys.
+/// Uses block-stats `[lo, hi]` to scatter directly into per-worker buckets (no full-table
+/// intermediate copy), drops Stage-1 buffers before leaf packing, and recursively splits
+/// any skewed bucket holding >= 25% of rows.
+priv fn Table.fill_tree_radix_par(
+    t: Table,
+    mut ix: SecondaryIndex,
+    col: u64,
+    lo: i64,
+    hi: i64,
+    total_rows: u64,
+) -> bool needs { std.tasks.Tasks } {
     let width = std.tasks.Tasks.width()
-    let workers: u64 = if width >= 16 { 16 } else if width >= 8 { 8 } else if width >= 4 { 4 } else { 1 }
+    let max_w: u64 = if total_rows < 16_384 { 4 } else if total_rows < 65_536 { 8 } else { 16 }
+    let workers: u64 = if width >= 16 && max_w >= 16 { 16 } else if width >= 8 && max_w >= 8 { 8 } else if width >= 4 && max_w >= 4 { 4 } else { 1 }
     if workers <= 1 { return false }
-    let parts = std.tasks.par_map(numbers(workers).view_of()) { wk =>
-        let found: Vec<(i64, u32)> = []
+    let top_diff = (lo.to_u64() ^ 0x8000_0000_0000_0000u64) ^ (hi.to_u64() ^ 0x8000_0000_0000_0000u64)
+    let msb_shift = msb_shift_for_diff(top_diff)
+    let w_runs = std.tasks.par_map(numbers(workers).view_of()) { wk =>
+        let subs: Vec<Vec<(i64, u32)>> = Vec.with_capacity(256)
+        for _ in 0..256 { subs.push([]) }
         let null_ids: Vec<u32> = []
-        let first_u: u64 = 0
-        let has_first = false
-        let diff_bits: u64 = 0
+        let ok = true
         for si in share_start(TABLE_SHARDS, workers, wk)..share_start(TABLE_SHARDS, workers, wk + 1) {
             t.shard(si) { mut sh =>
+                if !ok { return }
                 for bi in 0..sh.blocks.len() {
                     let b = sh.blocks[bi]
                     let cb = b.cols[col]
@@ -3891,9 +3938,8 @@ priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) ->
                                 let f = b.flags[r]
                                 if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
                                 let w = xs[r].to_i64()
-                                let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
-                                if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
-                                found.push((w, short_row(pack_global_row(si, pack_local_row(bi, r)))))
+                                if w < lo || w > hi { ok = false; return }
+                                subs[radix_bucket_of(w, msb_shift)].push((w, short_row(pack_global_row(si, pack_local_row(bi, r)))))
                             }
                         } else {
                             let nulls = cb.nulls.view_of()
@@ -3905,9 +3951,8 @@ priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) ->
                                     null_ids.push(id)
                                 } else {
                                     let w = xs[r].to_i64()
-                                    let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
-                                    if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
-                                    found.push((w, id))
+                                    if w < lo || w > hi { ok = false; return }
+                                    subs[radix_bucket_of(w, msb_shift)].push((w, id))
                                 }
                             }
                         }
@@ -3921,9 +3966,8 @@ priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) ->
                                 if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
                                 let v = xs[r]
                                 let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
-                                let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
-                                if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
-                                found.push((w, short_row(pack_global_row(si, pack_local_row(bi, r)))))
+                                if w < lo || w > hi { ok = false; return }
+                                subs[radix_bucket_of(w, msb_shift)].push((w, short_row(pack_global_row(si, pack_local_row(bi, r)))))
                             }
                         } else {
                             let nulls = cb.nulls.view_of()
@@ -3936,9 +3980,8 @@ priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) ->
                                 } else {
                                     let v = xs[r]
                                     let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
-                                    let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
-                                    if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
-                                    found.push((w, id))
+                                    if w < lo || w > hi { ok = false; return }
+                                    subs[radix_bucket_of(w, msb_shift)].push((w, id))
                                 }
                             }
                         }
@@ -3953,28 +3996,25 @@ priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) ->
                         } else {
                             let v = cb.get_i64_fast(r)
                             let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
-                            let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
-                            if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
-                            found.push((w, id))
+                            if w < lo || w > hi { ok = false; return }
+                            subs[radix_bucket_of(w, msb_shift)].push((w, id))
                         }
                     }
                 }
             }
         }
-        (found, null_ids, first_u, has_first, diff_bits)
+        (subs, null_ids, ok)
     }
     let total_nn: u64 = 0
     let total_null: u64 = 0
-    let global_first: u64 = 0
-    let has_global = false
-    let diff_bits: u64 = 0
-    for p in parts {
-        total_nn += p.0.len()
-        total_null += p.1.len()
-        if p.3 {
-            if !has_global { global_first = p.2; has_global = true }
-            else { diff_bits = diff_bits | (p.2 ^ global_first) }
-            diff_bits = diff_bits | p.4
+    let global_hist: Vec<u64> = Vec.filled(256, 0)
+    for wk in 0..workers {
+        if !w_runs[wk].2 { return false }
+        total_null += w_runs[wk].1.len()
+        for b in 0..256 {
+            let c = w_runs[wk].0[b].len()
+            global_hist[b] += c
+            total_nn += c
         }
     }
     let total_len = total_nn + total_null
@@ -3982,67 +4022,30 @@ priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) ->
         ix.btree = BPlusTree.new(1)
         return true
     }
-    // Partition non-null entries in parallel into 256 order-preserving buckets
-    // using the top 8 differing bits, sort each bucket in L2 cache reusing one
-    // scratch buffer per worker, and pack B+Tree leaves directly from the buckets.
-    let msb: u64 = if diff_bits == 0 { 0 } else { msb_index64(diff_bits) }
-    let msb_shift: u64 = if msb >= 7 { msb - 7 } else { 0 }
-    let bucket_runs = std.tasks.par_map(numbers(workers).view_of()) { wk =>
-        let raw = parts[wk].0.view_of()
-        let rn = raw.len()
-        let hist: Vec<u32> = Vec.filled(256, 0)
-        for i in 0..rn {
-            let uk = raw[i].0.to_u64() ^ 0x8000_0000_0000_0000u64
-            hist[(uk >> msb_shift) & 0xff] += 1
-        }
-        let offs: Vec<u32> = Vec.filled(256, 0)
-        let acc: u32 = 0
-        for b in 0..256 {
-            offs[b] = acc
-            acc += hist[b]
-        }
-        let cur = offs.clone()
-        let scattered: Vec<(i64, u32)> = Vec.filled(rn, (0, 0))
-        for i in 0..rn {
-            let e = raw[i]
-            let uk = e.0.to_u64() ^ 0x8000_0000_0000_0000u64
-            let bk = (uk >> msb_shift) & 0xff
-            let pos = cur[bk].to_u64()
-            scattered[pos] = e
-            cur[bk] = cur[bk] + 1
-        }
-        (offs, hist, scattered)
-    }
-    let global_hist: Vec<u64> = Vec.filled(256, 0)
-    for wk in 0..workers {
-        for b in 0..256 { global_hist[b] += bucket_runs[wk].1[b].to_u64() }
-    }
     let sort_chunks = std.tasks.par_map(numbers(workers).view_of()) { pw =>
         let b_start = share_start(256, workers, pw)
         let b_end = share_start(256, workers, pw + 1)
-        let out: Vec<Vec<(i64, u32)>> = Vec.with_capacity(b_end - b_start)
+        let out: Vec<(Vec<(i64, u32)>, u64, bool)> = Vec.with_capacity(b_end - b_start)
         let scratch: Vec<(i64, u32)> = []
         let counts: Vec<u64> = Vec.filled(256, 0)
         for b in b_start..b_end {
             let bn = global_hist[b]
-            if bn == 0 { out.push([]); continue }
+            if bn == 0 { out.push(([], 0, false)); continue }
             let bvec: Vec<(i64, u32)> = Vec.with_capacity(bn)
             let b_first: u64 = 0
             let b_has = false
             let b_diff: u64 = 0
             for wk in 0..workers {
-                let cnt = bucket_runs[wk].1[b].to_u64()
-                if cnt == 0 { continue }
-                let st = bucket_runs[wk].0[b].to_u64()
-                let src_v = bucket_runs[wk].2.view_of()
-                for j in 0..cnt {
-                    let e = src_v[st + j]
+                let src_v = w_runs[wk].0[b].view_of()
+                for j in 0..src_v.len() {
+                    let e = src_v[j]
                     let uk = e.0.to_u64() ^ 0x8000_0000_0000_0000u64
                     if !b_has { b_first = uk; b_has = true } else { b_diff = b_diff | (uk ^ b_first) }
                     bvec.push(e)
                 }
             }
-            if bn >= 2 && b_diff != 0 {
+            let skewed = bn >= 32_768 && bn * 4 >= total_nn && b_diff != 0
+            if !skewed && bn >= 2 && b_diff != 0 {
                 if bn < 64 {
                     bvec.sort()
                 } else {
@@ -4050,20 +4053,28 @@ priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) ->
                     radix_sort_i64_u32_buf(mut bvec, mut scratch, mut counts, b_diff)
                 }
             }
-            out.push(move bvec)
+            out.push((move bvec, b_diff, skewed))
         }
         out
     }
+    let null_runs: Vec<Vec<u32>> = Vec.with_capacity(workers)
+    for wk in 0..workers { null_runs.push(std.mem.replace(mut w_runs[wk].1, [])) }
+    // Drop Stage-1 scatter buffers before splitting skewed buckets or packing leaves.
+    let _ = std.mem.replace(mut w_runs, [])
     let buckets: Vec<Vec<(i64, u32)>> = Vec.with_capacity(256)
     for ci in 0..sort_chunks.len() {
         for bj in 0..sort_chunks[ci].len() {
-            buckets.push(std.mem.replace(mut sort_chunks[ci][bj], []))
+            let bvec = std.mem.replace(mut sort_chunks[ci][bj].0, [])
+            if sort_chunks[ci][bj].2 {
+                parallel_sort_bucket(mut bvec, sort_chunks[ci][bj].1, workers, 1)
+            }
+            buckets.push(move bvec)
         }
     }
     let b_prefix: Vec<u64> = Vec.filled(257, 0)
     for b in 0..256 { b_prefix[b + 1] = b_prefix[b] + buckets[b].len() }
     let null_prefix: Vec<u64> = Vec.filled(workers + 1, 0)
-    for wk in 0..workers { null_prefix[wk + 1] = null_prefix[wk] + parts[wk].1.len() }
+    for wk in 0..workers { null_prefix[wk + 1] = null_prefix[wk] + null_runs[wk].len() }
     let total_leaves = (total_len + LEAF_CAP - 1) / LEAF_CAP
     let p_workers = std.num.min(workers, total_leaves)
     let leaf_chunks = std.tasks.par_map(numbers(p_workers).view_of()) { pw =>
@@ -4071,7 +4082,6 @@ priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) ->
         let l_end = share_start(total_leaves, p_workers, pw + 1)
         let out: Vec<BTreeLeaf> = Vec.with_capacity(l_end - l_start)
         let gpos = l_start * LEAF_CAP
-        // Binary-search starting bucket for non-null entries and starting worker for NULLs.
         let cur_b: u64 = 0
         let cur_off: u64 = 0
         if gpos < total_nn {
@@ -4103,7 +4113,6 @@ priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) ->
             let e_start = li * LEAF_CAP
             let e_end = std.num.min(e_start + LEAF_CAP, total_len)
             let cnt = e_end - e_start
-            // Fast path: entire leaf lives inside one contiguous sorted bucket.
             if cur_b < 256 {
                 let bv = buckets[cur_b].view_of()
                 if cur_off + cnt <= bv.len() {
@@ -4130,11 +4139,11 @@ priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) ->
                 left -= take
             }
             while left > 0 {
-                while null_w < workers && null_off >= parts[null_w].1.len() {
+                while null_w < workers && null_off >= null_runs[null_w].len() {
                     null_w += 1
                     null_off = 0
                 }
-                let nids_v = parts[null_w].1.view_of()
+                let nids_v = null_runs[null_w].view_of()
                 let avail = nids_v.len() - null_off
                 let take = if avail < left { avail } else { left }
                 for j in 0..take { pairs.push((NULL_WORD, nids_v[null_off + j])) }
