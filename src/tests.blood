@@ -680,7 +680,7 @@ test "fast paths: IS NULL count, indexed equality count, dense ORDER BY, and PK 
     }
 }
 
-test "fast paths wave 4: dense 32b groups, par counting/radix index, full bitset join, pk range, wire encode" {
+test "fast paths wave 4: dense 32b groups, par counting/radix index, full bitset join, wire encode" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = Database.memory("postgres")?
         let s1 = SessionState.new(false, 12, "postgres")
@@ -742,15 +742,42 @@ test "fast paths wave 4: dense 32b groups, par counting/radix index, full bitset
         assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE wide = -9223372036854775808"), 0, 0) == 1)
         assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE wide = 9223372036854775807"), 0, 0) == 1)
         assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE wide = 0"), 0, 0) == 1)
-        // Verify AggNeed paths with BETWEEN (CountOnly, SumOnly, MinMaxOnly, SumAndMinMax)
+        // Verify AggNeed paths with BETWEEN (CountOnly, SumOnly, MinMaxOnly, COUNT(col)+MIN/MAX, empty lo > hi)
         assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE id BETWEEN 100 AND 199"), 0, 0) == 100)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE id BETWEEN 199 AND 100"), 0, 0) == 0)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE wide BETWEEN 100 AND -100"), 0, 0) == 0)
         let rsum = must_q(db, mut s1, "SELECT COUNT(*), SUM(k) FROM w4_idx WHERE id BETWEEN 100 AND 199")
         assert(expect_int(rsum, 0, 0) == 100)
         let rmm = must_q(db, mut s1, "SELECT MIN(k), MAX(k) FROM w4_idx WHERE id BETWEEN 100 AND 199")
         assert(expect_int(rmm, 0, 0) == -40)
         assert(expect_int(rmm, 0, 1) == 59)
+        let rcmm = must_q(db, mut s1, "SELECT COUNT(k), MIN(k), MAX(k) FROM w4_idx WHERE id BETWEEN 100 AND 199")
+        let exp_ck = expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_idx WHERE id >= 100 AND id <= 199 AND k IS NOT NULL"), 0, 0)
+        assert(expect_int(rcmm, 0, 0) == exp_ck)
+        assert(expect_int(rcmm, 0, 1) == -40)
+        assert(expect_int(rcmm, 0, 2) == 59)
 
-        // 3. PK range pagination (ASC, DESC, >, >=, <, <=, BETWEEN, OFFSET, LIMIT 0, MVCC DELETE).
+        // 2b. Skewed multi-scale parallel radix CREATE INDEX, single-value, all-NULL, and unique-duplicate rejection.
+        let _ = must_q(db, mut s1, "CREATE TABLE w4_skew (id INT PRIMARY KEY, v BIGINT, c INT, n INT)")
+        let ssql = "INSERT INTO w4_skew VALUES "
+        for i in 0..2500 {
+            if i > 0 { ssql.push(", ") }
+            let v = if i == 1 { "-9223372036854775808" } else if i == 2 { "1099511627776" } else if i == 3 { "9223372036854775807" } else if i % 29 == 0 { "NULL" } else { "${i * 100}" }
+            ssql.push("($i, $v, 42, NULL)")
+        }
+        let _ = must_q(db, mut s1, ssql)
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_w4_skew_v ON w4_skew (v)")
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_w4_skew_c ON w4_skew (c)")
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_w4_skew_n ON w4_skew (n)")
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_skew WHERE v = -9223372036854775808"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_skew WHERE v = 1099511627776"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_skew WHERE v = 9223372036854775807"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_skew WHERE v = 10000"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_skew WHERE c = 42"), 0, 0) == 2500)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM w4_skew WHERE n IS NULL"), 0, 0) == 2500)
+        assert(q_text(db, mut s1, "CREATE UNIQUE INDEX idx_w4_dup ON w4_skew (c)") == "ERR 23505")
+
+        // 3. General-path ORDER BY / alias resolution / pagination / MVCC snapshot.
         let p_asc = must_q(db, mut s1, "SELECT id, k FROM w4_idx WHERE id > 2595 ORDER BY id LIMIT 3")
         assert(p_asc[0].rows.len() == 3)
         assert(expect_int(p_asc, 0, 0) == 2596)
