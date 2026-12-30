@@ -39,8 +39,11 @@ pub enum Expr {
     IsNull { expr: Box<Expr>, negated: bool }
     Between { expr: Box<Expr>, lo: Box<Expr>, hi: Box<Expr>, negated: bool }
     InList { expr: Box<Expr>, items: Vec<Expr>, negated: bool }
-    /// `x IN (subquery)` after the subquery ran once: `keys` holds row_hash_key of every value.
-    InSet { expr: Box<Expr>, items: Vec<Value>, keys: Set<str>, oid: u32, has_null: bool, negated: bool }
+    /// Column resolved to its position in the row.
+    Slot(u64)
+    /// Membership in a fixed set, e.g. `x IN (subquery)` after the subquery ran once.
+    /// `exact`: true or false even when a value is NULL (EXISTS).
+    InSet { exprs: Vec<Expr>, set: KeySet, has_null: bool, negated: bool, exact: bool }
     InSubquery { expr: Box<Expr>, query: Box<SelectStmt>, negated: bool }
     Like { expr: Box<Expr>, pat: Box<Expr>, ci: bool, negated: bool }
     Cast { expr: Box<Expr>, ty: TypeId }

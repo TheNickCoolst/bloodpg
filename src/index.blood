@@ -431,6 +431,7 @@ pub fn BPlusTree.range_scan_ex(
     hi: i64,
     has_hi: bool,
     hi_incl: bool,
+    max: u64,
     mut out: Vec<u64>,
 ) {
     let leaf_idx = if has_lo { bt.find_leaf_first(lo) } else { bt.first_leaf }
@@ -443,7 +444,7 @@ pub fn BPlusTree.range_scan_ex(
         let vals = bt.leaves[leaf_idx].vals.view_of()
         while pos < keys.len() {
             let k = keys[pos]
-            if has_hi && (k > hi || (!hi_incl && k == hi)) { return }
+            if out.len() >= max || (has_hi && (k > hi || (!hi_incl && k == hi))) { return }
             out.push(vals[pos])
             pos += 1
         }
@@ -466,7 +467,7 @@ test "btree: duplicate-heavy inserts and range scans match a reference list" {
         let lo = step.to_i64() - 21
         for width in [0i64, 1, 7] {
             let out: Vec<u64> = []
-            bt.range_scan_ex(lo, true, true, lo + width, true, true, mut out)
+            bt.range_scan_ex(lo, true, true, lo + width, true, true, std.u64.MAX, mut out)
             let want: Vec<u64> = []
             for (k, v) in model { if k >= lo && k <= lo + width { want.push(v) } }
             out.sort()

@@ -233,9 +233,62 @@ pub fn Value.push_text(v: Value, mut out: std.bytes.Bytes) {
     }
 }
 
+/// Elements of an array in text form, `{1,"a b",NULL}`; None if it is not one (or has more dimensions).
+pub fn array_elems(raw: str) -> Option<Vec<Option<str>>> {
+    let n = raw.len()
+    if n < 2 || raw.byte(0) != '{' || raw.byte(n - 1) != '}' { return .None }
+    let out: Vec<Option<str>> = []
+    if raw[1..n - 1].trim().len() == 0 { return .Some(out) }
+    let cur = std.bytes.Bytes.new()
+    let quoted = false
+    let inside = false
+    let esc = false
+    for i in 1..n {
+        let c = raw.byte(i)
+        if inside {
+            if esc { cur.push_byte(c); esc = false }
+            else if c == '\\' { esc = true }
+            else if c == '"' { inside = false }
+            else { cur.push_byte(c) }
+            continue
+        }
+        if c == '{' { return .None }
+        if c == '"' { inside = true; quoted = true; continue }
+        if c == ',' || i == n - 1 {
+            let s = cur.to_str() ?? ""
+            if !quoted { s = s.trim().clone() }
+            out.push(if !quoted && ascii_eq_ci(s, "null") { .None } else { .Some(s) })
+            cur.clear()
+            quoted = false
+            continue
+        }
+        cur.push_byte(c)
+    }
+    .Some(out)
+}
+
+pub fn push_array_elem(mut out: str, s: str) {
+    let plain = s.len() > 0 && !ascii_eq_ci(s, "null")
+    for i in 0..s.len() { match s.byte(i) { '{' | '}' | ',' | '"' | '\\' | ' ' | '\t' | '\n' => plain = false, _ => () } }
+    if plain { out.push(s); return }
+    out.push("\"")
+    out.push(s.replace("\\", "\\\\").replace("\"", "\\\""))
+    out.push("\"")
+}
+
+/// Array type of an element type, and back.
+pub fn array_oid(elem: u32) -> u32 {
+    match elem { 16 => 1000, 17 => 1001, 20 => 1016, 21 => 1005, 23 => 1007, 25 => 1009, 700 => 1021, 701 => 1022, 1082 => 1182, 1114 => 1115, 1184 => 1185, 1700 => 1231, _ => 1009 }
+}
+
+pub fn array_elem_oid(arr: u32) -> u32 {
+    match arr { 1000 => 16, 1001 => 17, 1016 => 20, 1005 => 21, 1007 => 23, 1009 | 1015 => 25, 1021 => 700, 1022 => 701, 1182 => 1082, 1115 => 1114, 1185 => 1184, 1231 => 1700, _ => 0 }
+}
+
 pub fn Value.to_owned_str(v: Value) -> str {
     if v is .Text(s) { return s.clone() }
     if v is .Num(s) { return s.clone() }
+    if v is .Int(n) { let s = ""; std.text.push_i64(mut s, n); return s }
     let b = std.bytes.Bytes.with_capacity(32)
     v.push_text(mut b)
     b.to_str() ?? ""
@@ -316,6 +369,7 @@ pub fn value_cmp_sql(a: Value, b: Value) -> Option<Ordering> {
             let .Some(y) = b.as_f64() else { return .None }
             return .Some(f64_cmp(x, y))
         }
+        if a is .Num(s) && b is .Num(t) && small_cmp(s, t) is .Some(o) { return .Some(o) }
         if is_numeric_value(b) || b is .Text(_) {
             let .Some(x) = a.as_dec() else { return .None }
             let .Some(y) = b.as_dec() else { return .None }

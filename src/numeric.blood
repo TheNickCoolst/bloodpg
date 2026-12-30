@@ -87,9 +87,75 @@ priv fn Dec.normalize(mut d: Dec) {
 pub fn Dec.is_zero(d: Dec) -> bool { d.special == 0 && d.digits.len() == 0 }
 
 pub fn Dec.from_i64(v: i64) -> Dec {
+    if v == std.i64.MIN { return Dec.parse(b"-9223372036854775808") ?? Dec {} }
+    let m = (if v < 0 { -v } else { v }).to_u64()
+    let digits: Vec<u8> = Vec.with_capacity(20)
+    let p: u64 = 1
+    while m / p >= 10 { p *= 10 }
+    if m > 0 { while p > 0 { digits.push((m / p % 10).to_u8()); p /= 10 } }
+    Dec { neg: v < 0, digits }
+}
+
+const POW10: [i64; 19] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000]
+
+/// Mantissa and scale of a plain decimal with at most 18 digits: most numbers need no big arithmetic.
+pub fn small_decimal(s: [u8]) -> Option<(i64, u64)> {
+    let i: u64 = if s.len() > 0 && s[0] == '-' { 1 } else { 0 }
+    if s.len() - i > 19 || s.len() == i { return .None }
+    let m: i64 = 0
+    let scale: u64 = 0
+    let frac = false
+    let digits: u64 = 0
+    while i < s.len() {
+        if s[i] == '.' && !frac { frac = true; i += 1; continue }
+        if s[i] < '0' || s[i] > '9' || digits == 18 { return .None }
+        m = m * 10 + (s[i] - '0').to_i64()
+        digits += 1
+        if frac { scale += 1 }
+        i += 1
+    }
+    .Some((if s[0] == '-' { -m } else { m }, scale))
+}
+
+/// Text of m / 10^scale with exactly `scale` fraction digits.
+pub fn scaled_text(m: i64, scale: u64) -> str {
     let b = std.bytes.Bytes.with_capacity(24)
-    push_i64_fast(mut b, v)
-    Dec.parse(b.view_of()) ?? Dec {}
+    if m < 0 { b.push_byte('-') }
+    let u = (if m < 0 { -m } else { m }).to_u64()
+    if scale == 0 { push_u64_fast(mut b, u) } else {
+        let p = POW10[scale].to_u64()
+        push_u64_fast(mut b, u / p)
+        b.push_byte('.')
+        let f = u % p
+        let q = p / 10
+        while q > 0 { b.push_byte('0' + (f / q % 10).to_u8()); q /= 10 }
+    }
+    b.to_str() ?? "0"
+}
+
+/// Both numbers with the same scale, if that fits into 64 bits.
+priv fn same_scale(a: (i64, u64), b: (i64, u64)) -> Option<(i64, i64, u64)> {
+    let s = if a.1 > b.1 { a.1 } else { b.1 }
+    let x = (try std.i64.checked_mul(a.0, POW10[s - a.1])).ok()
+    let y = (try std.i64.checked_mul(b.0, POW10[s - b.1])).ok()
+    if x is .Some(p) && y is .Some(q) { .Some((p, q, s)) } else { .None }
+}
+
+pub fn small_cmp(a: [u8], b: [u8]) -> Option<Ordering> {
+    let .Some(x) = small_decimal(a) else { return .None }
+    let .Some(y) = small_decimal(b) else { return .None }
+    if same_scale(x, y) is .Some((p, q, _)) { .Some(p.cmp(q)) } else { .None }
+}
+
+/// op 0 add, 1 subtract, 2 multiply; None if 64 bits are not enough.
+pub fn small_arith(op: u8, a: (i64, u64), b: (i64, u64)) -> Option<str> {
+    if op == 2 {
+        if a.1 + b.1 > 18 { return .None }
+        return match (try std.i64.checked_mul(a.0, b.0)).ok() { .Some(m) if m != std.i64.MIN => .Some(scaled_text(m, a.1 + b.1)), _ => .None }
+    }
+    let .Some((p, q, s)) = same_scale(a, b) else { return .None }
+    let r = if op == 0 { (try std.i64.checked_add(p, q)).ok() } else { (try std.i64.checked_sub(p, q)).ok() }
+    if r is .Some(m) && m != std.i64.MIN { .Some(scaled_text(m, s)) } else { .None }
 }
 
 /// float8 -> numeric keeps 15 significant digits, exactly like PostgreSQL's cast.
@@ -266,6 +332,26 @@ pub fn Dec.mul(a: Dec, b: Dec) -> Dec {
 /// Quotient and remainder of magnitudes (schoolbook, one decimal digit at a time).
 priv fn mag_divmod(num: [u8], den: [u8]) -> (Vec<u8>, Vec<u8>) {
     let q: Vec<u8> = Vec.with_capacity(num.len())
+    let z: u64 = 0
+    while z < den.len() && den[z] == 0 { z += 1 }
+    if den.len() - z <= 17 {
+        // The remainder stays below 10^17, so several digits fit into each 64-bit step.
+        let d: u64 = 0
+        for x in den { d = d * 10 + x.to_u64() }
+        let step = 18 - (den.len() - z)
+        let r: u64 = 0
+        let i: u64 = 0
+        while i < num.len() {
+            let n = if num.len() - i < step { num.len() - i } else { step }
+            for k in 0..n { r = r * 10 + num[i + k].to_u64() }
+            let part = r / d
+            r = r % d
+            let p = POW10[n].to_u64() / 10
+            while p > 0 { q.push((part / p % 10).to_u8()); p /= 10 }
+            i += n
+        }
+        return (q, Dec.from_i64(r.to_i64()).digits)
+    }
     let rem: Vec<u8> = []
     for d in num {
         if rem.len() > 0 || d != 0 { rem.push(d) }
@@ -316,8 +402,9 @@ pub fn Dec.div(a: Dec, b: Dec) -> Option<Dec> {
     // num * 10^(rscale + b.scale) / (den * 10^a.scale)
     let num = a.digits.clone()
     let den = b.digits.clone()
-    if num.len() > 0 { for _ in 0..(rscale + b.scale) { num.push(0) } }
-    for _ in 0..a.scale { den.push(0) }
+    let up = rscale + b.scale
+    if up >= a.scale { if num.len() > 0 { for _ in 0..(up - a.scale) { num.push(0) } } }
+    else { for _ in 0..(a.scale - up) { den.push(0) } }
     let (q, rem) = mag_divmod(num.view_of(), den.view_of())
     let r = Dec { neg: a.neg != b.neg, digits: q, scale: rscale }
     let twice = mag_add(rem.view_of(), rem.view_of())

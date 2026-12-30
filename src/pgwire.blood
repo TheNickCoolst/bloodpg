@@ -10,12 +10,33 @@ pub struct PreparedStmt {
     pub stmts: Vec<Stmt>
     pub cached_schema_ver: u64 = 0
     pub compiled: Option<CachedPlanKind> = .None
+    /// Result columns as announced to the client; execution sticks to them.
+    pub cols: Option<Vec<(str, u32)>> = .None
 }
 
 pub struct PortalState {
     pub stmt_name: str
     pub params: Vec<Value>
     pub result_formats: Vec<i16>
+}
+
+/// Result of an execution that was limited to a number of rows.
+priv struct OpenResult {
+    pub res: QueryResult
+    pub formats: Vec<i16>
+    pub sent: u64 = 0
+}
+
+/// Send the next `max` rows; false if that was the end.
+priv fn OpenResult.next(mut o: OpenResult, mut out: std.bytes.Bytes, max: u64, mut cell: std.bytes.Bytes) -> bool {
+    let from = o.sent
+    while o.sent < o.res.rows.len() && o.sent - from < max {
+        encode_data_row(mut out, o.res.rows[o.sent].view_of(), o.res.cols.view_of(), o.formats.view_of(), mut cell)
+        o.sent += 1
+    }
+    if o.sent - from == max { encode_portal_suspended(mut out); return true }
+    encode_command_complete(mut out, "SELECT ${o.sent - from}")
+    false
 }
 
 /// Write a PostgreSQL v3 backend message frame into `out`.
@@ -239,7 +260,7 @@ priv fn encode_query_result_ex(
     result_formats: [i16],
     mut cell_buf: std.bytes.Bytes,
     emit_row_desc: bool,
-) {
+) needs { std.tasks.Tasks } {
     if res.has_copy_out {
         encode_copy_out_response(mut out, res.copy_ncols)
         let data = res.copy_out.view_of()
@@ -270,8 +291,22 @@ priv fn encode_query_result_ex(
         if emit_row_desc {
             encode_row_desc(mut out, res.cols.view_of(), result_formats)
         }
-        for row in res.rows {
-            encode_data_row(mut out, row.view_of(), res.cols.view_of(), result_formats, mut cell_buf)
+        if res.rows.len() < 2048 {
+            for row in res.rows { encode_data_row(mut out, row.view_of(), res.cols.view_of(), result_formats, mut cell_buf) }
+        } else {
+            let starts: Vec<u64> = []
+            let step = res.rows.len() / 64 + 1
+            let at: u64 = 0
+            while at < res.rows.len() { starts.push(at); at += step }
+            let parts = std.tasks.par_map(starts.view_of()) { from =>
+                let b = std.bytes.Bytes.with_capacity(65536)
+                let cell = std.bytes.Bytes.with_capacity(64)
+                for i in from..(if from + step < res.rows.len() { from + step } else { res.rows.len() }) {
+                    encode_data_row(mut b, res.rows[i].view_of(), res.cols.view_of(), result_formats, mut cell)
+                }
+                b
+            }
+            for b in parts { out.push_bytes(b.view_of()) }
         }
     }
     if res.tag.len() > 0 {
@@ -286,7 +321,7 @@ priv fn encode_query_result(
     res: QueryResult,
     result_formats: [i16],
     mut cell_buf: std.bytes.Bytes,
-) {
+) needs { std.tasks.Tasks } {
     encode_query_result_ex(mut out, res, result_formats, mut cell_buf, true)
 }
 
@@ -324,15 +359,32 @@ priv fn encode_describe_portal(mut out: std.bytes.Bytes, ps: PreparedStmt, resul
         let cols: Vec<(str, u32)> = Vec.with_capacity(out_names.len())
         for i in 0..out_names.len() { cols.push((out_names[i].clone(), out_oids[i])) }
         encode_row_desc(mut out, cols.view_of(), result_formats)
+    } else if ps.cols is .Some(cols) {
+        encode_row_desc(mut out, cols.view_of(), result_formats)
     } else {
         encode_no_data(mut out)
+    }
+}
+
+/// Fill in parameter types the client left open.
+priv fn infer_params(db: Database, mut sess: SessionState, mut stmts: Map<str, PreparedStmt>, name: str) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let .Some(i) = stmts.index_of_opt(name) else { return }
+    let types: Vec<u32> = []
+    if stmts.get_view(name) is .Some(ps) {
+        if ps.stmts.len() != 1 { return }
+        types = (try param_types(db, mut sess, ps.stmts[0])).ok() ?? []
+    }
+    stmts.with_value_mut(i) { mut ps =>
+        for k in 0..types.len() {
+            if k >= ps.param_oids.len() { ps.param_oids.push(types[k]) } else if ps.param_oids[k] == 0 { ps.param_oids[k] = types[k] }
+        }
     }
 }
 
 priv fn encode_describe_stmt(mut out: std.bytes.Bytes, ps: PreparedStmt, result_formats: [i16]) {
     let la = push_msg_hdr(mut out, 't')
     out.push_u16_be(ps.param_oids.len().to_u16())
-    for oid in ps.param_oids { out.push_u32_be(oid) }
+    for oid in ps.param_oids { out.push_u32_be(if oid == 0 { 25 } else { oid }) }
     finish_msg(mut out, la)
     encode_describe_portal(mut out, ps, result_formats)
 }
@@ -373,6 +425,7 @@ pub fn handle_connection(
     let portals: Map<str, PortalState> = Map.new()
     let unnamed_portal = PortalState { stmt_name: "", params: [], result_formats: [] }
     let has_unnamed_portal = false
+    let cursors: Map<str, OpenResult> = Map.new()
     let tcache = ConnTableCache.new()
     let copy_stream: Option<CopyStreamState> = .None
     let copy_failed_err: Option<PgError> = .None
@@ -627,14 +680,25 @@ pub fn handle_connection(
                         let cached_ver = if compiled is .Some(_) {
                             s_atomic_load_u64(db.tx_mgr.schema_version, .Acquire)
                         } else { 0 }
-                        stmts_map.insert(move stmt_name, PreparedStmt {
-                            sql: sql_str,
-                            param_oids: poids,
-                            stmts: parsed,
-                            cached_schema_ver: cached_ver,
-                            compiled,
-                        })
-                        encode_parse_complete(mut tx)
+                        let cols: Result<Option<Vec<(str, u32)>>, PgError> = if parsed.len() == 1 && compiled is .None && !sess.tx.aborted { try describe_stmt(db, mut sess, parsed[0]) } else { .Ok(.None) }
+                        match move cols {
+                            .Ok(c) => {
+                                stmts_map.insert(move stmt_name, PreparedStmt {
+                                    sql: sql_str,
+                                    param_oids: poids,
+                                    stmts: parsed,
+                                    cached_schema_ver: cached_ver,
+                                    compiled,
+                                    cols: c,
+                                })
+                                encode_parse_complete(mut tx)
+                            }
+                            .Err(e) => {
+                                if sess.tx.active { sess.tx.aborted = true }
+                                encode_error(mut tx, e.code, e.message)
+                                ignore_until_sync = true
+                            }
+                        }
                     }
                     .Err(e) => {
                         if sess.tx.active { sess.tx.aborted = true }
@@ -678,6 +742,9 @@ pub fn handle_connection(
                 if n_pfmts > 1 && n_pfmts != n_pvals {
                     bind_err = .Some(pg_err("08P01", "bind message has incorrect format code count"))
                 }
+                let any_binary = false
+                for f in pfmts { if f == 1 { any_binary = true } }
+                if any_binary { infer_params(db, mut sess, mut stmts_map, stmt_name) }
                 let pvals: Vec<Value> = Vec.with_capacity(n_pvals)
                 for i in 0..n_pvals {
                     if pos + 4 > payload.len() {
@@ -734,6 +801,7 @@ pub fn handle_connection(
                     encode_error(mut tx, e.code, e.message)
                     ignore_until_sync = true
                 } else {
+                    let _ = cursors.remove(portal_name)
                     if portal_name.len() == 0 {
                         unnamed_portal.stmt_name = stmt_name
                         unnamed_portal.params = pvals
@@ -757,6 +825,7 @@ pub fn handle_connection(
                     let pos: u64 = 1
                     let name = read_cstr_from(payload, mut pos)
                     if kind == 'S' {
+                        infer_params(db, mut sess, mut stmts_map, name)
                         if stmts_map.get_view(name) is .Some(ps) {
                             encode_describe_stmt(mut tx, ps, no_fmts)
                         } else {
@@ -790,6 +859,13 @@ pub fn handle_connection(
                 let pos: u64 = 0
                 let portal_name = read_cstr_from(payload, mut pos)
                 let max_rows: u64 = if pos + 4 <= payload.len() { read_u32_be(payload, pos).to_u64() } else { 0 }
+                if cursors.index_of_opt(portal_name) is .Some(ci) {
+                    let more = false
+                    cursors.with_value_mut(ci) { mut o => more = o.next(mut tx, if max_rows == 0 { std.u64.MAX } else { max_rows }, mut cell_buf) }
+                    if !more { let _ = cursors.remove(portal_name) }
+                    rx.consume(total)
+                    continue
+                }
                 let pt_ok = if portal_name.len() == 0 { has_unnamed_portal } else { portals.contains(portal_name) }
                 if pt_ok {
                     let pt_stmt = if portal_name.len() == 0 { unnamed_portal.stmt_name } else {
@@ -838,8 +914,19 @@ pub fn handle_connection(
                                     let eres = try exec_stmts_prepared(db, mut sess, ps.stmts.view_of(), pt_params)
                                     match move eres {
                                         .Ok(results) => {
-                                            for r in results {
-                                                encode_query_result_ex(mut tx, r, pt_fmts, mut cell_buf, false)
+                                            for i in 0..results.len() {
+                                                let r = std.mem.replace(mut results[i], QueryResult.empty(""))
+                                                // Types as announced: the client decodes by them.
+                                                if ps.cols is .Some(cs) && r.cols.len() == cs.len() { r.cols = cs.clone() }
+                                                else if r.cols.len() > 0 {
+                                                    encode_error(mut tx, "0A000", "cached plan must not change result type")
+                                                    ignore_until_sync = true
+                                                    break
+                                                }
+                                                if max_rows > 0 && r.cols.len() > 0 {
+                                                    let o = OpenResult { res: r, formats: pt_fmts.to_vec() }
+                                                    if o.next(mut tx, max_rows, mut cell_buf) { cursors.insert(portal_name.clone(), move o) }
+                                                } else { encode_query_result_ex(mut tx, r, pt_fmts, mut cell_buf, false) }
                                             }
                                         }
                                         .Err(e) => {
@@ -850,7 +937,6 @@ pub fn handle_connection(
                                     }
                                 }
                             }
-                            if max_rows > 0 { encode_portal_suspended(mut tx) }
                         }
                     } else {
                         encode_error(mut tx, "26000", "prepared statement does not exist")
@@ -869,6 +955,7 @@ pub fn handle_connection(
                     let kind = payload[0]
                     let pos: u64 = 1
                     let name = read_cstr_from(payload, mut pos)
+                    if kind != 'S' { let _ = cursors.remove(name) }
                     if kind == 'S' { let _ = stmts_map.remove(name) }
                     else if name.len() == 0 { has_unnamed_portal = false }
                     else { let _ = portals.remove(name) }
@@ -897,6 +984,28 @@ pub fn handle_connection(
         }
     }
     cleanup_conn_state(db, mut sess, move tcache, move copy_stream)
+}
+
+/// One-dimensional binary array as array text: [dims][flags][elem oid] then [length][lower bound], elements.
+priv fn binary_array(raw: [u8], elem: u32) -> Value fails { PgError } {
+    if raw.len() < 12 { fail pg_err("22P03", "invalid binary array") }
+    let dims = read_u32_be(raw, 0)
+    if dims == 0 { return .Text("{}") }
+    if dims != 1 || raw.len() < 20 { fail pg_err("0A000", "only one-dimensional arrays are supported") }
+    let out: str = "{"
+    let at: u64 = 20
+    for i in 0..read_u32_be(raw, 12).to_u64() {
+        if at + 4 > raw.len() { fail pg_err("22P03", "invalid binary array") }
+        let n = read_u32_be(raw, at).to_i32()
+        at += 4
+        if i > 0 { out.push(",") }
+        if n < 0 { out.push("NULL"); continue }
+        if at + n.to_u64() > raw.len() { fail pg_err("22P03", "invalid binary array") }
+        push_array_elem(mut out, decode_wire_param(raw[at..at + n.to_u64()], 1, elem)?.to_owned_str())
+        at += n.to_u64()
+    }
+    out.push("}")
+    .Text(move out)
 }
 
 priv fn decode_wire_param(raw: [u8], fmt: i16, oid: u32) -> Value fails { PgError } {
@@ -933,6 +1042,12 @@ priv fn decode_wire_param(raw: [u8], fmt: i16, oid: u32) -> Value fails { PgErro
             let lo = read_u32_be(raw, 4).to_u64()
             return .Float(std.f64.from_bits((hi << 32) | lo))
         }
+        if array_elem_oid(oid) != 0 { return binary_array(raw, array_elem_oid(oid))? }
+        if oid == 700 && raw.len() == 4 { return .Float(std.f32.from_bits(read_u32_be(raw, 0)).to_f64()) }
+        if oid != 17 {
+            let s = std.text.from_utf8_slice(raw) catch { _ => fail pg_err("22021", "invalid byte sequence for encoding \"UTF8\"") }
+            return .Text(move s)
+        }
         let buf = std.bytes.Bytes.with_capacity(raw.len())
         buf.push_bytes(raw)
         return .Bytes(std.bytes.Bytes.into_vec(move buf))
@@ -946,8 +1061,11 @@ priv fn decode_wire_param(raw: [u8], fmt: i16, oid: u32) -> Value fails { PgErro
         if (try std.num.parse_f64(s)) is .Ok(f) { return .Float(f) }
     }
     // Auto-detect integer for untyped extended-query parameters (oid == 0, e.g. pgbench -M extended)
-    if oid == 0 {
-        if parse_i64_slice(raw) is .Some(n) { return .Int(n) }
+    if oid == 0 && parse_i64_slice(raw) is .Some(n) {
+        // Only if nothing gets lost: '007' may be meant as text.
+        let b = std.bytes.Bytes.with_capacity(24)
+        push_i64_fast(mut b, n)
+        if b.view_of() == raw { return .Int(n) }
     }
     let s = std.text.from_utf8_slice(raw) catch { _ => fail pg_err("22021", "bad utf8 in param") }
     .Text(move s)

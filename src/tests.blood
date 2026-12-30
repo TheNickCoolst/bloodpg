@@ -59,19 +59,19 @@ test "index: BPlusTree splits and range scans" {
         bt.insert(k, k.to_u64() + 1)
     }
     let out: Vec<u64> = []
-    bt.range_scan_ex(0, true, true, 0, true, true, mut out)
+    bt.range_scan_ex(0, true, true, 0, true, true, std.u64.MAX, mut out)
     assert(out.len() == 1 && out[0] == 1)
     out.clear()
-    bt.range_scan_ex(1500, true, true, 1500, true, true, mut out)
+    bt.range_scan_ex(1500, true, true, 1500, true, true, std.u64.MAX, mut out)
     assert(out.len() == 1 && out[0] == 1501)
     out.clear()
-    bt.range_scan_ex(2999, true, true, 2999, true, true, mut out)
+    bt.range_scan_ex(2999, true, true, 2999, true, true, std.u64.MAX, mut out)
     assert(out.len() == 1 && out[0] == 3000)
     out.clear()
-    bt.range_scan_ex(3000, true, true, 3000, true, true, mut out)
+    bt.range_scan_ex(3000, true, true, 3000, true, true, std.u64.MAX, mut out)
     assert(out.len() == 0)
     out.clear()
-    bt.range_scan_ex(100, true, true, 109, true, true, mut out)
+    bt.range_scan_ex(100, true, true, 109, true, true, std.u64.MAX, mut out)
     assert(out.len() == 10)
     assert(out[0] == 101)
     assert(out[9] == 110)
@@ -1102,4 +1102,126 @@ test "mvcc: a running statement keeps its snapshot while others commit, then old
         }
         Database.release(move db)
     }
+}
+
+/// Result as text: columns separated by `|`, rows by `/`.
+priv fn q_text(db: Database, mut sess: SessionState, sql: str) -> str needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let r = try run_q(db, mut sess, sql)
+    match r {
+        .Err(e) => "ERR ${e.code}"
+        .Ok(rs) => {
+            let out: str = ""
+            for i in 0..rs[0].rows.len() {
+                if i > 0 { out.push("/") }
+                for c in 0..rs[0].rows[i].len() {
+                    if c > 0 { out.push("|") }
+                    out.push(rs[0].rows[i][c].to_owned_str())
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Expected results were taken from PostgreSQL 17.2.
+const QUERY_CASES: [(str, str); 42] = [
+    ("SELECT id FROM a WHERE id IN (3, 5, 99, 3) ORDER BY id", "3/5"),
+    ("SELECT id FROM a WHERE id BETWEEN 10 AND 12 ORDER BY id DESC", "12/11/10"),
+    ("SELECT id FROM a WHERE id = 5 AND x = 1", ""),
+    ("SELECT id FROM a ORDER BY abs(id - 30), id LIMIT 3", "30/29/31"),
+    ("SELECT id FROM a WHERE id < 5 ORDER BY -id", "4/3/2/1"),
+    ("SELECT id FROM a ORDER BY id DESC LIMIT 2 OFFSET 1", "59/58"),
+    ("SELECT count(*) FROM a WHERE x NOT IN (1, 2)", "32"),
+    ("SELECT count(*) FROM a WHERE x NOT IN (1, 2, NULL)", "0"),
+    ("SELECT count(*) FROM a WHERE x IS DISTINCT FROM 3", "49"),
+    ("SELECT count(*) FROM a WHERE (x = 3) IS NOT TRUE", "49"),
+    ("SELECT x, count(*) FROM a GROUP BY x ORDER BY count(*) DESC, x LIMIT 2", "0|11/3|11"),
+    ("SELECT x % 2 g, sum(id) FROM a WHERE x IS NOT NULL GROUP BY g ORDER BY g", "0|975/1|603"),
+    ("SELECT x FROM a GROUP BY x HAVING sum(id) > 310 ORDER BY x", "0/3/4"),
+    ("SELECT count(DISTINCT x), sum(n), avg(n) FROM a", "5|2287.50|38.1250000000000000"),
+    ("SELECT max(id) - min(id), count(*) * 2 FROM a", "59|120"),
+    ("SELECT sum(n) FROM a WHERE id < 0", ""),
+    ("SELECT x, sum(sum(id)) FROM a GROUP BY x", "ERR 42803"),
+    ("SELECT DISTINCT ON (x) x, id FROM a WHERE x > 2 ORDER BY x, id DESC", "3|58/4|59"),
+    ("SELECT a.id, b.bid FROM a, b WHERE a.id = b.aid AND b.s = 'S1' AND a.id > 50 ORDER BY 1, 2", "57|19/58|46/59|73"),
+    ("SELECT a.id, b.bid FROM a LEFT JOIN b ON a.id = b.aid AND b.y = 2 WHERE a.id < 5 ORDER BY 1, 2", "1|/2|/3|/4|"),
+    ("SELECT count(*), count(a.id), count(b.bid) FROM a FULL JOIN b ON a.id = b.aid AND a.x > 1", "122|64|90"),
+    ("SELECT a.id, b.bid FROM a JOIN b ON a.id = b.aid + 1 WHERE b.bid < 9 AND a.id < 12 ORDER BY 1, 2", "4|1/7|2/10|3"),
+    ("SELECT a.x, count(b.bid) FROM a LEFT JOIN b ON a.id = b.aid GROUP BY a.x ORDER BY a.x", "0|11/1|10/2|10/3|12/4|10/|7"),
+    ("SELECT id, (SELECT count(*) FROM b WHERE b.aid = a.id) FROM a WHERE id < 5 ORDER BY id", "1|0/2|0/3|1/4|1"),
+    ("SELECT count(*) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.aid = a.id AND b.y = a.x)", "7"),
+    ("SELECT count(*) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.aid = a.id)", "7"),
+    ("SELECT count(*) FROM a WHERE id NOT IN (SELECT aid FROM b)", "0"),
+    ("SELECT count(*) FROM a WHERE x IN (SELECT y FROM b WHERE b.aid = a.id)", "7"),
+    ("SELECT count(*) FROM a WHERE x NOT IN (SELECT y FROM b WHERE b.aid = a.id)", "47"),
+    ("SELECT count(*) FROM a WHERE x = ANY (SELECT y FROM b WHERE bid < 4)", "31"),
+    ("WITH q AS (SELECT id FROM a WHERE id < 4), r AS (SELECT id + 1 i FROM q) SELECT count(*) FROM b WHERE aid IN (SELECT i FROM r)", "2"),
+    ("SELECT 1 UNION ALL SELECT 1 UNION SELECT 1", "1"),
+    ("SELECT 1 UNION SELECT 2 INTERSECT SELECT 2 ORDER BY 1", "1/2"),
+    ("SELECT id FROM a WHERE id < 3 UNION (SELECT bid FROM b ORDER BY bid DESC LIMIT 2) ORDER BY 1 DESC", "90/89/2/1"),
+    ("SELECT 1 WHERE false", ""),
+    ("SELECT id FROM a WHERE id = (SELECT id FROM a WHERE id < 3)", "ERR 21000"),
+    ("SELECT id, nosuch FROM a", "ERR 42703"),
+    ("SELECT 1 / 0 FROM a", "ERR 22012"),
+    ("SELECT 7 * 3.10, 7.0 / 2, 0.1 + 0.02, 1.50 - 1.5, 9223372036854775807 / 1", "21.70|3.5000000000000000|0.12|0.00|9223372036854775807"),
+    ("SELECT 9223372036854775807 + 1", "ERR 22003"),
+    ("SELECT length('äöü'), array_to_string(ARRAY['a', 'b c', 'd,e'], '/')", "3|a/b c/d,e"),
+    ("SELECT id FROM a WHERE id = ANY ('{3,5,NULL,7}') ORDER BY id", "3/5/7"),
+]
+
+priv fn query_cases(db: Database, mut sess: SessionState) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    for (sql, want) in QUERY_CASES { assert("$sql -> ${q_text(db, mut sess, sql)}" == "$sql -> $want") }
+}
+
+test "query: joins, grouping, subqueries, set operations and ordering match PostgreSQL" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 51, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE a (id int PRIMARY KEY, x int, t text, n numeric(8,2))")
+        let _ = must_q(db, mut sess, "INSERT INTO a SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE g % 5 END, 'T' || (g % 4), g * 1.25 FROM generate_series(1, 60) g")
+        let _ = must_q(db, mut sess, "CREATE TABLE b (bid int PRIMARY KEY, aid int, y int, s text)")
+        let _ = must_q(db, mut sess, "INSERT INTO b SELECT g, CASE WHEN g % 9 = 0 THEN NULL ELSE (g * 3) % 80 END, g % 6, 'S' || (g % 3) FROM generate_series(1, 90) g")
+        query_cases(db, mut sess)
+        // Large enough for parallel scans, partial groups and block skipping; an index must not change anything.
+        let _ = must_q(db, mut sess, "INSERT INTO a SELECT g, g % 5, 'Z', 0 FROM generate_series(100000, 105000) g")
+        assert(q_text(db, mut sess, "SELECT count(*), sum(x), min(id), max(id) FROM a WHERE t = 'Z' AND id % 1 = 0") == "5001|10000|100000|105000")
+        assert(q_text(db, mut sess, "SELECT id FROM a ORDER BY id DESC LIMIT 2") == "105000/104999")
+        assert(q_text(db, mut sess, "SELECT count(*) FROM (SELECT id % 3000 g, count(*) FROM a WHERE id >= 100000 GROUP BY g) q") == "3000")
+        assert(q_text(db, mut sess, "SELECT a.x, count(*) FROM a JOIN b ON a.x = b.bid WHERE a.id >= 100000 GROUP BY a.x ORDER BY 1") == "1|1000/2|1000/3|1000/4|1000")
+        let _ = must_q(db, mut sess, "DELETE FROM a WHERE t LIKE 'Z%'")
+        let _ = must_q(db, mut sess, "CREATE INDEX b_aid ON b (aid)")
+        query_cases(db, mut sess)
+        Database.release(move db)
+    }
+}
+
+test "protocol: parameters and result columns are typed before execution" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 52, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE p (id int PRIMARY KEY, zip text, n numeric(8,2), at timestamptz)")
+        protocol_types(db, mut sess)
+        Database.release(move db)
+    }
+}
+
+priv fn protocol_types(db: Database, mut sess: SessionState) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let r: Result<(), PgError> = try {
+        let cases: [(str, [u32; 3]); 5] = [
+            ("SELECT id FROM p WHERE zip = $1 AND n > $2 AND at < $3", [25, 1700, 1184]),
+            ("INSERT INTO p VALUES ($1, $2, $3)", [23, 25, 1700]),
+            ("UPDATE p SET n = $1, zip = $2 WHERE id = $3", [1700, 25, 23]),
+            ("SELECT * FROM p WHERE id IN ($1, $2) LIMIT $3", [23, 23, 20]),
+            ("SELECT $1::int + 1, (SELECT zip FROM p WHERE id = $2), id FROM p WHERE at BETWEEN $3 AND now()", [23, 23, 1184]),
+        ]
+        for (sql, want) in cases {
+            let types = param_types(db, mut sess, parse_sql(sql)?[0])?
+            assert(types.len() == 3)
+            for i in 0..3 { assert(types[i] == want[i]) }
+        }
+        let cols = describe_stmt(db, mut sess, parse_sql("SELECT id + 1 AS i, count(*), sum(n), max(zip) z FROM p GROUP BY id")?[0])? ?? []
+        assert(cols.len() == 4 && cols[0].0 == "i" && cols[0].1 == 23 && cols[1].1 == 20 && cols[2].1 == 1700 && cols[3].1 == 25)
+        assert(describe_stmt(db, mut sess, parse_sql("DELETE FROM p")?[0])? is .None)
+    }
+    assert(r.is_ok())
 }

@@ -1358,6 +1358,15 @@ pub fn TableShard.is_row_visible(s: TableShard, b_idx: u64, slot: u64, tx_id: u6
 }
 
 /// Read a single column value as of (tx_id, snap_ts), using fast in-place path when visible.
+/// How a row looks to a snapshot: 0 not at all, 1 as stored, 2 as an older version from the undo log.
+@inline
+pub fn TableShard.row_state(s: TableShard, bi: u64, slot: u64, tx_id: u64, snap_ts: u64) -> u8 {
+    let f = s.blocks[bi].flags[slot]
+    if f == ROW_COMMITTED && s.blocks[bi].get_xmin(slot) <= snap_ts { return 1 }
+    if tx_id != 0 && s.blocks[bi].get_owner(slot) == tx_id { return if (f & ROW_DELETED) == 0 { 1 } else { 0 } }
+    if s.is_row_visible(bi, slot, tx_id, snap_ts) { 2 } else { 0 }
+}
+
 pub fn TableShard.read_col_mvcc(
     s: TableShard,
     b_idx: u64,
