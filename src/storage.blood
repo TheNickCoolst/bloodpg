@@ -71,6 +71,8 @@ pub struct ColumnBlock {
     pub text_offs: Vec<u32>
     pub text_lens: Vec<u32>
     pub text_count: u64 = 0
+    /// Size of `text_data` at which the text of overwritten values is worth removing.
+    pub text_limit: u64 = 0
     pub blobs: Vec<Vec<u8>>
     pub nulls: Vec<u64>
     pub has_nulls: bool = false
@@ -177,10 +179,35 @@ priv fn ColumnBlock.set_text_bytes(mut cb: ColumnBlock, slot: u64, raw: [u8]) {
             return
         }
     }
+    if cb.text_data.len() + raw.len() > cb.text_limit { cb.compact_text() }
     let off = cb.text_data.len().to_u32()
     cb.text_data.push_bytes(raw)
     cb.text_offs[slot] = off
     cb.text_lens[slot] = raw.len().to_u32()
+}
+
+/// Keep only the text the slots still refer to. The next time is after as much new text again.
+priv fn ColumnBlock.compact_text(mut cb: ColumnBlock) {
+    let live: u64 = 0
+    for l in cb.text_lens { live += l.to_u64() }
+    // Slots can share text, so this is an upper bound.
+    if live * 2 < cb.text_data.len() {
+        let old = std.mem.replace(mut cb.text_data, Vec.with_capacity(live + live / 2))
+        let from: u32 = 0
+        let to: u32 = 0
+        for i in 0..cb.text_offs.len() {
+            let n = cb.text_lens[i].to_u64()
+            if n == 0 { continue }
+            let o = cb.text_offs[i]
+            // Neighbours with the same text keep sharing it.
+            if i > 0 && cb.text_lens[i - 1].to_u64() == n && from == o { cb.text_offs[i] = to; continue }
+            from = o
+            to = cb.text_data.len().to_u32()
+            cb.text_data.push_bytes(old.view_range(o.to_u64(), o.to_u64() + n))
+            cb.text_offs[i] = to
+        }
+    }
+    cb.text_limit = if cb.text_data.len() < 2048 { 4096 } else { cb.text_data.len() * 2 }
 }
 
 pub fn ColumnBlock.pop_last(mut cb: ColumnBlock) {
@@ -1515,9 +1542,7 @@ pub fn TableShard.insert_row(
             s.blocks[bi].dirty_count += 1
         }
     } else {
-        if s.blocks.len() == 0 || s.blocks[s.blocks.len() - 1].row_count >= BLOCK_SIZE {
-            s.blocks.push(RowBlock.new(schema))
-        }
+        if s.blocks.len() == 0 || s.blocks[s.blocks.len() - 1].row_count >= BLOCK_SIZE { s.add_block(schema) }
         let bi = s.blocks.len() - 1
         let si = s.blocks[bi].row_count
         local_row = pack_local_row(bi, si)
@@ -1664,7 +1689,7 @@ pub fn TableShard.place_row(mut s: TableShard, schema: TableSchema, vals: [Value
     while s.blocks.len() <= bi {
         // Every block before the last one is full, so pad the current tail first.
         if s.blocks.len() > 0 { s.pad_block(s.blocks.len() - 1, BLOCK_SIZE) }
-        s.blocks.push(RowBlock.new(schema))
+        s.add_block(schema)
     }
     if si < s.blocks[bi].row_count {
         if (s.blocks[bi].flags[si] & ROW_DELETED) == 0 {
@@ -1688,6 +1713,11 @@ pub fn TableShard.place_row(mut s: TableShard, schema: TableSchema, vals: [Value
     }
     s.live_rows += 1
     s.add_pk_entry(schema, bi, si)
+}
+
+/// The first block grows with the table; in a table that already filled one, the next will be full too.
+priv fn TableShard.add_block(mut s: TableShard, schema: TableSchema) {
+    s.blocks.push(if s.blocks.len() == 0 { RowBlock.new(schema) } else { RowBlock.new_with_cap(schema, BLOCK_SIZE) })
 }
 
 priv fn TableShard.pad_block(mut s: TableShard, bi: u64, upto: u64) {
@@ -2085,8 +2115,10 @@ pub fn Table.add_index(t: Table, move ix: SecondaryIndex) {
     let _ = s_atomic_add_u64(t.index_count, 1, .AcqRel)
 }
 
-const SNAP_SLOTS: u64 = 256
+const SNAP_SLOTS: u64 = 1024
 const SNAP_STRIDE: u64 = 8
+/// More commits than this are never in flight at once.
+const DONE_SLOTS: u64 = 4096
 /// Session without a snapshot slot.
 pub const NO_SLOT: u64 = std.u64.MAX
 
@@ -2102,8 +2134,12 @@ pub linear struct TxManager {
     pub visible_ts: Shared<Atomic<u64>>
     /// One cache line per session: 0 unclaimed, 1 idle, otherwise its snapshot + 1.
     pub snaps: Shared<Vec<Atomic<u64>>>
+    /// Finished commits that wait for an earlier one: position time % DONE_SLOTS holds the time.
+    pub done: Shared<Vec<Atomic<u64>>>
     /// Sessions beyond the slots that hold a snapshot; while there are any, nothing is cleaned up.
     pub unslotted: Shared<Atomic<u64>>
+    /// Slots from here on have never been used.
+    pub slot_top: Shared<Atomic<u64>>
     /// The WAL could not be written: no further commit becomes visible, a restart is needed.
     pub halted: Shared<Atomic<u64>>
     /// Writers inside [memory change .. WAL append] sections; a checkpoint waits until it is zero.
@@ -2123,7 +2159,9 @@ pub fn TxManager.new() -> TxManager {
         next_index_id: Shared.new_atomic(1),
         visible_ts: Shared.new_atomic(1),
         snaps: Shared.new(Vec.zeroed_atomic_u64(SNAP_SLOTS * SNAP_STRIDE)),
+        done: Shared.new(Vec.zeroed_atomic_u64(DONE_SLOTS)),
         unslotted: Shared.new_atomic(0),
+        slot_top: Shared.new_atomic(0),
         halted: Shared.new_atomic(0),
         writers: Shared.new_atomic(0),
         ckpt_closed: Shared.new_atomic(0),
@@ -2141,7 +2179,9 @@ pub fn TxManager.share(tm: TxManager) -> TxManager {
         next_index_id: tm.next_index_id.share(),
         visible_ts: tm.visible_ts.share(),
         snaps: tm.snaps.share(),
+        done: tm.done.share(),
         unslotted: tm.unslotted.share(),
+        slot_top: tm.slot_top.share(),
         halted: tm.halted.share(),
         writers: tm.writers.share(),
         ckpt_closed: tm.ckpt_closed.share(),
@@ -2151,7 +2191,7 @@ pub fn TxManager.share(tm: TxManager) -> TxManager {
 }
 
 pub fn TxManager.release(move tm: TxManager) {
-    let TxManager { next_tx_id, commit_ts, schema_version, next_table_id, next_index_id, visible_ts, snaps, unslotted, halted, writers, ckpt_closed, streaming, ckpt_lock } = tm
+    let TxManager { next_tx_id, commit_ts, schema_version, next_table_id, next_index_id, visible_ts, snaps, done, unslotted, slot_top, halted, writers, ckpt_closed, streaming, ckpt_lock } = tm
     Shared.release_atomic(move next_tx_id)
     Shared.release_atomic(move commit_ts)
     Shared.release_atomic(move schema_version)
@@ -2159,7 +2199,9 @@ pub fn TxManager.release(move tm: TxManager) {
     Shared.release_atomic(move next_index_id)
     Shared.release_atomic(move visible_ts)
     Shared.release(move snaps)
+    Shared.release(move done)
     Shared.release_atomic(move unslotted)
+    Shared.release_atomic(move slot_top)
     Shared.release_atomic(move halted)
     Shared.release_atomic(move writers)
     Shared.release_atomic(move ckpt_closed)
@@ -2198,6 +2240,12 @@ pub fn TxManager.claim_slot(tm: TxManager) -> u64 {
     let got = NO_SLOT
     Shared.with(tm.snaps) { v =>
         for i in 0..SNAP_SLOTS {
+            // Raise the bound first: a clean-up must not overlook a slot that is in use.
+            loop {
+                let top = s_atomic_load_u64(tm.slot_top, .SeqCst)
+                if top > i { break }
+                let _ = Shared.with(tm.slot_top) { a => a.compare_exchange(top, i + 1, .SeqCst, .Relaxed) }
+            }
             if v[i * SNAP_STRIDE].load(.Relaxed) == 0 && v[i * SNAP_STRIDE].compare_exchange(0, 1, .SeqCst, .Relaxed).1 { got = i; return }
         }
     }
@@ -2223,12 +2271,25 @@ pub fn TxManager.unpin(tm: TxManager, slot: u64) {
     else { Shared.with(tm.snaps) { v => v[slot * SNAP_STRIDE].store(1, .Release) } }
 }
 
+/// Keep the versions of snapshot `ts`, which is not older than any published one.
+pub fn TxManager.pin_at(tm: TxManager, slot: u64, ts: u64) {
+    if slot == NO_SLOT { let _ = s_atomic_add_u64(tm.unslotted, 1, .SeqCst) }
+    else { Shared.with(tm.snaps) { v => v[slot * SNAP_STRIDE].store(ts + 1, .SeqCst) } }
+}
+
+/// Statements (and transactions above READ COMMITTED) that hold a snapshot right now.
+pub fn TxManager.active_snapshots(tm: TxManager) -> u64 {
+    let n = s_atomic_load_u64(tm.unslotted, .SeqCst)
+    Shared.with(tm.snaps) { v => for i in 0..s_atomic_load_u64(tm.slot_top, .SeqCst) { if v[i * SNAP_STRIDE].load(.SeqCst) > 1 { n += 1 } } }
+    n
+}
+
 /// Every current and future snapshot is at least this new.
 pub fn TxManager.safe_ts(tm: TxManager) -> u64 {
     let safe = s_atomic_load_u64(tm.visible_ts, .SeqCst)
     if s_atomic_load_u64(tm.unslotted, .SeqCst) != 0 { return 0 }
     Shared.with(tm.snaps) { v =>
-        for i in 0..SNAP_SLOTS {
+        for i in 0..s_atomic_load_u64(tm.slot_top, .SeqCst) {
             let x = v[i * SNAP_STRIDE].load(.SeqCst)
             if x > 1 && x - 1 < safe { safe = x - 1 }
         }
@@ -2239,22 +2300,32 @@ pub fn TxManager.safe_ts(tm: TxManager) -> u64 {
 /// Wait until every snapshot includes commit `ts`; false when the database was halted instead.
 pub fn TxManager.wait_visible(tm: TxManager, ts: u64) -> bool {
     let spins: u64 = 0
+    let nap: u64 = 20_000
     while s_atomic_load_u64(tm.visible_ts, .Acquire) < ts {
         if s_atomic_load_u64(tm.halted, .Acquire) != 0 { return false }
         spins += 1
         if spins < 512 { continue }
         let f = std.sync.WaitFlag.new()
-        let _ = f.wait_timeout(20_000)
+        let _ = f.wait_timeout(nap)
+        if nap < 300_000 { nap *= 2 }
         std.sync.WaitFlag.close(move f)
     }
     true
 }
 
-/// Make commit `ts` part of new snapshots, after all earlier ones.
+/// Make commit `ts` part of new snapshots, after all earlier ones; false if the database was halted.
+/// Whoever finishes last publishes all finished commits, so nobody waits for a sleeping thread.
 pub fn TxManager.publish(tm: TxManager, ts: u64) -> bool {
-    if !tm.wait_visible(ts - 1) { return false }
-    s_atomic_store_u64(tm.visible_ts, ts, .SeqCst)
-    true
+    if ts > DONE_SLOTS && !tm.wait_visible(ts - DONE_SLOTS) { return false }
+    Shared.with(tm.done) { d =>
+        d[ts % DONE_SLOTS].store(ts, .SeqCst)
+        let v = s_atomic_load_u64(tm.visible_ts, .SeqCst)
+        while d[(v + 1) % DONE_SLOTS].load(.SeqCst) == v + 1 {
+            let _ = Shared.with(tm.visible_ts) { a => a.compare_exchange(v, v + 1, .SeqCst, .SeqCst) }
+            v = s_atomic_load_u64(tm.visible_ts, .SeqCst)
+        }
+    }
+    tm.wait_visible(ts)
 }
 
 @inline

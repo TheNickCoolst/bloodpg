@@ -2091,6 +2091,75 @@ priv fn column_default(db: Database, mut sess: SessionState, t: Table, c: ColDef
     coerce_col(c.default_value(), c)?
 }
 
+/// The rows of a table spread by a new integer key: (shards, rows, key is unique and never NULL).
+/// Runs with the write gate closed.
+pub fn Table.keyed_shards(t: Table, new_schema: TableSchema, pk_c: u64) -> (Vec<TableShard>, u64, bool) {
+    let estimated_rows: u64 = 0
+    for si in 0..TABLE_SHARDS { Shared.with_mutex(t.shards.view_linear()[si]) { mut sh => estimated_rows += sh.live_rows } }
+    let raw_fresh: Vec<TableShard> = Vec.with_capacity(TABLE_SHARDS)
+    let per_shard = estimated_rows / TABLE_SHARDS + 1
+    let init_cap: u64 = if per_shard > 256 { BLOCK_SIZE } else { 16 }
+    for _ in 0..TABLE_SHARDS {
+        let ns = TableShard.new()
+        ns.reserve_pk_int(per_shard)
+        raw_fresh.push(move ns)
+    }
+    // The rows only move: every snapshot keeps seeing them.
+    let snap = std.u64.MAX - 1
+    let migrate_cts: u64 = 1
+    let old_sv = t.shards.view_linear()
+    let valid_pk = true
+    let count: u64 = 0
+    for si in 0..old_sv.len() {
+        if !valid_pk { break }
+        Shared.with_mutex(old_sv[si]) { mut sh =>
+            for bi in 0..sh.blocks.len() {
+                if !valid_pk { break }
+                let rc = sh.blocks[bi].row_count
+                let all_vis = sh.blocks[bi].is_all_visible(snap)
+                let pk_cb = sh.blocks[bi].cols[pk_c]
+                for r in 0..rc {
+                    if !all_vis && !sh.is_row_visible(bi, r, 0, snap) { continue }
+                    if pk_cb.is_null(r) {
+                        valid_pk = false
+                        break
+                    }
+                    let pk_k: i64 = match pk_cb.kind {
+                        .I32 => pk_cb.i32s[r].to_i64()
+                        .I64 => pk_cb.i64s[r]
+                        _ => { valid_pk = false; break }
+                    }
+                    let dst = pk_shard_for_int(pk_k)
+                    let ok = sh.copy_row_into_new_int_pk(bi, r, pk_c, pk_k, new_schema, mut raw_fresh[dst], migrate_cts, init_cap)
+                    if !ok {
+                        valid_pk = false
+                        break
+                    }
+                    count += 1
+                }
+            }
+        }
+    }
+    (raw_fresh, count, valid_pk)
+}
+
+pub fn Table.put_shards(t: Table, move fresh: Vec<TableShard>) {
+    let raw_fresh = fresh
+    for si in 0..TABLE_SHARDS {
+        Shared.with_mutex(t.shards.view_linear()[si]) { mut dst =>
+            let src = std.mem.replace(mut raw_fresh[si], TableShard.new())
+            dst.blocks = src.blocks
+            dst.free_slots = src.free_slots
+            dst.undo_log = src.undo_log
+            dst.undo_free = []
+            dst.dead_rows = []
+            dst.pk_int = src.pk_int
+            dst.pk_text = src.pk_text
+            dst.live_rows = src.live_rows
+        }
+    }
+}
+
 priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { std.sys.Fs } fails { PgError } {
     let .Some(t) = db.get_table(table_name) else {
         fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
@@ -2100,7 +2169,6 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
         Table.release(move t)
         fail pg_err_owned("42703", "column \"$col_name\" does not exist")
     }
-    let estimated_rows = s_atomic_load_u64(t.row_count, .Relaxed)
     if old_schema.pk_col.is_some() {
         Table.release(move t)
         fail pg_err_owned("42P16", "multiple primary keys for table \"$table_name\" are not allowed")
@@ -2118,50 +2186,7 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
         new_schema.cols[pk_c].is_pk = true
         new_schema.cols[pk_c].is_unique = true
         new_schema.cols[pk_c].nullable = false
-        let raw_fresh: Vec<TableShard> = Vec.with_capacity(TABLE_SHARDS)
-        let per_shard = estimated_rows / TABLE_SHARDS + 1
-        let init_cap: u64 = if per_shard > 256 { BLOCK_SIZE } else { 16 }
-        for _ in 0..TABLE_SHARDS {
-            let ns = TableShard.new()
-            ns.reserve_pk_int(per_shard)
-            raw_fresh.push(move ns)
-        }
-        // The rows only move: every snapshot keeps seeing them.
-        let snap = db.tx_mgr.latest_ts()
-        let migrate_cts: u64 = 1
-        let old_sv = t.shards.view_linear()
-        let valid_pk = true
-        let count: u64 = 0
-        for si in 0..old_sv.len() {
-            if !valid_pk { break }
-            Shared.with_mutex(old_sv[si]) { mut sh =>
-                for bi in 0..sh.blocks.len() {
-                    if !valid_pk { break }
-                    let rc = sh.blocks[bi].row_count
-                    let all_vis = sh.blocks[bi].is_all_visible(snap)
-                    let pk_cb = sh.blocks[bi].cols[pk_c]
-                    for r in 0..rc {
-                        if !all_vis && !sh.is_row_visible(bi, r, 0, snap) { continue }
-                        if pk_cb.is_null(r) {
-                            valid_pk = false
-                            break
-                        }
-                        let pk_k: i64 = match pk_cb.kind {
-                            .I32 => pk_cb.i32s[r].to_i64()
-                            .I64 => pk_cb.i64s[r]
-                            _ => { valid_pk = false; break }
-                        }
-                        let dst = pk_shard_for_int(pk_k)
-                        let ok = sh.copy_row_into_new_int_pk(bi, r, pk_c, pk_k, new_schema, mut raw_fresh[dst], migrate_cts, init_cap)
-                        if !ok {
-                            valid_pk = false
-                            break
-                        }
-                        count += 1
-                    }
-                }
-            }
-        }
+        let (raw_fresh, count, valid_pk) = t.keyed_shards(new_schema, pk_c)
         if !valid_pk {
             Table.release(move t)
             fail pg_err("23505", "cannot create primary key with null or duplicate values")
@@ -2180,19 +2205,7 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
         Shared.with_mutex(t.meta) { mut m =>
             m.schema = new_schema.clone()
         }
-        for si in 0..TABLE_SHARDS {
-            Shared.with_mutex(t.shards.view_linear()[si]) { mut dst =>
-                let src = std.mem.replace(mut raw_fresh[si], TableShard.new())
-                dst.blocks = src.blocks
-                dst.free_slots = src.free_slots
-                dst.undo_log = src.undo_log
-                dst.undo_free = []
-                dst.dead_rows = []
-                dst.pk_int = src.pk_int
-                dst.pk_text = src.pk_text
-                dst.live_rows = src.live_rows
-            }
-        }
+        t.put_shards(move raw_fresh)
         s_atomic_store_u64(t.row_count, count, .Release)
         t.rebuild_indexes()
         Table.release(move t)

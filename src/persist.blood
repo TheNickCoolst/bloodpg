@@ -1,0 +1,403 @@
+namespace bloodpg
+
+// Durable state on disk: a checkpoint (all tables as of one moment) and the WAL written since.
+//
+// Checkpoint version 4 is "BPGCKPT4" followed by parts [kind:u8][length:u64][crc32c:u32][payload]:
+//   H  WAL position and commit time of the snapshot
+//   T  table definition and next serial value
+//   S  one shard of the last table: [shard:u32][rows:u64] then [position:u32][values] per row
+//   X  index definitions (their contents are rebuilt)
+//   E  end; without it the file is incomplete
+// The WAL is `pg_wal.log`. While a checkpoint is being written, the part before it is `pg_wal.old`.
+
+const PART_HEAD: u64 = 13
+const WAL_PIECE: u64 = 16_777_216
+/// WAL size at which a checkpoint is worth it, unless the last checkpoint was larger.
+const WAL_LIMIT: u64 = 134_217_728
+
+priv fn push_part(mut out: std.bytes.Bytes, kind: u8, payload: [u8]) {
+    out.push_byte(kind)
+    out.push_u64_le(payload.len())
+    out.push_u32_le(std.hash.crc32c(payload))
+    out.push_bytes(payload)
+}
+
+/// Write all committed data to a new checkpoint and drop the WAL it replaces. Writers only wait
+/// while the snapshot is taken; schema changes wait until the file is complete.
+pub fn Database.checkpoint(db: Database) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    if db.data_dir.len() == 0 { return }
+    let res: Result<(), std.sys.IoError> = .Ok(())
+    Shared.with_mutex(db.tx_mgr.ckpt_lock) { mut l =>
+        l = 1
+        s_atomic_store_u64(db.tx_mgr.ckpt_closed, 1, .SeqCst)
+        db.tx_mgr.wait_writers()
+        // A bulk COPY has rows in the WAL before its commit record. They would end up in the part
+        // that is dropped, so leave everything as it is; the next checkpoint catches up.
+        let ready = s_atomic_load_u64(db.tx_mgr.streaming, .SeqCst) == 0
+        let lsn: Result<u64, std.sys.IoError> = if ready { try db.wal.rotate() } else { .Ok(0) }
+        let snap = db.tx_mgr.latest_ts()
+        let slot = db.tx_mgr.claim_slot()
+        db.tx_mgr.pin_at(slot, snap)
+        s_atomic_store_u64(db.tx_mgr.ckpt_closed, 0, .SeqCst)
+        if ready {
+            match lsn {
+                .Ok(at) => res = try db.write_checkpoint(at, snap)
+                .Err(e) => res = .Err(e)
+            }
+        }
+        db.tx_mgr.unpin(slot)
+        db.tx_mgr.release_slot(slot)
+        if ready && res.is_ok() { res = try db.wal.drop_old() }
+    }
+    res?
+}
+
+/// The WAL has grown so much that a checkpoint pays off.
+pub fn Database.checkpoint_due(db: Database) -> bool {
+    let last = s_atomic_load_u64(db.ckpt_size, .Relaxed)
+    db.wal.since_checkpoint() > (if last > WAL_LIMIT { last } else { WAL_LIMIT })
+}
+
+priv fn Database.write_checkpoint(db: Database, lsn: u64, snap: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(std.path.join(db.data_dir, "checkpoint.bpg"), 0o600)?
+    let size: u64 = 0
+    let r = try db.write_parts(f, lsn, snap, mut size)
+    if r is .Err(e) {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    }
+    std.sys.AtomicFile.commit_durable(move f, .Ordered)?
+    s_atomic_store_u64(db.ckpt_size, size, .Relaxed)
+}
+
+priv fn Database.write_parts(db: Database, f: std.sys.AtomicFile, lsn: u64, snap: u64, mut size: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let p = std.bytes.Bytes.with_capacity(4096)
+    out.push_bytes(b"BPGCKPT4")
+    p.push_u64_le(lsn)
+    p.push_u64_le(snap)
+    push_part(mut out, 'H', p.view_of())
+    let kept: Vec<u32> = []
+    for s in db.list_table_schemas() {
+        if s.is_temp { continue }
+        let .Some(t) = db.get_table_by_id(s.id) else { continue }
+        kept.push(s.id)
+        p.clear()
+        encode_schema(s, mut p)
+        p.push_u64_le(t.get_serial().to_u64())
+        push_part(mut out, 'T', p.view_of())
+        // A few shards at a time, so that memory use stays small.
+        let at: u64 = 0
+        let err: Option<std.sys.IoError> = .None
+        while at < TABLE_SHARDS && err is .None {
+            let group: Vec<u64> = []
+            for k in at..(if at + 8 < TABLE_SHARDS { at + 8 } else { TABLE_SHARDS }) { group.push(k) }
+            at += 8
+            let parts = std.tasks.par_map(group.view_of()) { si => encode_shard(t, s.cols.len(), si, snap) }
+            for b in parts {
+                if b.len() == 0 || err.is_some() { continue }
+                push_part(mut out, 'S', b.view_of())
+                if out.len() >= 1_048_576 {
+                    size += out.len()
+                    if (try f.write_all(out.view_of())) is .Err(e) { err = .Some(e.clone()) }
+                    out.clear()
+                }
+            }
+        }
+        Table.release(move t)
+        if err is .Some(e) { fail e.clone() }
+    }
+    p.clear()
+    let defs: Vec<IndexSchema> = []
+    for ix in db.list_table_indexes() { if kept.contains(ix.table_id) { defs.push(clone_index_schema(ix)) } }
+    p.push_u32_le(defs.len().to_u32())
+    for ix in defs { encode_index_schema(ix, mut p) }
+    push_part(mut out, 'X', p.view_of())
+    push_part(mut out, 'E', b"")
+    size += out.len()
+    f.write_all(out.view_of())?
+}
+
+/// The rows of one shard as the snapshot sees them; empty if there are none.
+priv fn encode_shard(t: Table, ncols: u64, si: u64, snap: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let bi: u64 = 0
+    loop {
+        let more = false
+        // One block per lock: writers never wait for a whole shard.
+        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+            if bi >= sh.blocks.len() { return }
+            more = true
+            for r in 0..sh.blocks[bi].row_count {
+                let state = sh.row_state(bi, r, 0, snap)
+                if state == 0 { continue }
+                if n == 0 { out.push_u32_le(si.to_u32()); out.push_u64_le(0) }
+                n += 1
+                out.push_u32_le(pack_local_row(bi, r).to_u32())
+                for c in 0..ncols {
+                    encode_value(if state == 1 { sh.blocks[bi].cols[c].get_value(r) } else { sh.read_col_mvcc(bi, r, c, 0, snap) }, mut out)
+                }
+            }
+        }
+        if !more { break }
+        bi += 1
+    }
+    if n > 0 { out.put_u64_le(4, n) }
+    out
+}
+
+priv fn damaged() -> PgError { pg_err("XX001", "the checkpoint file is damaged") }
+
+/// What recovery has found out so far.
+pub struct Recovered {
+    pub lsn: u64 = 0
+    pub max_table: u32 = 0
+    pub max_index: u32 = 0
+    pub max_tx: u64 = 0
+}
+
+/// Load a version 4 checkpoint. The file is read part by part; shards are decoded in parallel.
+pub fn Database.load_parts(db: Database, path: str, mut got: Recovered) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, PgError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let r: Result<(), PgError> = try {
+        db.load_parts_from(fd, mut got) catch {
+            std.sys.IoError { path, .. } => fail pg_err_owned("58030", "could not read \"$path\"")
+            PgError { code, message } => fail PgError { code, message }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+priv fn Database.load_parts_from(db: Database, fd: std.os.Fd, mut got: Recovered) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, PgError } {
+    let size = std.sys.Fs.size(fd)?
+    s_atomic_store_u64(db.ckpt_size, size, .Relaxed)
+    let at: u64 = 8
+    let head = std.bytes.Bytes.new()
+    let ended = false
+    let schema = TableSchema { id: 0, name: "", cols: [] }
+    let shards: Vec<std.bytes.Bytes> = []
+    let held: u64 = 0
+    while !ended {
+        head.clear()
+        if std.sys.Fs.read_at(fd, at, PART_HEAD, mut head)? != PART_HEAD { fail damaged() }
+        let pos: u64 = 1
+        let kind = head.view_of()[0]
+        let len = read_u64_le(head.view_of(), mut pos)?
+        let crc = read_u32_le(head.view_of(), mut pos)?
+        if len > size - at - PART_HEAD { fail damaged() }
+        // Decode what is collected before the table changes or too much piles up.
+        if shards.len() > 0 && (kind != 'S' || held > 67_108_864) {
+            db.load_shards(schema, shards)?
+            shards = []
+            held = 0
+        }
+        let body = std.bytes.Bytes.with_capacity(len)
+        if std.sys.Fs.read_at(fd, at + PART_HEAD, len, mut body)? != len { fail damaged() }
+        at += PART_HEAD + len
+        if std.hash.crc32c(body.view_of()) != crc { fail damaged() }
+        let p: u64 = 0
+        match kind {
+            'H' => {
+                got.lsn = read_u64_le(body.view_of(), mut p)?
+                s_atomic_store_u64(db.tx_mgr.commit_ts, read_u64_le(body.view_of(), mut p)?, .Release)
+            }
+            'T' => {
+                schema = decode_schema(body.view_of(), mut p)?
+                let serial = read_u64_le(body.view_of(), mut p)?.to_i64()
+                if schema.id > got.max_table { got.max_table = schema.id }
+                let t = Table.new(schema)
+                Shared.with_mutex(t.meta) { mut m => m.next_serial = serial }
+                Shared.with_mutex(db.catalog) { mut core =>
+                    core.tables_by_name.insert(schema.name.clone(), schema.id)
+                    core.tables.push_linear(move t)
+                }
+            }
+            'S' => { held += len; shards.push(move body) }
+            'X' => {
+                for _ in 0..read_u32_le(body.view_of(), mut p)? {
+                    let ix = decode_index_schema(body.view_of(), mut p, true)?
+                    if ix.id > got.max_index { got.max_index = ix.id }
+                    attach_recovered_index(db, move ix)
+                }
+            }
+            'E' => ended = true
+            _ => fail damaged()
+        }
+    }
+}
+
+priv fn Database.load_shards(db: Database, schema: TableSchema, shards: Vec<std.bytes.Bytes>) needs { std.tasks.Tasks } fails { PgError } {
+    let .Some(t) = db.get_table_by_id(schema.id) else { fail damaged() }
+    let ts = db.tx_mgr.latest_ts()
+    let done = std.tasks.par_map(shards.view_of()) { b =>
+        let r: Result<(), PgError> = try { load_shard(t, schema, b.view_of(), ts)? }
+        r
+    }
+    Table.release(move t)
+    for r in done { if r is .Err(e) { fail e.clone() } }
+}
+
+priv fn load_shard(t: Table, schema: TableSchema, raw: [u8], ts: u64) fails { PgError } {
+    let p: u64 = 0
+    let si = read_u32_le(raw, mut p)?.to_u64()
+    let n = read_u64_le(raw, mut p)?
+    if si >= TABLE_SHARDS { fail damaged() }
+    let row: Vec<Value> = Vec.with_capacity(schema.cols.len())
+    Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        if schema.pk_col is .Some(c) { if !(schema.cols[c].ty is .Text) { sh.reserve_pk_int(n) } }
+        for _ in 0..n {
+            let lr = read_u32_le(raw, mut p)?.to_u64()
+            row.clear()
+            for _ in schema.cols { row.push(decode_value(raw, mut p)?) }
+            sh.place_row(schema, row.view_of(), lr, ts)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- WAL replay
+
+/// Read the next piece of the WAL from `at`: its complete, valid records. False at the end.
+priv fn read_wal(fd: std.os.Fd, mut at: u64, mut buf: std.bytes.Bytes, mut recs: Vec<WalRecord>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want = WAL_PIECE
+    loop {
+        buf.clear()
+        let n = std.sys.Fs.read_at(fd, at, want, mut buf)?
+        let (r, end) = scan_wal_records_offset(buf.view_of())
+        // A single record can be longer than a piece.
+        if end == 0 && n == want { want *= 4; continue }
+        recs = r
+        at += end
+        return end > 0
+    }
+}
+
+/// Apply everything the WAL file at `path` has beyond the checkpoint. A torn end of the live WAL is
+/// cut off; `complete` files must be valid to the end.
+pub fn Database.replay_file(db: Database, path: str, complete: bool, mut got: Recovered) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, PgError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let r: Result<(), PgError> = try {
+        db.replay_from(fd, complete, mut got) catch {
+            std.sys.IoError { path, .. } => fail pg_err_owned("58030", "could not read \"$path\"")
+            PgError { code, message } => fail PgError { code, message }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+priv fn Database.replay_from(db: Database, fd: std.os.Fd, complete: bool, mut got: Recovered) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, PgError } {
+    let buf = std.bytes.Bytes.new()
+    let recs: Vec<WalRecord> = []
+    // First pass: check every record and find the transactions that never committed.
+    let open_tx: Set<u64> = Set.new()
+    let at: u64 = 0
+    let end_lsn: u64 = 0
+    while read_wal(fd, mut at, mut buf, mut recs)? {
+        let last: u64 = 0
+        for r in recs {
+            if r.tx_id == 0 { continue }
+            if r.tx_id > got.max_tx { got.max_tx = r.tx_id }
+            if r.op == WAL_COMMIT { let _ = open_tx.remove(r.tx_id); last = 0 } else if r.tx_id != last { let _ = open_tx.insert(r.tx_id); last = r.tx_id }
+        }
+        let z = recs[recs.len() - 1]
+        end_lsn = z.lsn + WAL_HDR_LEN + z.payload_len
+    }
+    if at < std.sys.Fs.size(fd)? {
+        if complete { fail pg_err("XX001", "pg_wal.old is damaged; restore a backup or remove the file to accept losing the changes after the damage") }
+        std.sys.Fs.truncate(fd, at)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    // Second pass: apply. Definitions change alone, rows in parallel by shard.
+    let ts = db.tx_mgr.alloc_commit_ts()
+    let from_lsn = got.lsn
+    at = 0
+    while read_wal(fd, mut at, mut buf, mut recs)? {
+        let rows: Vec<WalRecord> = []
+        for r in recs {
+            if r.lsn < from_lsn || r.op == WAL_COMMIT || (r.tx_id != 0 && open_tx.contains(r.tx_id)) { continue }
+            if r.tx_id != 0 { rows.push(r); continue }
+            db.replay_rows(buf.view_of(), rows, ts)?
+            rows.clear()
+            db.replay_ddl(buf.view_of(), r, mut got.max_table, mut got.max_index)?
+        }
+        db.replay_rows(buf.view_of(), rows, ts)?
+    }
+    if end_lsn > got.lsn { got.lsn = end_lsn }
+}
+
+priv fn Database.replay_rows(db: Database, raw: [u8], recs: Vec<WalRecord>, ts: u64) needs { std.tasks.Tasks } fails { PgError } {
+    if recs.len() == 0 { return }
+    let ids: Vec<u32> = []
+    for r in recs {
+        let p = r.payload_start
+        let id = read_u32_le(raw, mut p)?
+        if (ids.len() == 0 || ids[ids.len() - 1] != id) && !ids.contains(id) { ids.push(id) }
+    }
+    let tables: Vec<Table> = Vec.new_linear()
+    let schemas: Vec<TableSchema> = []
+    for id in ids { if db.get_table_by_id(id) is .Some(t) { schemas.push(t.schema_copy()); tables.push_linear(move t) } }
+    let ways: Vec<u64> = []
+    let n: u64 = if recs.len() < 1000 { 1 } else { 32 }
+    for k in 0..n { ways.push(k) }
+    let tv = tables.view_linear()
+    let done = std.tasks.par_map(ways.view_of()) { k =>
+        let serials: Vec<i64> = Vec.filled(schemas.len(), 0)
+        let r: Result<Vec<i64>, PgError> = try {
+            let vals: Vec<Value> = []
+            for r in recs {
+                let p = r.payload_start
+                let id = read_u32_le(raw, mut p)?
+                let key = read_u64_le(raw, mut p)?
+                let si = (if r.op == WAL_INSERT_AT { global_shard(key) } else { key }) & SHARD_MASK
+                if si % n != k { continue }
+                for ti in 0..schemas.len() {
+                    if schemas[ti].id != id { continue }
+                    Shared.with_mutex(tv[ti].shards.view_linear()[si]) { mut sh => replay_row(mut sh, schemas[ti], r.op, key, raw[p..r.payload_start + r.payload_len], ts, mut vals, mut serials[ti])? }
+                    break
+                }
+            }
+            serials
+        }
+        r
+    }
+    let err: Option<PgError> = .None
+    for r in done {
+        match r {
+            .Ok(ss) => for ti in 0..ss.len() { if ss[ti] > 0 { tv[ti].bump_serial_if_below(ss[ti]) } }
+            .Err(e) => err = .Some(e.clone())
+        }
+    }
+    Vec.drain_with(move tables) { move t => Table.release(move t) }
+    if err is .Some(e) { fail e.clone() }
+}
+
+/// Apply one row change; `rest` is the payload after table id and position.
+priv fn replay_row(mut sh: TableShard, s: TableSchema, op: u8, key: u64, rest: [u8], ts: u64, mut vals: Vec<Value>, mut serial: i64) fails { PgError } {
+    let p: u64 = 0
+    if op == WAL_INSERT || op == WAL_INSERT_AT {
+        let n = read_u32_le(rest, mut p)?.to_u64()
+        vals.clear()
+        for c in 0..n {
+            let v = decode_value(rest, mut p)?
+            if c < s.cols.len() {
+                if op == WAL_INSERT { v = upgrade_value(v, s.cols[c].ty) }
+                if s.cols[c].is_serial && v is .Int(x) && x > serial { serial = x }
+            }
+            vals.push(move v)
+        }
+        if op == WAL_INSERT { let _ = sh.insert_row(s, vals.view_of(), 0, ts) } else { sh.place_row(s, vals.view_of(), global_local(key), ts) }
+        return
+    }
+    let lr = read_u64_le(rest, mut p)?
+    let bi = row_block(lr)
+    if bi >= sh.blocks.len() || row_slot(lr) >= sh.blocks[bi].row_count { return }
+    if op == WAL_DELETE { sh.delete_row(s, lr, 0, ts) }
+    if op == WAL_UPDATE {
+        for _ in 0..read_u32_le(rest, mut p)? {
+            let c = read_u32_le(rest, mut p)?.to_u64()
+            sh.update_committed(lr, c, upgrade_value(decode_value(rest, mut p)?, sh.blocks[bi].cols[c].ty), ts)
+        }
+    }
+}

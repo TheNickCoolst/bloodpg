@@ -245,6 +245,8 @@ priv fn run_database(o: RunOptions) -> u8 needs { std.sys.Host, std.tasks.Tasks 
     }
 
     let srv_res = try serve_tcp(db, o.host, o.port, o.sync_on)
+    // The next start then has nothing to repeat.
+    if db.wal.since_checkpoint() > 0 && (try db.checkpoint()) is .Err(_) { std.sys.Stdio.eprintln("bloodpg: checkpoint at shutdown failed; the WAL is kept") }
     Database.release(move db)
     match move srv_res {
         .Ok(()) => 0

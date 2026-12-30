@@ -505,6 +505,11 @@ pub fn handle_connection(
         let ok2 = ensure_bytes(fd, mut rx, total) ?? false
         if !ok2 { break }
 
+        if s_atomic_load_u64(db.shutdown_flag, .Acquire) != 0 && tag != 'X' {
+            encode_error(mut tx, "57P01", "terminating connection due to administrator command")
+            let _ = try send_all_buf(fd, mut tx)
+            break
+        }
         if ignore_until_sync && tag != 'S' && tag != 'X' {
             rx.consume(total)
             continue
@@ -1072,6 +1077,14 @@ priv fn decode_wire_param(raw: [u8], fmt: i16, oid: u32) -> Value fails { PgErro
 }
 
 /// Start a multi-threaded PostgreSQL v3 TCP server accepting concurrent clients via PoolTasks.
+const MAX_CONNECTIONS: u64 = 1000
+
+priv fn refuse_connection(fd: std.os.Fd) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    encode_error(mut out, "53300", "sorry, too many clients already")
+    let _ = try send_all_buf(fd, mut out)
+}
+
 pub fn serve_tcp(
     db: Database,
     host: str,
@@ -1086,38 +1099,38 @@ pub fn serve_tcp(
     s_atomic_store_u64(db.listen_port, actual_port.to_u64(), .Release)
     std.sys.Stdio.eprintln("bloodpg 0.1.0 listening on $host:$actual_port (PostgreSQL 17.2 wire v3, sync=${default_sync})")
     let pid_counter = Shared.new_atomic(1000i32)
-    let worker_count: u64 = 64
-    let accept_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(256)
-    let db_ch: std.sync.Channel<Database> = std.sync.Channel.new(worker_count)
-    for _ in 0..worker_count {
+    // One worker per connection, started when all existing ones are busy.
+    let open_conns = Shared.new_atomic(0u64)
+    let accept_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(MAX_CONNECTIONS)
+    let db_ch: std.sync.Channel<Database> = std.sync.Channel.new(MAX_CONNECTIONS + 1)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let workers: u64 = 0
+        // Keeps the WAL short in the background; sessions go on meanwhile.
         match move db_ch.try_send(db.share()) {
             .Ok(()) => ()
             .Err(.Closed { item }) => Database.release(move item)
             .Err(.Full { item }) => Database.release(move item)
         }
-    }
-    scope {
-        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        for _ in 0..worker_count {
-            tasks.push_linear(fork {
-                let db_res = try db_ch.recv()
-                match move db_res {
-                    .Ok(db_w) => {
-                        loop {
-                            let fd_res = try accept_ch.recv()
-                            let .Ok(client_fd) = fd_res else {
-                                break
-                            }
-                            let pid = Shared.with(pid_counter) { a => a.fetch_add(1, .Relaxed) }
-                            handle_connection(db_w, client_fd, pid, default_sync)
-                            std.sys.Net.close_quiet(move client_fd)
+        tasks.push_linear(fork {
+            match move (try db_ch.recv()) {
+                .Ok(d) => {
+                    let pause: u64 = 0
+                    while s_atomic_load_u64(d.shutdown_flag, .Acquire) == 0 {
+                        let f = std.sync.WaitFlag.new()
+                        let _ = f.wait_timeout(100_000_000)
+                        std.sync.WaitFlag.close(move f)
+                        if pause > 0 { pause -= 1; continue }
+                        if d.checkpoint_due() && (try d.checkpoint()) is .Err(_) {
+                            std.sys.Stdio.eprintln("bloodpg: automatic checkpoint failed; the WAL is kept, next attempt in 30 s")
+                            pause = 300
                         }
-                        Database.release(move db_w)
                     }
-                    .Err(_) => ()
+                    Database.release(move d)
                 }
-            })
-        }
+                .Err(_) => ()
+            }
+        })
         loop {
             let acc_res = try std.sys.Net.accept(listener)
             let .Ok(client_fd) = acc_res else {
@@ -1126,6 +1139,36 @@ pub fn serve_tcp(
             if s_atomic_load_u64(db.shutdown_flag, .Acquire) != 0 {
                 std.sys.Net.close_quiet(move client_fd)
                 break
+            }
+            if s_atomic_add_u64(open_conns, 1, .AcqRel) >= MAX_CONNECTIONS {
+                refuse_connection(client_fd)
+                std.sys.Net.close_quiet(move client_fd)
+                let _ = s_atomic_add_u64(open_conns, 0u64.wrapping_sub(1), .AcqRel)
+                continue
+            }
+            if s_atomic_load_u64(open_conns, .Acquire) > workers {
+                match move db_ch.try_send(db.share()) {
+                    .Ok(()) => ()
+                    .Err(.Closed { item }) => Database.release(move item)
+                    .Err(.Full { item }) => Database.release(move item)
+                }
+                workers += 1
+                tasks.push_linear(fork {
+                    match move (try db_ch.recv()) {
+                        .Ok(db_w) => {
+                            loop {
+                                let fd_res = try accept_ch.recv()
+                                let .Ok(fd) = fd_res else { break }
+                                let pid = Shared.with(pid_counter) { a => a.fetch_add(1, .Relaxed) }
+                                handle_connection(db_w, fd, pid, default_sync)
+                                std.sys.Net.close_quiet(move fd)
+                                let _ = s_atomic_add_u64(open_conns, 0u64.wrapping_sub(1), .AcqRel)
+                            }
+                            Database.release(move db_w)
+                        }
+                        .Err(_) => ()
+                    }
+                })
             }
             match move accept_ch.send(move client_fd) {
                 .Ok(()) => ()
@@ -1140,11 +1183,18 @@ pub fn serve_tcp(
         }
         accept_ch.close()
         db_ch.close()
+        // Let running statements finish, then end the waits of idle connections.
+        for _ in 0..150 {
+            if db.tx_mgr.active_snapshots() == 0 { break }
+            let _ = try std.tasks.sleep(std.time.Duration { ns: 20_000_000 })
+        }
+        std.tasks.scope_token().cancel()
         Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
     }
     std.sync.Channel.close_drain(move accept_ch) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sync.Channel.close_drain(move db_ch) { move d => Database.release(move d) }
     Shared.release_atomic(move pid_counter)
+    Shared.release_atomic(move open_conns)
     std.sys.Net.close_quiet(move listener)
 }
 

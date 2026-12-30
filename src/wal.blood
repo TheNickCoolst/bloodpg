@@ -141,6 +141,8 @@ pub struct WalCore {
     pub flush_generation: u64 = 0
     /// A write or fsync failed. What reached the disk is unknown, so nothing more is written.
     pub failed: bool = false
+    /// Bytes written since the last checkpoint.
+    pub since_ckpt: u64 = 0
 }
 
 priv fn wal_failed() -> std.sys.IoError { std.sys.IoError { kind: .Other { code: 5 }, path: "wal.bpg" } }
@@ -168,7 +170,10 @@ pub fn WalWriter.share(w: WalWriter) -> WalWriter {
     }
 }
 
-pub fn WalWriter.open(path: str, initial_lsn: u64, sync_on: bool) -> WalWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+/// `size`: bytes the existing WAL already has.
+pub fn WalWriter.open(path: str, initial_lsn: u64, sync_on: bool, size: u64) -> WalWriter needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Creating the file this way also makes its directory entry durable.
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.write_durable(path, b"", .Ordered)? }
     let fd = std.sys.Fs.open(path, .Append)?
     let core = WalCore {
         path: path.clone(),
@@ -184,6 +189,7 @@ pub fn WalWriter.open(path: str, initial_lsn: u64, sync_on: bool) -> WalWriter n
         bytes_written: 0,
         enabled: true,
         flush_generation: 0,
+        since_ckpt: size,
     }
     WalWriter {
         core: Shared.new_mutex(move core),
@@ -285,6 +291,7 @@ pub fn WalWriter.append_buffered(w: WalWriter, mut batch: std.bytes.Bytes) -> u6
         if !c.enabled { return }
         target_lsn = patch_wal_batch(mut batch, c.next_lsn)
         c.pending.push_bytes(batch.view_of())
+        c.since_ckpt += target_lsn - c.next_lsn
         c.next_lsn = target_lsn
         c.commits_total += 1
     }
@@ -382,13 +389,9 @@ priv fn WalWriter.flush_as_leader(
     let io_res: Result<(), std.sys.IoError> = try {
         Shared.with_mutex(w.io_lock) { mut cell =>
             if cell.fd is .Some(fd) {
-                if written_bytes > 0 {
-                    std.sys.Fs.write_all(fd, buf.view_of())?
-                }
-                if do_sync {
-                    std.sys.Fs.sync(fd, sync_mode)?
-                }
-            }
+                if written_bytes > 0 { std.sys.Fs.write_all(fd, buf.view_of())? }
+                if do_sync { std.sys.Fs.sync(fd, sync_mode)? }
+            } else { fail wal_failed() }
         }
     }
     let wait_slot: Shared<std.sync.WaitFlag> = Shared.new(std.sync.WaitFlag.new())
@@ -495,45 +498,44 @@ pub fn WalWriter.flush_all(w: WalWriter) needs { std.sys.Fs } fails { std.sys.Io
     }
 }
 
-/// Reset and truncate the WAL file after a completed durable checkpoint.
-/// Only valid while the checkpoint gate is closed: records appended after `new_lsn` would be lost.
-pub fn WalWriter.truncate_after_checkpoint(w: WalWriter, new_lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Continue in a new file, so that everything before the returned position can be dropped after a
+/// checkpoint. Only while the write gate is closed. If the part before is still there because an
+/// earlier checkpoint failed, the current file simply goes on.
+pub fn WalWriter.rotate(w: WalWriter) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     loop {
         w.flush_all()?
         let busy = false
-        Shared.with_mutex(w.core) { c =>
-            busy = c.flushing || c.pending.len() > 0
-        }
+        Shared.with_mutex(w.core) { c => busy = c.flushing || c.pending.len() > 0 }
         if !busy { break }
     }
     let path: str = ""
-    let enabled = false
-    Shared.with_mutex(w.core) { mut c =>
-        enabled = c.enabled
-        path = c.path.clone()
-        c.next_lsn = new_lsn
-    }
-    if !enabled { return }
+    let lsn: u64 = 0
+    Shared.with_mutex(w.core) { c => path = c.path.clone(); lsn = c.next_lsn }
+    if std.sys.Fs.exists(old_wal_path(path))? { return lsn }
     Shared.with_mutex(w.io_lock) { mut cell =>
-        let prev = std.mem.replace(mut cell.fd, .None)
-        match move prev {
-            .Some(old_fd) => std.sys.Fs.close_quiet(move old_fd)
-            .None => ()
-        }
-        let fresh = std.sys.Fs.open(path, .Truncate)?
-        let sync_res = try std.sys.Fs.sync(fresh, .Ordered)
-        if sync_res is .Err(e) {
-            std.sys.Fs.close_quiet(move fresh)
-            fail e
-        }
-        let empty = std.mem.replace(mut cell.fd, .Some(move fresh))
-        match move empty {
-            .Some(e_fd) => std.sys.Fs.close_quiet(move e_fd)
-            .None => ()
-        }
+        std.sys.Fs.rename(path, old_wal_path(path))?
+        match move std.mem.replace(mut cell.fd, .None) { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () }
+        // Without its directory entry on disk, commits in the new file could be lost.
+        std.sys.Fs.write_durable(path, b"", .Ordered)?
+        match move std.mem.replace(mut cell.fd, .Some(std.sys.Fs.open(path, .Append)?)) { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () }
     }
-    s_atomic_store_u64(w.written_lsn, new_lsn, .Release)
-    s_atomic_store_u64(w.durable_lsn, new_lsn, .Release)
+    Shared.with_mutex(w.core) { mut c => c.since_ckpt = 0 }
+    lsn
+}
+
+priv fn old_wal_path(live: str) -> str { live.replace("pg_wal.log", "pg_wal.old") }
+
+/// The checkpoint is complete: the WAL before it is not needed any more.
+pub fn WalWriter.drop_old(w: WalWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = ""
+    Shared.with_mutex(w.core) { c => path = c.path.clone() }
+    if std.sys.Fs.exists(old_wal_path(path))? { std.sys.Fs.remove(old_wal_path(path))? }
+}
+
+pub fn WalWriter.since_checkpoint(w: WalWriter) -> u64 {
+    let n: u64 = 0
+    Shared.with_mutex(w.core) { c => if c.enabled && !c.failed { n = c.since_ckpt } }
+    n
 }
 
 pub fn WalWriter.set_sync(w: WalWriter, sync_on: bool) {

@@ -233,7 +233,7 @@ test "mvcc: transactions rollback savepoint snapshot isolation" {
     }
 }
 
-priv fn open_test_db(dp: str, sync_on: bool) -> Database needs { std.sys.Fs, std.sys.Random } fails { PgError } {
+priv fn open_test_db(dp: str, sync_on: bool) -> Database needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PgError } {
     Database.open(dp, "postgres", sync_on) catch {
         std.sys.IoError { .. } => fail pg_err("XX000", "io error opening test db")
         PgError { code, message } => fail PgError { code, message }
@@ -1224,4 +1224,50 @@ priv fn protocol_types(db: Database, mut sess: SessionState) needs { std.sys.Fs,
         assert(describe_stmt(db, mut sess, parse_sql("DELETE FROM p")?[0])? is .None)
     }
     assert(r.is_ok())
+}
+
+priv fn wal_parts(dir: str) needs { std.sys.Host, std.tasks.Tasks } fails { PgError, std.sys.IoError } {
+    let sql = "SELECT count(*), sum(v), min(t), max(t) FROM w"
+    let db = Database.open(dir, "postgres", true)?
+    let sess = SessionState.new(true, 61, "postgres")
+    let _ = must_q(db, mut sess, "CREATE TABLE w (id int, v numeric(10,2), t text)")
+    let _ = must_q(db, mut sess, "INSERT INTO w SELECT g, g * 0.5, 'row ' || g FROM generate_series(1, 3000) g")
+    let _ = must_q(db, mut sess, "CHECKPOINT")
+    let _ = must_q(db, mut sess, "ALTER TABLE w ADD PRIMARY KEY (id)")
+    let _ = must_q(db, mut sess, "UPDATE w SET v = v + 1 WHERE id % 2 = 0")
+    // As if the server died while a checkpoint was being written: both WAL parts are needed.
+    assert((try db.wal.rotate()).is_ok())
+    let _ = must_q(db, mut sess, "DELETE FROM w WHERE id > 2990")
+    let _ = must_q(db, mut sess, "INSERT INTO w VALUES (5000, 7, 'zz')")
+    let want = q_text(db, mut sess, sql)
+    Database.release(move db)
+    assert(std.sys.Fs.exists("$dir/pg_wal.old")?)
+    for round in 0..3 {
+        let again = Database.open(dir, "postgres", true)?
+        let s2 = SessionState.new(true, 62, "postgres")
+        let got = q_text(again, mut s2, sql)
+        let hit = q_text(again, mut s2, "SELECT v, t FROM w WHERE id = 2")
+        if round > 0 { assert((try again.checkpoint()).is_ok()) }
+        Database.release(move again)
+        assert(got == want && hit == "2.00|row 2")
+    }
+    assert(!(std.sys.Fs.exists("$dir/pg_wal.old")?))
+    assert(std.sys.Fs.stat("$dir/pg_wal.log")?.len == 0)
+}
+
+test "recovery: an interrupted checkpoint leaves two WAL parts that both count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        wal_parts("${std.test.TempDir.keep(std.test.TempDir.new()?)}/db")?
+    }
+}
+
+test "storage: overwritten text does not pile up and shared text stays intact" {
+    let cb = ColumnBlock.new(.Text, 16)
+    for i in 0..200 { cb.push_value(.Text(if i < 100 { "same" } else { "own $i" })) }
+    for round in 0..400 { for i in 50..150 { cb.set_value(i, .Text("round $round of slot $i, long enough to matter")) } }
+    assert(cb.text_data.len() < 60_000)
+    for i in 0..200 {
+        let want: str = if i < 50 { "same" } else if i < 150 { "round 399 of slot $i, long enough to matter" } else { "own $i" }
+        assert(cb.get_value(i).to_owned_str() == want)
+    }
 }

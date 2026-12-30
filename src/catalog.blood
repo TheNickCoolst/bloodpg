@@ -66,6 +66,8 @@ pub linear struct Database {
     /// Secret and counter behind gen_random_uuid() and random().
     pub rand_key: [u8; 32]
     pub rand_ctr: Shared<Atomic<u64>>
+    /// Size of the last checkpoint.
+    pub ckpt_size: Shared<Atomic<u64>>
 }
 
 /// 32 unpredictable bytes: BLAKE3 keyed with a per-process secret over a counter.
@@ -98,11 +100,12 @@ pub fn Database.share(db: Database) -> Database {
         listen_port: db.listen_port.share(),
         rand_key: db.rand_key,
         rand_ctr: db.rand_ctr.share(),
+        ckpt_size: db.ckpt_size.share(),
     }
 }
 
 pub fn Database.release(move db: Database) needs { std.sys.Fs } {
-    let Database { catalog, wal, tx_mgr, plan_cache, data_dir: _, db_name: _, active_conns, total_queries, shutdown_flag, listen_port, rand_key: _, rand_ctr } = db
+    let Database { catalog, wal, tx_mgr, plan_cache, data_dir: _, db_name: _, active_conns, total_queries, shutdown_flag, listen_port, rand_key: _, rand_ctr, ckpt_size } = db
     Shared.release_mutex_with(move catalog) { move core =>
         let CatalogCore { tables_by_name: _, tables, indexes_by_name: _, index_schemas: _, db_name: _, data_dir: _ } = core
         Vec.drain_with(move tables) { move t => Table.release(move t) }
@@ -115,6 +118,7 @@ pub fn Database.release(move db: Database) needs { std.sys.Fs } {
     Shared.release_atomic(move shutdown_flag)
     Shared.release_atomic(move listen_port)
     Shared.release_atomic(move rand_ctr)
+    Shared.release_atomic(move ckpt_size)
 }
 
 /// Create a pure in-memory database (no disk I/O).
@@ -141,24 +145,17 @@ pub fn Database.memory(db_name: str) -> Database needs { std.sys.Random } fails 
         listen_port: Shared.new_atomic(0),
         rand_key,
         rand_ctr: Shared.new_atomic(0),
+        ckpt_size: Shared.new_atomic(0),
     }
 }
 
 /// Open or initialize a durable database directory, loading checkpoint + replaying committed WAL records.
-pub fn Database.open(data_dir: str, db_name: str, sync_on: bool) -> Database needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, PgError } {
+pub fn Database.open(data_dir: str, db_name: str, sync_on: bool) -> Database needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, PgError } {
     std.sys.Fs.make_dir_all(data_dir)?
     let rand_key = new_rand_key()?
     let wal_path = std.path.join(data_dir, "pg_wal.log")
     let ckpt_path = std.path.join(data_dir, "checkpoint.bpg")
-    let start_lsn: u64 = 0
-    let max_tid: u32 = 0
-    let max_iid: u32 = 0
-    // 1. Load durable checkpoint snapshot if present
-    let has_ckpt = std.sys.Fs.exists(ckpt_path) ?? false
-    let ckpt_raw: Vec<u8> = if has_ckpt { std.sys.Fs.read(ckpt_path)? } else { [] }
-    // 2. Read WAL if present
-    let has_wal = std.sys.Fs.exists(wal_path) ?? false
-    let wal_raw: Vec<u8> = if has_wal { std.sys.Fs.read(wal_path)? } else { [] }
+    let old_path = std.path.join(data_dir, "pg_wal.old")
     let db = Database {
         catalog: Shared.new_mutex(CatalogCore {
             tables_by_name: Map.new(),
@@ -179,54 +176,17 @@ pub fn Database.open(data_dir: str, db_name: str, sync_on: bool) -> Database nee
         listen_port: Shared.new_atomic(0),
         rand_key,
         rand_ctr: Shared.new_atomic(0),
+        ckpt_size: Shared.new_atomic(0),
     }
-    if has_ckpt {
-        let cr = try db.load_checkpoint(ckpt_raw.view_of())
-        match move cr {
-            .Ok((lsn, mt, mi)) => {
-                start_lsn = lsn
-                max_tid = mt
-                max_iid = mi
-            }
-            .Err(e) => {
-                Database.release(move db)
-                fail e
-            }
+    let got = Recovered {}
+    let lr: Result<WalWriter, PgError> = try {
+        let wal_size = db.recover(ckpt_path, old_path, wal_path, mut got) catch {
+            std.sys.IoError { path, .. } => fail pg_err_owned("58030", "could not read \"$path\"")
+            PgError { code, message } => fail PgError { code, message }
         }
+        WalWriter.open(wal_path, got.lsn, sync_on, wal_size) catch { _ => fail pg_err_owned("58030", "could not open \"$wal_path\"") }
     }
-    if has_wal {
-        let (recs, valid_end) = scan_wal_records_offset(wal_raw.view_of())
-        let wal_max_lsn: u64 = if recs.len() > 0 {
-            let last = recs[recs.len() - 1]
-            last.lsn + WAL_HDR_LEN + last.payload_len
-        } else { 0 }
-        if valid_end < wal_raw.len() {
-            let trimmed = wal_raw.slice(0, valid_end)
-            let tw = try std.sys.Fs.write(wal_path, trimmed)
-            if tw is .Err(e) {
-                Database.release(move db)
-                fail e
-            }
-        }
-        let rr = try db.replay_wal(wal_raw.view_of(), recs, start_lsn, mut max_tid, mut max_iid)
-        match move rr {
-            .Ok((mt, mi)) => {
-                max_tid = mt
-                max_iid = mi
-            }
-            .Err(e) => {
-                Database.release(move db)
-                fail e
-            }
-        }
-        if wal_max_lsn > start_lsn { start_lsn = wal_max_lsn }
-    }
-    db.finish_recovery()
-    s_atomic_store_u32(db.tx_mgr.next_table_id, max_tid + 1, .Release)
-    s_atomic_store_u32(db.tx_mgr.next_index_id, max_iid + 1, .Release)
-    // Open live WAL writer
-    let live_wal_res = try WalWriter.open(wal_path, start_lsn, sync_on)
-    let live_wal = match move live_wal_res {
+    let live_wal = match move lr {
         .Ok(lw) => lw
         .Err(e) => {
             Database.release(move db)
@@ -236,6 +196,34 @@ pub fn Database.open(data_dir: str, db_name: str, sync_on: bool) -> Database nee
     let old_wal = std.mem.replace(mut db.wal, move live_wal)
     WalWriter.release(move old_wal)
     db
+}
+
+/// Load the checkpoint and repeat what the WAL has beyond it. Returns the size of the WAL kept.
+priv fn Database.recover(db: Database, ckpt: str, old: str, live: str, mut got: Recovered) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, PgError } {
+    let kept: u64 = 0
+    if std.sys.Fs.exists(ckpt)? {
+        let fd = std.sys.Fs.open(ckpt, .Read)?
+        let magic = std.bytes.Bytes.new()
+        let mr = try std.sys.Fs.read_at(fd, 0, 8, mut magic)
+        std.sys.Fs.close_quiet(move fd)
+        let _ = mr?
+        if magic.view_of() == b"BPGCKPT4" { db.load_parts(ckpt, mut got)? } else {
+            let raw = std.sys.Fs.read(ckpt)?
+            let (lsn, mt, mi) = db.load_checkpoint(raw.view_of())?
+            got.lsn = lsn
+            got.max_table = mt
+            got.max_index = mi
+        }
+    }
+    // pg_wal.old exists if a checkpoint was not finished: it comes first.
+    if std.sys.Fs.exists(old)? { db.replay_file(old, true, mut got)?; kept += std.sys.Fs.stat(old)?.len }
+    if std.sys.Fs.exists(live)? { db.replay_file(live, false, mut got)?; kept += std.sys.Fs.stat(live)?.len }
+    db.finish_recovery()
+    s_atomic_store_u32(db.tx_mgr.next_table_id, got.max_table + 1, .Release)
+    s_atomic_store_u32(db.tx_mgr.next_index_id, got.max_index + 1, .Release)
+    // Transactions left unfinished in the WAL must not be completed by a new one with the same number.
+    s_atomic_store_u64(db.tx_mgr.next_tx_id, got.max_tx + 1, .Release)
+    kept
 }
 
 priv fn s_atomic_store_u32(s: Shared<Atomic<u32>>, val: u32, order: std.sync.Ordering) {
@@ -315,7 +303,7 @@ pub fn Database.list_table_indexes(db: Database) -> Vec<IndexSchema> {
     out
 }
 
-priv fn clone_index_schema(idx: IndexSchema) -> IndexSchema {
+pub fn clone_index_schema(idx: IndexSchema) -> IndexSchema {
     IndexSchema {
         id: idx.id,
         name: idx.name.clone(),
@@ -338,7 +326,7 @@ priv fn register_index(db: Database, t: Table, move ix: SecondaryIndex) {
     }
 }
 
-priv fn encode_index_schema(ix: IndexSchema, mut out: std.bytes.Bytes) {
+pub fn encode_index_schema(ix: IndexSchema, mut out: std.bytes.Bytes) {
     out.push_u32_le(ix.id)
     out.push_u32_le(ix.table_id)
     out.push_u32_le(ix.cols.len().to_u32())
@@ -358,7 +346,7 @@ priv fn read_flag(src: [u8], mut pos: u64) -> bool fails { PgError } {
 }
 
 /// Decode an index definition; `multi` selects the multi-column layout over the original single-column one.
-priv fn decode_index_schema(src: [u8], mut pos: u64, multi: bool) -> IndexSchema fails { PgError } {
+pub fn decode_index_schema(src: [u8], mut pos: u64, multi: bool) -> IndexSchema fails { PgError } {
     let id = read_u32_le(src, mut pos)?
     let table_id = read_u32_le(src, mut pos)?
     let cols: Vec<u64> = []
@@ -375,7 +363,7 @@ priv fn decode_index_schema(src: [u8], mut pos: u64, multi: bool) -> IndexSchema
 }
 
 /// Recovery: attach a decoded index definition unless it is already known.
-priv fn attach_recovered_index(db: Database, move ix: IndexSchema) {
+pub fn attach_recovered_index(db: Database, move ix: IndexSchema) {
     let .Some(t) = db.get_table_by_id(ix.table_id) else { return }
     let schema = t.schema_copy()
     let ok = ix.cols.len() > 0
@@ -932,90 +920,7 @@ priv fn index_has_duplicate(t: Table, ix: SecondaryIndex) -> bool {
     false
 }
 
-/// Write a durable checkpoint file atomically and truncate the WAL.
-/// Writers are held off for the duration, so the snapshot and the WAL position always agree.
-pub fn Database.checkpoint(db: Database) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if db.data_dir.len() == 0 { return }
-    let res: Result<(), std.sys.IoError> = .Ok(())
-    Shared.with_mutex(db.tx_mgr.ckpt_lock) { mut l =>
-        l = 1
-        s_atomic_store_u64(db.tx_mgr.ckpt_closed, 1, .SeqCst)
-        db.tx_mgr.wait_writers()
-        // A bulk COPY has rows in the WAL before its commit record. Truncating now would lose them,
-        // so keep the WAL as it is; it stays complete and the next checkpoint catches up.
-        if s_atomic_load_u64(db.tx_mgr.streaming, .SeqCst) == 0 {
-            res = try db.write_checkpoint()
-        }
-        s_atomic_store_u64(db.tx_mgr.ckpt_closed, 0, .SeqCst)
-    }
-    res?
-}
-
-priv fn Database.write_checkpoint(db: Database) needs { std.sys.Fs } fails { std.sys.IoError } {
-    db.wal.flush_all()?
-    let ckpt_lsn = s_atomic_load_u64(db.wal.durable_lsn, .Acquire)
-    let commit_ts = db.tx_mgr.latest_ts()
-    let out = std.bytes.Bytes.with_capacity(65536)
-    // Header: magic + lsn + commit_ts + table_count. Version 3 stores the exact position of every
-    // row (later WAL records address rows by position) and multi-column index definitions.
-    out.push_bytes(b"BPGCKPT3")
-    out.push_u64_le(ckpt_lsn)
-    out.push_u64_le(commit_ts)
-    let schemas = db.list_table_schemas()
-    let persist_count: u32 = 0
-    for s in schemas.view_of() {
-        if !s.is_temp { persist_count += 1 }
-    }
-    out.push_u32_le(persist_count)
-    for s in schemas.view_of() {
-        if s.is_temp { continue }
-        encode_schema(s, mut out)
-        if db.get_table_by_id(s.id) is .Some(t) {
-            out.push_u64_le(t.get_serial().to_u64())
-            let count_at = out.len()
-            out.push_u64_le(0)
-            let written_rows: u64 = 0
-            let ncols = s.cols.len()
-            let sv = t.shards.view_linear()
-            for si in 0..sv.len() {
-                Shared.with_mutex(sv[si]) { mut sh =>
-                    for bi in 0..sh.blocks.len() {
-                        let rc = sh.blocks[bi].row_count
-                        for r in 0..rc {
-                            if sh.is_row_visible(bi, r, 0, commit_ts) {
-                                out.push_u64_le(pack_global_row(si, pack_local_row(bi, r)))
-                                let direct = (sh.blocks[bi].flags[r] & ROW_LOCKED) == 0
-                                for c in 0..ncols {
-                                    // A row changed by an open transaction is saved in its committed version.
-                                    let v = if direct { sh.blocks[bi].cols[c].get_value(r) } else { sh.read_col_mvcc(bi, r, c, 0, commit_ts) }
-                                    encode_value(v, mut out)
-                                }
-                                written_rows += 1
-                            }
-                        }
-                    }
-                }
-            }
-            out.put_u64_le(count_at, written_rows)
-            Table.release(move t)
-        }
-    }
-    // Index definitions only; the contents are rebuilt from the rows.
-    let index_defs: Vec<IndexSchema> = []
-    for ix in db.list_table_indexes() {
-        for s in schemas.view_of() {
-            if s.id == ix.table_id && !s.is_temp { index_defs.push(clone_index_schema(ix)) }
-        }
-    }
-    out.push_u32_le(index_defs.len().to_u32())
-    for ix in index_defs { encode_index_schema(ix, mut out) }
-    let crc = std.hash.crc32c(out.view_of())
-    out.push_u32_le(crc)
-    let ckpt_path = std.path.join(db.data_dir, "checkpoint.bpg")
-    std.sys.Fs.write_durable(ckpt_path, out.view_of(), .Ordered)?
-    db.wal.truncate_after_checkpoint(ckpt_lsn)?
-}
-
+/// Checkpoint versions 1 to 3, written by earlier releases.
 priv fn Database.load_checkpoint(db: Database, raw: [u8]) -> (u64, u32, u32) fails { PgError } {
     if raw.len() < 32 { fail pg_err("XX000", "corrupt checkpoint file") }
     let is_v3 = raw[0..8] == b"BPGCKPT3"
@@ -1104,7 +1009,7 @@ pub fn apply_add_column(t: Table, col: ColDef, fill: Value) {
 }
 
 /// Values written before typed temporal/numeric values existed were stored as plain Int/Text.
-priv fn upgrade_value(v: Value, ty: TypeId) -> Value {
+pub fn upgrade_value(v: Value, ty: TypeId) -> Value {
     match ty {
         .Date => match v { .Int(us) => .Date(if us < 0 { (us - 86_399_999_999) / 86_400_000_000 } else { us / 86_400_000_000 }), _ => v.clone() }
         .Timestamp => match v { .Int(us) => .Ts(us), _ => v.clone() }
@@ -1133,37 +1038,10 @@ priv fn Database.finish_recovery(db: Database) {
     }
 }
 
-/// Replay committed WAL records onto the in-memory database state.
-priv fn Database.replay_wal(
-    db: Database,
-    raw: [u8],
-    recs: Vec<WalRecord>,
-    min_lsn: u64,
-    mut max_tid: u32,
-    mut max_iid: u32,
-) -> (u32, u32) fails { PgError } {
-    // Pass 1: find all committed tx_ids
-    let committed: Set<u64> = Set.new()
-    for r in recs {
-        if r.lsn < min_lsn { continue }
-        if r.op == WAL_COMMIT {
-            let _ = committed.insert(r.tx_id)
-        }
-    }
-    let replay_ts = db.tx_mgr.alloc_commit_ts()
-    // Schema of the table the last insert went to; any DDL record invalidates it.
-    let cur_tid: u32 = 0
-    let cur_schema = TableSchema { id: 0, name: "", cols: [] }
-    let row_vals: Vec<Value> = []
-    // Pass 2: redo DDL (tx_id == 0) and committed DML records in LSN order
-    for r in recs {
-        if r.lsn < min_lsn { continue }
-        if r.tx_id != 0 && !committed.contains(r.tx_id) { continue }
-        let p = r.payload_start
-        let end = r.payload_start + r.payload_len
-        let slice = raw[p..end]
-        let pos: u64 = 0
-        if r.tx_id == 0 { cur_tid = 0 }
+/// Repeat one schema change from the WAL.
+pub fn Database.replay_ddl(db: Database, raw: [u8], r: WalRecord, mut max_tid: u32, mut max_iid: u32) fails { PgError } {
+    let slice = raw[r.payload_start..r.payload_start + r.payload_len]
+    let pos: u64 = 0
         match r.op {
             WAL_CREATE_TABLE => {
                 let schema = decode_schema(slice, mut pos)?
@@ -1209,88 +1087,6 @@ priv fn Database.replay_wal(
                     Table.release(move t)
                 }
             }
-            WAL_INSERT => {
-                let tid = read_u32_le(slice, mut pos)?
-                let shard_idx = read_u64_le(slice, mut pos)?
-                let ncols = read_u32_le(slice, mut pos)?.to_u64()
-                let vals: Vec<Value> = Vec.with_capacity(ncols)
-                for _ in 0..ncols { vals.push(decode_value(slice, mut pos)?) }
-                if db.get_table_by_id(tid) is .Some(t) {
-                    let s = t.schema_copy()
-                    for ci in 0..vals.len() { if ci < s.cols.len() { vals[ci] = upgrade_value(vals[ci], s.cols[ci].ty) } }
-                    for ci in 0..vals.len() {
-                        if ci < s.cols.len() && s.cols[ci].is_serial && vals[ci] is .Int(sv) { t.bump_serial_if_below(sv) }
-                    }
-                    let sh_i = shard_idx & SHARD_MASK
-                    Shared.with_mutex(t.shards.view_linear()[sh_i]) { mut sh =>
-                        let _ = sh.insert_row(s, vals.view_of(), 0, replay_ts)
-                    }
-                    let _ = s_atomic_add_u64(t.row_count, 1, .Relaxed)
-                    Table.release(move t)
-                }
-            }
-            WAL_INSERT_AT => {
-                let tid = read_u32_le(slice, mut pos)?
-                let gid = read_u64_le(slice, mut pos)?
-                let ncols = read_u32_le(slice, mut pos)?.to_u64()
-                row_vals.clear()
-                for _ in 0..ncols { row_vals.push(decode_value(slice, mut pos)?) }
-                if cur_tid != tid {
-                    if db.get_table_by_id(tid) is .Some(t) {
-                        cur_schema = t.schema_copy()
-                        cur_tid = tid
-                        Table.release(move t)
-                    } else { continue }
-                }
-                if db.get_table_by_id(tid) is .Some(t) {
-                    for ci in 0..ncols {
-                        if ci < cur_schema.cols.len() && cur_schema.cols[ci].is_serial && row_vals[ci] is .Int(sv) { t.bump_serial_if_below(sv) }
-                    }
-                    Shared.with_mutex(t.shards.view_linear()[global_shard(gid) & SHARD_MASK]) { mut sh =>
-                        sh.place_row(cur_schema, row_vals.view_of(), global_local(gid), replay_ts)
-                    }
-                    Table.release(move t)
-                }
-            }
-            WAL_UPDATE => {
-                let tid = read_u32_le(slice, mut pos)?
-                let shard_idx = read_u64_le(slice, mut pos)? & SHARD_MASK
-                let local_row = read_u64_le(slice, mut pos)?
-                let nchanges = read_u32_le(slice, mut pos)?.to_u64()
-                if db.get_table_by_id(tid) is .Some(t) {
-                    let ur: Result<(), PgError> = try {
-                        Shared.with_mutex(t.shards.view_linear()[shard_idx]) { mut sh =>
-                            let bi = row_block(local_row)
-                            let si = row_slot(local_row)
-                            if bi < sh.blocks.len() && si < sh.blocks[bi].row_count {
-                                for _ in 0..nchanges {
-                                    let ci = read_u32_le(slice, mut pos)?.to_u64()
-                                    let nv = upgrade_value(decode_value(slice, mut pos)?, sh.blocks[bi].cols[ci].ty)
-                                    sh.update_committed(local_row, ci, nv, replay_ts)
-                                }
-                            }
-                        }
-                    }
-                    Table.release(move t)
-                    ur?
-                }
-            }
-            WAL_DELETE => {
-                let tid = read_u32_le(slice, mut pos)?
-                let shard_idx = read_u64_le(slice, mut pos)? & SHARD_MASK
-                let local_row = read_u64_le(slice, mut pos)?
-                if db.get_table_by_id(tid) is .Some(t) {
-                    let s = t.schema_copy()
-                    Shared.with_mutex(t.shards.view_linear()[shard_idx]) { mut sh =>
-                        let bi = row_block(local_row)
-                        let si = row_slot(local_row)
-                        if bi < sh.blocks.len() && si < sh.blocks[bi].row_count {
-                            sh.delete_row(s, local_row, 0, replay_ts)
-                        }
-                    }
-                    Table.release(move t)
-                }
-            }
             WAL_ADD_COLUMN => {
                 let tid = read_u32_le(slice, mut pos)?
                 let col = decode_col_def(slice, mut pos)?
@@ -1316,6 +1112,13 @@ priv fn Database.replay_wal(
                     ns.cols[col_idx].is_unique = true
                     ns.cols[col_idx].nullable = false
                     Shared.with_mutex(t.meta) { mut m => m.schema = ns.clone() }
+                    match ns.cols[col_idx].ty {
+                        .Int2 | .Int4 | .Int8 => {
+                            let (fresh, _, ok) = t.keyed_shards(ns, col_idx)
+                            if ok { t.put_shards(move fresh); Table.release(move t); return }
+                        }
+                        _ => ()
+                    }
                     let rows: Vec<Vec<Value>> = []
                     let rb: Vec<Value> = []
                     let snap = db.tx_mgr.latest_ts()
@@ -1400,9 +1203,6 @@ priv fn Database.replay_wal(
             }
             _ => ()
         }
-    }
-    let _ = max_iid
-    (max_tid, max_iid)
 }
 
 @inline
