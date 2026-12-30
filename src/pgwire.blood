@@ -239,10 +239,11 @@ pub fn encode_data_row(mut out: std.bytes.Bytes, row: [Value], col_oids: [(str, 
                 }
             }
         } else {
-            cell_buf.clear()
-            push_value_text_oid(v, oid, mut cell_buf)
-            out.push_u32_be(cell_buf.len().to_u32())
-            out.push_bytes(cell_buf.view_of())
+            let clen_at = out.len()
+            out.push_u32_be(0)
+            let vstart = out.len()
+            if v is .Int(n) { push_i64_fast(mut out, n) } else { push_value_text_oid(v, oid, mut out) }
+            out.put_u32_be(clen_at, (out.len() - vstart).to_u32())
         }
     }
     finish_msg(mut out, la)
@@ -301,13 +302,15 @@ priv fn encode_query_result_ex(
         if emit_row_desc {
             encode_row_desc(mut out, res.cols.view_of(), result_formats)
         }
+        let est_row = res.cols.len() * 12 + 8
         let ways = thread_count(res.rows.len() * res.cols.len() * 80, 0)
         if ways == 1 {
             for row in res.rows { encode_data_row(mut out, row.view_of(), res.cols.view_of(), result_formats, mut cell_buf) }
         } else {
-            let n = pieces(ways, false)
+            let n = ways
+            let chunk_cap = std.num.max((res.rows.len() / n + 1) * est_row, 4096)
             let parts = spread(n, ways) { k =>
-                let b = std.bytes.Bytes.with_capacity(65536)
+                let b = std.bytes.Bytes.with_capacity(chunk_cap)
                 let cell = std.bytes.Bytes.with_capacity(64)
                 for i in share_start(res.rows.len(), n, k)..share_start(res.rows.len(), n, k + 1) {
                     encode_data_row(mut b, res.rows[i].view_of(), res.cols.view_of(), result_formats, mut cell)

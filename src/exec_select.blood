@@ -2682,10 +2682,32 @@ priv fn merge_set_op(mut dst: Vec<Vec<Value>>, move src: Vec<Vec<Value>>, op: Se
     }
 }
 
+/// Largest power of two dividing TABLE_SHARDS (64) that is <= `ways`,
+/// capped for wide dense arrays so worker zeroing/merging stays cache-friendly.
+@inline
+priv fn balanced_shard_workers(ways: u64, cap: u64) -> u64 {
+    let lim = if ways < cap { ways } else { cap }
+    if lim >= 32 { 32 }
+    else if lim >= 16 { 16 }
+    else if lim >= 8 { 8 }
+    else if lim >= 4 { 4 }
+    else if lim >= 2 { 2 }
+    else { 1 }
+}
+
+@inline
+priv fn dense_group_count(g: DenseI64Group, idx: u64) -> u64 {
+    match g.mode {
+        .CountOnly32 => g.counts32[idx].to_u64()
+        .CountOnly => g.counts[idx]
+        .SumI32Safe => g.agg_slots32[idx].count.to_u64()
+        .SumChecked => g.agg_slots[idx].count
+    }
+}
+
 @inline
 priv fn build_dense_group_row(g: DenseI64Group, idx: u64, is_null: bool, sel: SelectStmt) -> Vec<Value> {
     let row: Vec<Value> = Vec.with_capacity(sel.items.len())
-    let is_count = g.mode is .CountOnly
     for item in sel.items {
         if item is .Expr { expr, alias: _ } {
             if expr is .Col { .. } {
@@ -2693,10 +2715,15 @@ priv fn build_dense_group_row(g: DenseI64Group, idx: u64, is_null: bool, sel: Se
             }
             if expr is .Call { name, args: _, distinct: _, star_arg: _ } {
                 if name == "count" {
-                    row.push(.Int(if is_count { g.counts[idx].to_i64() } else { g.agg_slots[idx].count.to_i64() }))
+                    row.push(.Int(dense_group_count(g, idx).to_i64()))
                 } else if name == "sum" {
-                    let s = g.agg_slots[idx]
-                    row.push(if s.nonnull == 0 { .Null } else { .Int(s.sum) })
+                    if g.mode is .SumI32Safe {
+                        let s = g.agg_slots32[idx]
+                        row.push(if s.nonnull == 0 { .Null } else { .Int(s.sum) })
+                    } else {
+                        let s = g.agg_slots[idx]
+                        row.push(if s.nonnull == 0 { .Null } else { .Int(s.sum) })
+                    }
                 }
             }
         }
@@ -2716,26 +2743,21 @@ priv fn emit_dense_group_rows(
     let rows: Vec<Vec<Value>> = Vec.with_capacity(if n <= 65_536 { n } else { 64 })
     if n == 0 { return rows }
     let null_at = n - 1
-    let is_count = g.mode is .CountOnly
     if order_by_group && desc {
-        let nc = if is_count { g.counts[null_at] } else { g.agg_slots[null_at].count }
-        if nc > 0 { rows.push(build_dense_group_row(g, null_at, true, sel)) }
+        if dense_group_count(g, null_at) > 0 { rows.push(build_dense_group_row(g, null_at, true, sel)) }
         let i = null_at
         while i > 0 {
             i -= 1
-            let c = if is_count { g.counts[i] } else { g.agg_slots[i].count }
-            if c == 0 { continue }
+            if dense_group_count(g, i) == 0 { continue }
             rows.push(build_dense_group_row(g, i, false, sel))
         }
         return rows
     }
     for i in 0..null_at {
-        let c = if is_count { g.counts[i] } else { g.agg_slots[i].count }
-        if c == 0 { continue }
+        if dense_group_count(g, i) == 0 { continue }
         rows.push(build_dense_group_row(g, i, false, sel))
     }
-    let nc = if is_count { g.counts[null_at] } else { g.agg_slots[null_at].count }
-    if nc > 0 { rows.push(build_dense_group_row(g, null_at, true, sel)) }
+    if dense_group_count(g, null_at) > 0 { rows.push(build_dense_group_row(g, null_at, true, sel)) }
     if !order_by_group && sel.order_by.len() > 0 {
         rows = top_rows(move rows, [SortKey { slot: sort_at, desc, nulls_first: desc }], std.u64.MAX, active_snaps)
     }
@@ -2890,12 +2912,15 @@ priv fn try_exec_fast_group_agg(
     let desc = if sel.order_by.len() > 0 { sel.order_by[0].desc } else { false }
     if use_dense {
         let (lo, hi) = dense_range ?? (0, 0)
-        let i32_safe = group_rows < 2_000_000_000 && match schema.cols[vc].ty { .Int2 | .Int4 => true, _ => false }
-        let mode: DenseSumMode = if !want_sum { .CountOnly } else if i32_safe { .SumI32Safe } else { .SumChecked }
-        let dparts = std.tasks.par_map(numbers(n).view_of()) { k =>
+        let span = i64_span(lo, hi)
+        let fits_u32 = group_rows < 2_000_000_000
+        let i32_safe = fits_u32 && match schema.cols[vc].ty { .Int2 | .Int4 => true, _ => false }
+        let mode: DenseSumMode = if !want_sum { if fits_u32 { .CountOnly32 } else { .CountOnly } } else if i32_safe { .SumI32Safe } else { .SumChecked }
+        let dw = balanced_shard_workers(ways, if span >= 1024 { 16 } else { 32 })
+        let dparts = std.tasks.par_map(numbers(dw).view_of()) { k =>
             let local = DenseI64Group.new(lo, hi, mode)
             let ok = true
-            for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
+            for i in share_start(TABLE_SHARDS, dw, k)..share_start(TABLE_SHARDS, dw, k + 1) {
                 t.shard(i) { mut shard =>
                     if ok && !shard.scan_dense_i64_group_sum(gcol, vc, mode, my_tx, snap_ts, mut local) { ok = false }
                 }
@@ -3017,10 +3042,12 @@ priv fn try_exec_fast_join_count(
     let build = thread_count(build_rows * 40, db.tx_mgr.active_snapshots())
     if use_bitset {
         let (lo, hi) = join_range ?? (0, 0)
-        let bparts = std.tasks.par_map(numbers(build).view_of()) { k =>
+        let bspan = i64_span(lo, hi)
+        let bways = balanced_shard_workers(build, if bspan >= 262_144 { 16 } else { 32 })
+        let bparts = std.tasks.par_map(numbers(bways).view_of()) { k =>
             let local = I64JoinBitset.new(lo, hi)
             let ok = true
-            for i in share_start(TABLE_SHARDS, build, k)..share_start(TABLE_SHARDS, build, k + 1) {
+            for i in share_start(TABLE_SHARDS, bways, k)..share_start(TABLE_SHARDS, bways, k + 1) {
                 rs.shard(i) { mut shard =>
                     if ok && !shard.scan_i64_join_bitset_build(rc, my_tx, snap_ts, mut local) { ok = false }
                 }
@@ -3032,17 +3059,30 @@ priv fn try_exec_fast_join_count(
         if all_ok && bparts.len() > 0 {
             let bs = I64JoinBitset.new(lo, hi)
             for p in bparts { bs.or_with(p.0) }
-            let ways = thread_count(s_atomic_load_u64(ls.row_count, .Relaxed) * 15, db.tx_mgr.active_snapshots())
-            let tiles = pieces(ways, false)
-            let counts = spread(tiles, ways) { k =>
-                let n: u64 = 0
-                for i in share_start(TABLE_SHARDS, tiles, k)..share_start(TABLE_SHARDS, tiles, k + 1) {
-                    ls.shard(i) { mut shard => n += shard.scan_i64_join_bitset_count(lc, bs, my_tx, snap_ts) }
-                }
-                n
-            }
+            let probe_rows = s_atomic_load_u64(ls.row_count, .Relaxed)
+            let ways = thread_count(probe_rows * 15, db.tx_mgr.active_snapshots())
+            let tiles = balanced_shard_workers(ways, 32)
             let total: u64 = 0
-            for n in counts { total += n }
+            if bs.is_full() {
+                let pways = balanced_shard_workers(thread_count(probe_rows * 6, db.tx_mgr.active_snapshots()), 32)
+                let counts = std.tasks.par_map(numbers(pways).view_of()) { k =>
+                    let n: u64 = 0
+                    for i in share_start(TABLE_SHARDS, pways, k)..share_start(TABLE_SHARDS, pways, k + 1) {
+                        ls.shard(i) { mut shard => n += shard.scan_i64_range_count(lc, lo, hi, my_tx, snap_ts) }
+                    }
+                    n
+                }
+                for n in counts { total += n }
+            } else {
+                let counts = std.tasks.par_map(numbers(tiles).view_of()) { k =>
+                    let n: u64 = 0
+                    for i in share_start(TABLE_SHARDS, tiles, k)..share_start(TABLE_SHARDS, tiles, k + 1) {
+                        ls.shard(i) { mut shard => n += shard.scan_i64_join_bitset_count(lc, bs, my_tx, snap_ts) }
+                    }
+                    n
+                }
+                for n in counts { total += n }
+            }
             Table.release(move ls)
             Table.release(move rs)
             let cn = alias.clone() ?? "count"
@@ -3250,12 +3290,15 @@ priv fn try_exec_fast_join_group_agg(
     }
     let desc = if sel.order_by.len() > 0 { sel.order_by[0].desc } else { false }
     if use_dense {
-        let i32_safe = probe_rows < 2_000_000_000 && match pschema.cols[vc].ty { .Int2 | .Int4 => true, _ => false }
-        let mode: DenseSumMode = if !want_sum { .CountOnly } else if i32_safe { .SumI32Safe } else { .SumChecked }
-        let dparts = std.tasks.par_map(numbers(n).view_of()) { k =>
+        let gspan = i64_span(g_lo, g_hi)
+        let fits_u32 = probe_rows < 2_000_000_000
+        let i32_safe = fits_u32 && match pschema.cols[vc].ty { .Int2 | .Int4 => true, _ => false }
+        let mode: DenseSumMode = if !want_sum { if fits_u32 { .CountOnly32 } else { .CountOnly } } else if i32_safe { .SumI32Safe } else { .SumChecked }
+        let dw = balanced_shard_workers(ways, if gspan >= 1024 { 16 } else { 32 })
+        let dparts = std.tasks.par_map(numbers(dw).view_of()) { k =>
             let local = DenseI64Group.new(g_lo, g_hi, mode)
             let ok = true
-            for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
+            for i in share_start(TABLE_SHARDS, dw, k)..share_start(TABLE_SHARDS, dw, k + 1) {
                 probe_t.shard(i) { mut shard =>
                     if ok && !shard.scan_dense_i64_join_group_sum(pcol, vc, mode, map, my_tx, snap_ts, mut local) { ok = false }
                 }
@@ -3539,14 +3582,18 @@ priv fn try_exec_fast_agg(
         }
     }
 
-    let ways = thread_count(s_atomic_load_u64(t.row_count, .Relaxed) * (if filter is .None { 4 } else { 11 }), db.tx_mgr.active_snapshots())
+    let need_sum = val_col.is_some()
+    let need_mm = mm_scan.is_some()
+    let agg_need: AggNeed = if need_sum && need_mm { .SumAndMinMax } else if need_sum { .SumOnly } else if need_mm { .MinMaxOnly } else { .CountOnly }
+    let row_ns: u64 = if agg_need is .CountOnly { 6 } else if filter is .None { 4 } else { 11 }
+    let ways = thread_count(s_atomic_load_u64(t.row_count, .Relaxed) * row_ns, db.tx_mgr.active_snapshots())
     let n = pieces(ways, false)
     let partials = spread(n, ways) { k =>
         let a = I64AggPartial.empty()
         let b = I64AggPartial.empty()
         for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
             t.shard(i) { mut shard =>
-                let r = shard.scan_i64_agg(scan_col, mm_scan, filter, my_tx, snap_ts)
+                let r = shard.scan_i64_agg(scan_col, mm_scan, filter, agg_need, my_tx, snap_ts)
                 a.merge(r.0)
                 b.merge(r.1)
             }

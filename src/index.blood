@@ -255,7 +255,7 @@ priv fn IntHashIndex.grow(mut idx: IntHashIndex, new_cap: u64) {
 
 /// Columns of an index that get their own key word; further ones share the last word as a hash.
 pub const KEY_WORDS: u64 = 4
-const LEAF_CAP: u64 = 128
+pub const LEAF_CAP: u64 = 128
 const NODE_CAP: u64 = 128
 const NO_LEAF: u32 = 0xFFFF_FFFF
 
@@ -433,6 +433,89 @@ pub fn BPlusTree.build(words: u64, n: u64, entry: |u64| -> ([i64; 4], u32) from 
             i = end
         }
         firsts = ups
+        base = made
+        leaf_parent = false
+        bt.root_is_leaf = false
+    }
+    if !bt.root_is_leaf { bt.root = (bt.nodes.len() - 1).to_u32() }
+    bt
+}
+
+/// Pack a leaf of `n` sorted 1-word entries whose keys all lie within `[lo, hi]` with `hi - lo <= 0xFFFF_FFFF`.
+@overflow(wrap)
+pub fn pack_leaf_1w_narrow(keys_lo: i64, first_key: i64, last_key: i64, n: u64, move data: Vec<u32>) -> BTreeLeaf {
+    let gap = word_gap(first_key, last_key)
+    let room = ((0xFFFF_FFFF - gap) / 2).to_i64()
+    let base0 = if first_key < std.i64.MIN + room { std.i64.MIN } else { first_key - room }
+    let shift = (keys_lo.to_u64() - base0.to_u64()).to_u32()
+    if shift != 0 {
+        let i: u64 = 0
+        while i < n {
+            data[i * 2] = data[i * 2] + shift
+            i += 1
+        }
+    }
+    BTreeLeaf { data, base: [base0, 0, 0, 0], wide: 0, len: n.to_u32() }
+}
+
+/// Pack a leaf of `n` sorted 1-word `(i64, u32)` entries without `[i64; 4]` boxing or double scan.
+pub fn pack_leaf_1w_i64(src: [(i64, u32)], from: u64, to: u64) -> BTreeLeaf {
+    let n = to - from
+    let lo = src[from].0
+    let hi = src[to - 1].0
+    let gap = word_gap(lo, hi)
+    if gap > 0xFFFF_FFFF {
+        let data: Vec<u32> = Vec.with_capacity(n * 3)
+        for i in from..to {
+            let k = src[i].0.to_u64()
+            data.push(k.to_u32())
+            data.push((k >> 32).to_u32())
+            data.push(src[i].1)
+        }
+        return BTreeLeaf { data, base: [0; 4], wide: 1, len: n.to_u32() }
+    }
+    let room = ((0xFFFF_FFFF - gap) / 2).to_i64()
+    let base0 = if lo < std.i64.MIN + room { std.i64.MIN } else { lo - room }
+    let data: Vec<u32> = Vec.with_capacity(n * 2)
+    for i in from..to {
+        data.push(word_gap(base0, src[i].0).to_u32())
+        data.push(src[i].1)
+    }
+    BTreeLeaf { data, base: [base0, 0, 0, 0], wide: 0, len: n.to_u32() }
+}
+
+/// Link sorted 1-word leaves and construct upper B+Tree nodes.
+pub fn BPlusTree.from_leaves_1w(move leaves: Vec<BTreeLeaf>, total_len: u64) -> BPlusTree {
+    let bt = BPlusTree.new(1)
+    if leaves.len() == 0 || total_len == 0 { return bt }
+    bt.len = total_len
+    let first_keys: Vec<i64> = Vec.with_capacity(leaves.len())
+    for k in 0..leaves.len() {
+        first_keys.push(leaves[k].word(0, 0))
+        if k > 0 {
+            leaves[k].prev = (k - 1).to_u32()
+            leaves[k - 1].next = k.to_u32()
+        }
+    }
+    bt.leaves = move leaves
+    let base: u64 = 0
+    let leaf_parent = true
+    while first_keys.len() > 1 {
+        let ups: Vec<i64> = Vec.with_capacity(first_keys.len() / NODE_CAP + 1)
+        let made = bt.nodes.len()
+        let i: u64 = 0
+        while i < first_keys.len() {
+            let end = std.num.min(i + NODE_CAP, first_keys.len())
+            let node = BTreeNode { keys: Vec.with_capacity(end - i - 1), children: Vec.with_capacity(end - i), leaf_parent }
+            for c in i..end {
+                node.children.push((base + c).to_u32())
+                if c > i { node.keys.push(first_keys[c]) }
+            }
+            bt.nodes.push(move node)
+            ups.push(first_keys[i])
+            i = end
+        }
+        first_keys = move ups
         base = made
         leaf_parent = false
         bt.root_is_leaf = false
