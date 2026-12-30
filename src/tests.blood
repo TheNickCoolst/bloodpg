@@ -539,6 +539,93 @@ test "dense hash structures: out-of-range writes degrade safely and merge preser
     assert(jh.count(2) == 0)
 }
 
+test "fast paths: IS NULL count, indexed equality count, dense ORDER BY, and PK bitset join" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let s1 = SessionState.new(false, 19, "postgres")
+        let s2 = SessionState.new(false, 20, "postgres")
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_p (id INT PRIMARY KEY, name TEXT)")
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_e (id INT PRIMARY KEY, pid INT, lat INT, tag TEXT)")
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_fp_e_pid ON fp_e (pid)")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_p VALUES (-2, 'a'), (1, 'b'), (5, 'c')")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_e VALUES (1, 1, 10, NULL), (2, 1, NULL, 'x'), (3, 5, 20, 'y'), (4, NULL, NULL, 'z'), (5, -2, 30, NULL), (6, 99, 40, 'w')")
+
+        // IS NULL / IS NOT NULL on int and text columns (with uncommitted visibility check).
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE lat IS NULL"), 0, 0) == 2)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE lat IS NOT NULL"), 0, 0) == 4)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE tag IS NULL"), 0, 0) == 2)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE tag IS NOT NULL"), 0, 0) == 4)
+        let _ = must_q(db, mut s1, "BEGIN")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_e VALUES (7, 1, NULL, NULL)")
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE lat IS NULL"), 0, 0) == 3)
+        assert(expect_int(must_q(db, mut s2, "SELECT COUNT(*) FROM fp_e WHERE lat IS NULL"), 0, 0) == 2)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE pid = 1"), 0, 0) == 3)
+        assert(expect_int(must_q(db, mut s2, "SELECT COUNT(*) FROM fp_e WHERE pid = 1"), 0, 0) == 2)
+        let _ = must_q(db, mut s1, "ROLLBACK")
+
+        // PK equality COUNT(*) and secondary-index equality COUNT(*).
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE id = 3"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE id = 999"), 0, 0) == 0)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE pid = 1"), 0, 0) == 2)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE pid = 999"), 0, 0) == 0)
+
+        // Dense GROUP BY ORDER BY ASC / DESC (NULLS LAST on ASC, NULLS FIRST on DESC).
+        let asc = must_q(db, mut s1, "SELECT pid, COUNT(*), SUM(lat) FROM fp_e GROUP BY pid ORDER BY pid")
+        assert(asc[0].rows.len() == 5)
+        assert(expect_int(asc, 0, 0) == -2)
+        assert(expect_int(asc, 1, 0) == 1)
+        assert(expect_int(asc, 1, 1) == 2)
+        assert(expect_int(asc, 1, 2) == 10)
+        assert(asc[0].rows[4][0] is .Null)
+        let desc = must_q(db, mut s1, "SELECT pid, COUNT(*) FROM fp_e GROUP BY pid ORDER BY pid DESC")
+        assert(desc[0].rows[0][0] is .Null)
+        assert(expect_int(desc, 1, 0) == 99)
+        assert(expect_int(desc, 4, 0) == -2)
+        // ORDER BY 1 when column 1 is COUNT(*) must still sort by COUNT(*), not group key.
+        let by_cnt = must_q(db, mut s1, "SELECT COUNT(*), pid FROM fp_e GROUP BY pid ORDER BY 1 DESC")
+        assert(expect_int(by_cnt, 0, 0) == 2)
+
+        // PK bitset join handles negative keys, NULLs, and unmatched out-of-range keys.
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e INNER JOIN fp_p ON fp_e.pid = fp_p.id"), 0, 0) == 4)
+
+        // Fused FK->PK join + GROUP BY (NULL group key, NULL sum value, negative PK, swapped FROM/JOIN, MVCC).
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_reg (id INT PRIMARY KEY, reg INT)")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_reg VALUES (-2, 10), (1, NULL), (5, 20), (8, 20)")
+        let jg = must_q(db, mut s1, "SELECT r.reg, COUNT(*), SUM(e.lat) FROM fp_e e INNER JOIN fp_reg r ON e.pid = r.id GROUP BY r.reg ORDER BY r.reg")
+        assert(jg[0].rows.len() == 3)
+        assert(expect_int(jg, 0, 0) == 10)
+        assert(expect_int(jg, 0, 1) == 1)
+        assert(expect_int(jg, 0, 2) == 30)
+        assert(expect_int(jg, 1, 0) == 20)
+        assert(expect_int(jg, 1, 1) == 1)
+        assert(expect_int(jg, 1, 2) == 20)
+        assert(jg[0].rows[2][0] is .Null)
+        assert(expect_int(jg, 2, 1) == 2)
+        assert(expect_int(jg, 2, 2) == 10)
+        let jgd = must_q(db, mut s1, "SELECT r.reg, COUNT(*) FROM fp_reg r INNER JOIN fp_e e ON r.id = e.pid GROUP BY r.reg ORDER BY r.reg DESC")
+        assert(jgd[0].rows.len() == 3)
+        assert(jgd[0].rows[0][0] is .Null)
+        assert(expect_int(jgd, 1, 0) == 20)
+        assert(expect_int(jgd, 2, 0) == 10)
+        let _ = must_q(db, mut s1, "BEGIN")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_e VALUES (7, 8, 50, 'm')")
+        let jg1 = must_q(db, mut s1, "SELECT r.reg, COUNT(*), SUM(e.lat) FROM fp_e e INNER JOIN fp_reg r ON e.pid = r.id GROUP BY r.reg ORDER BY r.reg")
+        let jg2 = must_q(db, mut s2, "SELECT r.reg, COUNT(*), SUM(e.lat) FROM fp_e e INNER JOIN fp_reg r ON e.pid = r.id GROUP BY r.reg ORDER BY r.reg")
+        assert(expect_int(jg1, 1, 1) == 2)
+        assert(expect_int(jg1, 1, 2) == 70)
+        assert(expect_int(jg2, 1, 1) == 1)
+        assert(expect_int(jg2, 1, 2) == 20)
+        let _ = must_q(db, mut s1, "ROLLBACK")
+
+        // Multi-column index with a nullable trailing column must not omit rows where trailing col is NULL.
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_mc (id INT PRIMARY KEY, a INT, b INT)")
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_fp_mc_ab ON fp_mc (a, b)")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_mc VALUES (1, 7, 1), (2, 7, NULL), (3, 8, 1)")
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_mc WHERE a = 7"), 0, 0) == 2)
+        Database.release(move db)
+    }
+}
+
 test "plan_cache: typed templates negative minimum and statement boundaries" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = Database.memory("postgres")?
