@@ -2018,6 +2018,113 @@ priv fn index_affected(ix: IndexSchema, changed: Vec<u64>) -> bool {
     false
 }
 
+/// Does a row other than `gid` hold the key of `row` in the unique index `ix`? 0 no, 1 yes (`conflict`
+/// names it), 2 that depends on another transaction.
+priv fn unique_conflict(t: Table, ix: SecondaryIndex, gid: u64, row: [Value], my_tx: u64, mut conflict: u64) -> u8 {
+    let k = ix.key_of(row)
+    let cands: Vec<u64> = []
+    let _ = ix.btree.scan(k, ix.btree.words, k, ix.btree.words, false, std.u64.MAX, mut cands)
+    let other: Vec<Value> = []
+    let before: Vec<Value> = []
+    for g in cands {
+        if g == gid { continue }
+        let lr = global_local(g)
+        let bi = row_block(lr)
+        let sl = row_slot(lr)
+        // 1 the row as it is now; 2 also its committed version, which may still hold the key if
+        // the transaction that changed it rolls back.
+        let versions: u8 = 0
+        t.shard(global_shard(g)) { mut sh =>
+            if bi >= sh.blocks.len() || sl >= sh.blocks[bi].row_count { return }
+            let f = sh.blocks[bi].flags[sl]
+            let foreign = (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != my_tx
+            if !foreign && (f & ROW_DELETED) != 0 { return }
+            sh.read_row_current(bi, sl, row.len(), mut other)
+            if foreign { sh.read_row_mvcc(bi, sl, row.len(), 0, std.u64.MAX - 1, mut before) }
+            versions = if foreign { 2 } else { 1 }
+        }
+        if versions == 0 { continue }
+        if ix.same_key(row, other.view_of()) || (versions == 2 && ix.same_key(row, before.view_of())) {
+            conflict = g
+            return versions
+        }
+    }
+    0
+}
+
+/// The unique index an ON CONFLICT target means.
+enum Arbiter {
+    /// Any of them.
+    Any
+    /// The key column rows are distributed by.
+    Key(u64)
+    Index(u32)
+}
+
+priv fn find_arbiter(t: Table, schema: TableSchema, target: ConflictTarget) -> Arbiter fails { PgError } {
+    let found: Option<u32> = .None
+    match target {
+        .Any => return .Any
+        .Constraint(name) => {
+            if schema.pk_col is .Some(pk) && name == "${schema.name}_pkey" { return .Key(pk) }
+            Shared.with_mutex(t.indexes) { mut set =>
+                for ix in set.list { if ix.schema.unique && ix.schema.name == name { found = .Some(ix.schema.id) } }
+            }
+            if found is .None { fail pg_err_owned("42704", "constraint \"$name\" for table \"${schema.name}\" does not exist") }
+        }
+        .Columns(names) => {
+            let cols: Vec<u64> = []
+            for n in names {
+                let .Some(ci) = schema.find_col(n) else { fail pg_err_owned("42703", "column \"$n\" does not exist") }
+                if !cols.contains(ci) { cols.push(ci) }
+            }
+            if schema.pk_col is .Some(pk) && cols.len() == 1 && cols[0] == pk { return .Key(pk) }
+            Shared.with_mutex(t.indexes) { mut set =>
+                for ix in set.list {
+                    if !ix.schema.unique || ix.schema.cols.len() != cols.len() { continue }
+                    let same = true
+                    for c in ix.schema.cols { if !cols.contains(c) { same = false } }
+                    if same { found = .Some(ix.schema.id) }
+                }
+            }
+            if found is .None { fail pg_err("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification") }
+        }
+    }
+    .Index(found ?? 0)
+}
+
+/// The row that holds the arbiter's key of `row`. None: the duplicate is in another index, or gone by now.
+priv fn arbiter_row(db: Database, mut sess: SessionState, t: Table, schema: TableSchema, arbiter: Arbiter, row: [Value]) -> Option<u64> needs { std.tasks.Tasks } fails { PgError } {
+    let my_tx = sess.tx.tx_id
+    let spins: u64 = 0
+    loop {
+        let state: u8 = 0
+        let holder: u64 = NO_ROW
+        match arbiter {
+            .Any => return .None
+            .Key(pk) => {
+                let si = choose_insert_shard(schema, row, 0)
+                t.shard(si) { mut sh =>
+                    let .Some(lr) = pk_lookup_in_shard(sh, row[pk]) else { return }
+                    let f = sh.blocks[row_block(lr)].flags[row_slot(lr)]
+                    if (f & ROW_LOCKED) != 0 && sh.blocks[row_block(lr)].get_owner(row_slot(lr)) != my_tx { state = 2; return }
+                    if (f & ROW_DELETED) == 0 { state = 1; holder = pack_global_row(si, lr) }
+                }
+            }
+            .Index(id) => {
+                Shared.with_mutex(t.indexes) { mut set =>
+                    for ix in set.list {
+                        if ix.schema.id == id && !ix.has_null(row) { state = unique_conflict(t, ix, NO_ROW, row, my_tx, mut holder) }
+                    }
+                }
+            }
+        }
+        if state == 0 { return .None }
+        if state == 1 { return .Some(holder) }
+        wait_for_row(db, mut sess, mut spins)?
+    }
+}
+
 /// Enforce uniqueness for the new version of a row and index it. `changed` empty means every column is new.
 priv fn add_index_entries(
     db: Database,
@@ -2031,8 +2138,6 @@ priv fn add_index_entries(
     let my_tx = sess.tx.tx_id
     let spins: u64 = 0
     if global_local(gid) >= INDEX_ROWS && t.has_indexes() { fail pg_err("54000", "too many rows for an index") }
-    let other: Vec<Value> = []
-    let before: Vec<Value> = []
     loop {
         // 0 done, 1 duplicate, 2 a candidate row is still undecided
         let state: u8 = 0
@@ -2041,33 +2146,10 @@ priv fn add_index_entries(
             for i in 0..set.list.len() {
                 if !set.list[i].schema.unique || !index_affected(set.list[i].schema, changed) { continue }
                 if set.list[i].has_null(row) { continue }
-                let k = set.list[i].key_of(row)
-                let cands: Vec<u64> = []
-                let _ = set.list[i].btree.scan(k, set.list[i].btree.words, k, set.list[i].btree.words, false, std.u64.MAX, mut cands)
-                for g in cands {
-                    if g == gid { continue }
-                    let lr = global_local(g)
-                    let bi = row_block(lr)
-                    let sl = row_slot(lr)
-                    // 1 the row as it is now; 2 also its committed version, which may still hold the key if
-                    // the transaction that changed it rolls back.
-                    let versions: u64 = 0
-                    t.shard(global_shard(g)) { mut sh =>
-                        if bi >= sh.blocks.len() || sl >= sh.blocks[bi].row_count { return }
-                        let f = sh.blocks[bi].flags[sl]
-                        let foreign = (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != my_tx
-                        if !foreign && (f & ROW_DELETED) != 0 { return }
-                        sh.read_row_current(bi, sl, row.len(), mut other)
-                        if foreign { sh.read_row_mvcc(bi, sl, row.len(), 0, std.u64.MAX - 1, mut before) }
-                        versions = if foreign { 2 } else { 1 }
-                    }
-                    if versions == 0 { continue }
-                    if set.list[i].same_key(row, other.view_of()) || (versions == 2 && set.list[i].same_key(row, before.view_of())) { state = versions.to_u8() }
-                    if state != 0 {
-                        conflict = g
-                        cname = set.list[i].schema.name.clone()
-                        return
-                    }
+                state = unique_conflict(t, set.list[i], gid, row, my_tx, mut conflict)
+                if state != 0 {
+                    cname = set.list[i].schema.name.clone()
+                    return
                 }
             }
             for i in 0..set.list.len() {
@@ -2447,6 +2529,11 @@ priv fn insert_rows_into(
     let defaults = default_exprs(schema)?
     let slot_of: Vec<i64> = Vec.filled(ncols, -1)
     for i in 0..col_map.len() { slot_of[col_map[i]] = i.to_i64() }
+    let arbiter: Arbiter = match on_conflict {
+        .None => .Any
+        .DoNothing { target } => find_arbiter(t, schema, target)?
+        .DoUpdate { target, sets: _, where_expr: _ } => find_arbiter(t, schema, target)?
+    }
     let inserted: u64 = 0
     let ret_rows: Vec<Vec<Value>> = []
     for srow in src {
@@ -2475,11 +2562,22 @@ priv fn insert_rows_into(
                     break
                 }
                 .Err(e) => {
-                    if e.code != "23505" { fail e }
+                    if e.code != "23505" || on_conflict is .None { fail e }
+                    if !(arbiter is .Any) {
+                        // The insert reports the first duplicate it meets; only one in the target counts.
+                        let held = arbiter_row(db, mut sess, t, schema, arbiter, row.view_of())?
+                        if held is .None {
+                            // Another index, unless the row in the target's vanished meanwhile.
+                            tries += 1
+                            if tries > 3 { fail e }
+                            continue
+                        }
+                        conflict = held ?? NO_ROW
+                    }
                     match on_conflict {
                         .None => fail e
-                        .DoNothing => break
-                        .DoUpdate { sets, where_expr } => {
+                        .DoNothing { target: _ } => break
+                        .DoUpdate { target: _, sets, where_expr } => {
                             let changed: Vec<Value> = []
                             let done = upsert_row(db, mut sess, t, schema, conflict, sets, where_expr, row, defaults, params, mut changed)?
                             if done == 1 {

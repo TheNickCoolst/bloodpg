@@ -1816,7 +1816,7 @@ priv fn stmt_params(db: Database, mut sess: SessionState, stmt: Stmt, mut types:
                     target_param(db, mut sess, r[i], ci, env, mut types)?
                 }
             }
-            if on_conflict is .DoUpdate { sets, where_expr } {
+            if on_conflict is .DoUpdate { target: _, sets, where_expr } {
                 let both = env.clone()
                 both.append(RowEnv.from_schema(schema, "excluded"))
                 for (c, e) in sets { target_param(db, mut sess, e, schema.find_col(c), both, mut types)? }

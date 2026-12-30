@@ -119,10 +119,17 @@ pub struct SelectStmt {
     pub set_op: SetOp = .None
 }
 
+pub enum ConflictTarget {
+    /// No target: a duplicate in any unique index counts.
+    Any
+    Columns(Vec<str>)
+    Constraint(str)
+}
+
 pub enum OnConflict {
     None
-    DoNothing
-    DoUpdate { sets: Vec<(str, Expr)>, where_expr: Option<Expr> }
+    DoNothing { target: ConflictTarget }
+    DoUpdate { target: ConflictTarget, sets: Vec<(str, Expr)>, where_expr: Option<Expr> }
 }
 
 pub enum AlterColAction {

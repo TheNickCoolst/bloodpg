@@ -23,6 +23,7 @@ Options:
 - `--dump FILE|-` — Write a PostgreSQL SQL dump to `FILE` or stdout (`-`)
 - `--load FILE` — Load a PostgreSQL SQL dump into `--data DIR`
 - `--export OUT` — Write `schema.json` and one COPY file per table to directory `OUT`
+- `--check` — List values that occur more than once in a unique index and exit (status 3 if there are any)
 - `--version` / `-V` — Print version and exit
 - `--help` / `-h` — Show help and exit
 
@@ -79,6 +80,12 @@ columns, tables outside schema `public`, large objects, and sequences that are s
 a range, `IN` lists, `IS NULL`, and `ORDER BY … LIMIT` in both directions, also below a join. An entry takes about 8 bytes
 for one column and 12 for two. Texts are ordered by their first four bytes in an index and compared in full afterwards.
 Columns stored in order, such as serial keys, need no index for ranges, `MIN`, `MAX` and `ORDER BY … LIMIT`.
+
+### Duplicates in unique indexes
+
+Versions before #9 did not check a unique index on an integer column when `UPDATE t SET col = … WHERE id = …` was
+repeated. Stop the server and run `./bloodpg --data ./pgdata --check` once on databases written by them. It prints every
+such value and changes nothing: which row is right only you can tell. Give one of the rows another value or delete it.
 
 ## Clients
 
