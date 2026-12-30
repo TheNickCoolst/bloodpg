@@ -738,6 +738,7 @@ pub enum I64Filter {
     None
     Op { col: u64, op: u8, value: i64 }
     Range { col: u64, lo: i64, lo_incl: bool, hi: i64, hi_incl: bool }
+    IsNull { col: u64, negated: bool }
 }
 @inline
 priv fn I64AggPartial.add_nonnull(mut a: I64AggPartial, x: i64) {
@@ -797,6 +798,9 @@ priv fn dense_i64_agg(cb: ColumnBlock, count: u64) -> I64AggPartial {
 
 @inline
 priv fn i64_filter_match(v: Option<i64>, filter: I64Filter) -> bool {
+    if filter is .IsNull { col: _, negated } {
+        return (v is .None) != negated
+    }
     let x = match v { .Some(n) => n, .None => return false }
     match filter {
         .None => true
@@ -814,6 +818,7 @@ priv fn i64_filter_match(v: Option<i64>, filter: I64Filter) -> bool {
             let upper = !hi_incl && x >= hi || hi_incl && x > hi
             !lower && !upper
         }
+        .IsNull { .. } => false
     }
 }
 
@@ -871,6 +876,7 @@ priv fn filter_match_column(cb: ColumnBlock, slot: u64, filter: I64Filter) -> bo
             let upper = !hi_incl && x >= hi || hi_incl && x > hi
             !lower && !upper
         }
+        .IsNull { col: _, negated } => cb.is_null(slot) != negated
     }
 }
 
@@ -881,6 +887,7 @@ priv fn filter_col(filter: I64Filter) -> Option<u64> {
         .None => .None
         .Op { col, op: _, value: _ } => .Some(col)
         .Range { col, lo: _, lo_incl: _, hi: _, hi_incl: _ } => .Some(col)
+        .IsNull { col, negated: _ } => .Some(col)
     }
 }
 
@@ -915,6 +922,15 @@ pub fn TableShard.scan_i64_agg(
                     }
                     if skip { continue }
                 }
+                .IsNull { col, negated } => {
+                    let cb = b.cols[col]
+                    let nulls = if !cb.has_nulls { 0 } else { cb.null_count }
+                    let hit = if negated {
+                        if b.row_count >= nulls { b.row_count - nulls } else { 0 }
+                    } else { nulls }
+                    va.rows += hit
+                    continue
+                }
                 .None => {
                     // The common OLAP path is null-free and unfiltered. It now
                     // reads the typed vectors directly and avoids per-row Option.
@@ -944,6 +960,12 @@ pub fn TableShard.scan_i64_agg(
         } else {
             for sl in 0..b.row_count {
                 if !s.is_row_visible(bi, sl, tx_id, snap_ts) { continue }
+                if filter is .IsNull { col, negated } {
+                    let is_n = s.read_col_mvcc(bi, sl, col, tx_id, snap_ts) is .Null
+                    if is_n == negated { continue }
+                    va.rows += 1
+                    continue
+                }
                 let fv = match fcol {
                     .Some(fc) => s.read_col_mvcc(bi, sl, fc, tx_id, snap_ts).as_i64()
                     .None => Option.Some(0i64)
@@ -1141,6 +1163,34 @@ pub fn I64HashAgg.merge(mut h: I64HashAgg, other: I64HashAgg) {
     }
 }
 
+/// Merge a worker aggregate directly when both tables cover the same dense key span.
+/// Falls back to hash-based `merge` if either table degraded.
+pub fn I64HashAgg.merge_dense(mut h: I64HashAgg, other: I64HashAgg) {
+    if !h.dense || !other.dense || h.offset != other.offset || h.slots.len() != other.slots.len() {
+        h.merge(other)
+        return
+    }
+    for i in 0..other.slots.len() {
+        if !other.slots[i].used { continue }
+        if !h.slots[i].used {
+            h.slots[i] = other.slots[i]
+            h.len += 1
+            continue
+        }
+        h.slots[i].count += other.slots[i].count
+        h.slots[i].nonnull += other.slots[i].nonnull
+        if !h.slots[i].has_value {
+            h.slots[i].sum = other.slots[i].sum
+            h.slots[i].has_value = other.slots[i].has_value
+            h.slots[i].overflow = other.slots[i].overflow
+        }
+        else if h.slots[i].overflow || other.slots[i].overflow { h.slots[i].overflow = true }
+        else if other.slots[i].sum > 0 && h.slots[i].sum > std.i64.MAX - other.slots[i].sum { h.slots[i].overflow = true }
+        else if other.slots[i].sum < 0 && h.slots[i].sum < std.i64.MIN - other.slots[i].sum { h.slots[i].overflow = true }
+        else { h.slots[i].sum += other.slots[i].sum }
+    }
+}
+
 pub fn I64HashAgg.finish(move h: I64HashAgg) -> Vec<I64GroupSlot> { h.slots }
 
 pub fn TableShard.scan_i64_group_sum(
@@ -1323,6 +1373,279 @@ pub fn TableShard.scan_i64_join_count(s: TableShard, key_col: u64, ht: I64JoinHa
         }
     }
     total
+}
+
+/// Compact bitset for unique integer primary-key join counts (1 bit per key).
+/// Fits 1M sequential keys in 125 KB so build/merge/probe stay cache-resident.
+pub struct I64JoinBitset {
+    pub words: Vec<u64>
+    pub len_bits: u64
+    pub offset: i64
+}
+
+pub fn I64JoinBitset.new(min_key: i64, max_key: i64) -> I64JoinBitset {
+    let len_bits = i64_span(min_key, max_key) + 1
+    let nwords = (len_bits + 63) >> 6
+    I64JoinBitset { words: Vec.filled(nwords, 0), len_bits, offset: min_key }
+}
+
+@inline
+pub fn I64JoinBitset.set(mut b: I64JoinBitset, key: i64) -> bool {
+    let p = i64_span(b.offset, key)
+    if p >= b.len_bits { return false }
+    let wi = p >> 6
+    b.words[wi] = b.words[wi] | (1u64 << (p & 63))
+    true
+}
+
+@inline
+pub fn I64JoinBitset.contains(b: I64JoinBitset, key: i64) -> u64 {
+    let p = i64_span(b.offset, key)
+    if p >= b.len_bits { return 0 }
+    (b.words[p >> 6] >> (p & 63)) & 1
+}
+
+pub fn I64JoinBitset.or_with(mut b: I64JoinBitset, other: I64JoinBitset) {
+    for i in 0..b.words.len() { b.words[i] = b.words[i] | other.words[i] }
+}
+
+pub fn TableShard.scan_i64_join_bitset_build(s: TableShard, key_col: u64, tx_id: u64, snap_ts: u64, mut bs: I64JoinBitset) -> bool {
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let cb = b.cols[key_col]
+            if !cb.has_nulls {
+                for sl in 0..b.row_count {
+                    if !bs.set(cb.get_i64_fast(sl)) { return false }
+                }
+            } else {
+                for sl in 0..b.row_count {
+                    if !cb.is_null(sl) && !bs.set(cb.get_i64_fast(sl)) { return false }
+                }
+            }
+            continue
+        }
+        for sl in 0..b.row_count {
+            if s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = s.read_col_mvcc(bi, sl, key_col, tx_id, snap_ts).as_i64()
+                if k is .Some(v) && !bs.set(v) { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn TableShard.scan_i64_join_bitset_count(s: TableShard, key_col: u64, bs: I64JoinBitset, tx_id: u64, snap_ts: u64) -> u64 {
+    let total: u64 = 0
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let cb = b.cols[key_col]
+            if !cb.has_nulls {
+                for sl in 0..b.row_count { total += bs.contains(cb.get_i64_fast(sl)) }
+            } else {
+                for sl in 0..b.row_count {
+                    if !cb.is_null(sl) { total += bs.contains(cb.get_i64_fast(sl)) }
+                }
+            }
+            continue
+        }
+        for sl in 0..b.row_count {
+            if s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = s.read_col_mvcc(bi, sl, key_col, tx_id, snap_ts).as_i64()
+                if k is .Some(v) { total += bs.contains(v) }
+            }
+        }
+    }
+    total
+}
+
+/// Direct-address map from unique integer join key (build PK) to group key.
+/// `states`: 0 = absent, 1 = non-null group key, 2 = NULL group key.
+pub struct I64JoinGroupMap {
+    pub states: Vec<u8>
+    pub groups: Vec<i64>
+    pub offset: i64
+    pub min_group: i64 = 0
+    pub max_group: i64 = 0
+    pub has_group: bool = false
+}
+
+pub fn I64JoinGroupMap.new(min_key: i64, max_key: i64) -> I64JoinGroupMap {
+    let n = i64_span(min_key, max_key) + 1
+    I64JoinGroupMap {
+        states: Vec.filled(n, 0),
+        groups: Vec.filled(n, 0),
+        offset: min_key,
+    }
+}
+
+@inline
+pub fn I64JoinGroupMap.set(mut m: I64JoinGroupMap, key: i64, group: i64, group_null: bool) -> bool {
+    let p = i64_span(m.offset, key)
+    if p >= m.states.len() || m.states[p] != 0 { return false }
+    if group_null {
+        m.states[p] = 2
+    } else {
+        m.states[p] = 1
+        m.groups[p] = group
+        if !m.has_group {
+            m.min_group = group
+            m.max_group = group
+            m.has_group = true
+        } else {
+            if group < m.min_group { m.min_group = group }
+            if group > m.max_group { m.max_group = group }
+        }
+    }
+    true
+}
+
+pub fn I64JoinGroupMap.merge(mut m: I64JoinGroupMap, other: I64JoinGroupMap) -> bool {
+    if m.offset != other.offset || m.states.len() != other.states.len() { return false }
+    for i in 0..other.states.len() {
+        let st = other.states[i]
+        if st == 0 { continue }
+        if m.states[i] != 0 { return false }
+        m.states[i] = st
+        m.groups[i] = other.groups[i]
+    }
+    if other.has_group {
+        if !m.has_group {
+            m.min_group = other.min_group
+            m.max_group = other.max_group
+            m.has_group = true
+        } else {
+            if other.min_group < m.min_group { m.min_group = other.min_group }
+            if other.max_group > m.max_group { m.max_group = other.max_group }
+        }
+    }
+    true
+}
+
+pub fn TableShard.scan_i64_join_group_build(
+    s: TableShard,
+    key_col: u64,
+    group_col: u64,
+    tx_id: u64,
+    snap_ts: u64,
+    mut map: I64JoinGroupMap,
+) -> bool {
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let kcb = b.cols[key_col]
+            let gcb = b.cols[group_col]
+            if !kcb.has_nulls && !gcb.has_nulls {
+                for sl in 0..b.row_count {
+                    if !map.set(kcb.get_i64_fast(sl), gcb.get_i64_fast(sl), false) { return false }
+                }
+            } else {
+                for sl in 0..b.row_count {
+                    if !kcb.is_null(sl) && !map.set(kcb.get_i64_fast(sl), gcb.get_i64_fast(sl), gcb.is_null(sl)) { return false }
+                }
+            }
+            continue
+        }
+        for sl in 0..b.row_count {
+            if s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = s.read_col_mvcc(bi, sl, key_col, tx_id, snap_ts).as_i64()
+                if k is .Some(kv) {
+                    let g = s.read_col_mvcc(bi, sl, group_col, tx_id, snap_ts).as_i64()
+                    let ok = match g {
+                        .Some(gv) => map.set(kv, gv, false)
+                        .None => map.set(kv, 0, true)
+                    }
+                    if !ok { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn TableShard.scan_i64_join_group_sum(
+    s: TableShard,
+    join_col: u64,
+    val_col: u64,
+    want_sum: bool,
+    map: I64JoinGroupMap,
+    tx_id: u64,
+    snap_ts: u64,
+    mut agg: I64HashAgg,
+) {
+    let n = map.states.len()
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let jcb = b.cols[join_col]
+            let vcb = b.cols[val_col]
+            if !want_sum {
+                if !jcb.has_nulls {
+                    for sl in 0..b.row_count {
+                        let p = i64_span(map.offset, jcb.get_i64_fast(sl))
+                        if p < n {
+                            let st = map.states[p]
+                            if st != 0 { agg.add_raw(map.groups[p], st == 2, 0, true) }
+                        }
+                    }
+                } else {
+                    for sl in 0..b.row_count {
+                        if !jcb.is_null(sl) {
+                            let p = i64_span(map.offset, jcb.get_i64_fast(sl))
+                            if p < n {
+                                let st = map.states[p]
+                                if st != 0 { agg.add_raw(map.groups[p], st == 2, 0, true) }
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            if !jcb.has_nulls && !vcb.has_nulls {
+                for sl in 0..b.row_count {
+                    let p = i64_span(map.offset, jcb.get_i64_fast(sl))
+                    if p < n {
+                        let st = map.states[p]
+                        if st != 0 { agg.add_raw(map.groups[p], st == 2, vcb.get_i64_fast(sl), false) }
+                    }
+                }
+            } else {
+                for sl in 0..b.row_count {
+                    if !jcb.is_null(sl) {
+                        let p = i64_span(map.offset, jcb.get_i64_fast(sl))
+                        if p < n {
+                            let st = map.states[p]
+                            if st != 0 { agg.add_raw(map.groups[p], st == 2, vcb.get_i64_fast(sl), vcb.is_null(sl)) }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        for sl in 0..b.row_count {
+            if s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = s.read_col_mvcc(bi, sl, join_col, tx_id, snap_ts).as_i64()
+                if k is .Some(kv) {
+                    let p = i64_span(map.offset, kv)
+                    if p < n {
+                        let st = map.states[p]
+                        if st != 0 {
+                            if want_sum {
+                                let v = s.read_col_mvcc(bi, sl, val_col, tx_id, snap_ts).as_i64()
+                                match v {
+                                    .Some(vv) => agg.add_raw(map.groups[p], st == 2, vv, false)
+                                    .None => agg.add_raw(map.groups[p], st == 2, 0, true)
+                                }
+                            } else {
+                                agg.add_raw(map.groups[p], st == 2, 0, true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Compact undo log entry for MVCC snapshot reads AND transaction rollback / savepoint undo.

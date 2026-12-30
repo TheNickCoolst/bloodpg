@@ -1447,8 +1447,12 @@ priv fn select_in_scope(
 
     // 1. Vectorized special cases on one or two tables.
     if !dry && outer_env.col_names.len() == 0 && plain && sel.having.is_none() && sel.from is .Some(from_ref) && from_ref is .Name { name: tname, alias } && !has_cte(sess, tname) && !is_virtual_table(tname) {
-        if sel.joins.len() == 1 && !grouped && sel.joins[0].right is .Name { name: rname, alias: _ } && !has_cte(sess, rname) && !is_virtual_table(rname) {
-            if try_exec_fast_join_count(db, from_ref, sel, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
+        if sel.joins.len() == 1 && sel.joins[0].right is .Name { name: rname, alias: _ } && !has_cte(sess, rname) && !is_virtual_table(rname) {
+            if grouped {
+                if try_exec_fast_join_group_agg(db, from_ref, sel, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
+            } else {
+                if try_exec_fast_join_count(db, from_ref, sel, my_tx, snap_ts) is .Some(fast_res) { return fast_res }
+            }
         }
         if sel.joins.len() == 0 {
             if grouped {
@@ -2518,6 +2522,67 @@ priv fn merge_set_op(mut dst: Vec<Vec<Value>>, move src: Vec<Vec<Value>>, op: Se
     }
 }
 
+@inline
+priv fn build_i64_group_row(s: I64GroupSlot, sel: SelectStmt, force_null: bool) -> Vec<Value> {
+    let row: Vec<Value> = Vec.with_capacity(sel.items.len())
+    for item in sel.items {
+        if item is .Expr { expr, alias: _ } {
+            if expr is .Col { .. } {
+                row.push(if force_null || s.is_null { .Null } else { .Int(s.key) })
+            }
+            if expr is .Call { name, args: _, distinct: _, star_arg: _ } {
+                if name == "count" { row.push(.Int(s.count.to_i64())) }
+                else if name == "sum" { row.push(if s.nonnull == 0 { .Null } else { .Int(s.sum) }) }
+            }
+        }
+    }
+    row
+}
+
+priv fn emit_i64_group_rows(
+    slots: [I64GroupSlot],
+    used_len: u64,
+    sel: SelectStmt,
+    kept_dense: bool,
+    order_by_group: bool,
+    sort_at: u64,
+    desc: bool,
+    active_snaps: u64,
+) -> Vec<Vec<Value>> needs { std.tasks.Tasks } {
+    let rows: Vec<Vec<Value>> = Vec.with_capacity(used_len)
+    if kept_dense && order_by_group && slots.len() > 0 {
+        let null_at = slots.len() - 1
+        if desc {
+            let ns = slots[null_at]
+            if ns.used { rows.push(build_i64_group_row(ns, sel, true)) }
+            let i = null_at
+            while i > 0 {
+                i -= 1
+                let s = slots[i]
+                if !s.used { continue }
+                rows.push(build_i64_group_row(s, sel, false))
+            }
+        } else {
+            for i in 0..null_at {
+                let s = slots[i]
+                if !s.used { continue }
+                rows.push(build_i64_group_row(s, sel, false))
+            }
+            let ns = slots[null_at]
+            if ns.used { rows.push(build_i64_group_row(ns, sel, true)) }
+        }
+        return rows
+    }
+    for slot in slots {
+        if !slot.used { continue }
+        rows.push(build_i64_group_row(slot, sel, false))
+    }
+    if sel.order_by.len() > 0 {
+        rows = top_rows(move rows, [SortKey { slot: sort_at, desc, nulls_first: desc }], std.u64.MAX, active_snaps)
+    }
+    rows
+}
+
 priv fn try_exec_fast_group_agg(
     db: Database,
     tname: str,
@@ -2608,31 +2673,24 @@ priv fn try_exec_fast_group_agg(
         local
     }
     Table.release(move t)
-    let merged = I64HashAgg.new(64)
-    for p in partials { merged.merge(p) }
+    let merged = if use_dense {
+        let (lo, hi) = dense_range ?? (0, 0)
+        I64HashAgg.dense(lo, hi)
+    } else { I64HashAgg.new(64) }
+    for p in partials { merged.merge_dense(p) }
+    let kept_dense = merged.dense
+    let used_len = merged.len
     let slots = merged.finish()
     for i in 0..slots.len() {
         if slots[i].used && slots[i].overflow { return .None }
     }
-    let rows: Vec<Vec<Value>> = []
-    for slot in slots {
-        if !slot.used { continue }
-        let row: Vec<Value> = []
-        for item in sel.items {
-            if item is .Expr { expr, alias: _ } {
-                if expr is .Col { .. } { row.push(if slot.is_null { .Null } else { .Int(slot.key) }) }
-                if expr is .Call { name, args, distinct: _, star_arg: _ } {
-                    if name == "count" { row.push(.Int(slot.count.to_i64())) }
-                    else if name == "sum" { row.push(if slot.nonnull == 0 { .Null } else { .Int(slot.sum) }) }
-                }
-            }
-        }
-        rows.push(move row)
+    let order_by_group = sel.order_by.len() == 1 && match sel.order_by[0].expr {
+        .Col { .. } => true
+        .Lit(.Int(1)) => sel.items[0] is .Expr { expr: .Col { .. }, alias: _ }
+        _ => false
     }
-    if sel.order_by.len() > 0 {
-        let desc = sel.order_by[0].desc
-        rows = top_rows(move rows, [SortKey { slot: sort_at, desc, nulls_first: desc }], std.u64.MAX, db.tx_mgr.active_snapshots())
-    }
+    let desc = if sel.order_by.len() > 0 { sel.order_by[0].desc } else { false }
+    let rows = emit_i64_group_rows(slots.view_of(), used_len, sel, kept_dense, order_by_group, sort_at, desc, db.tx_mgr.active_snapshots())
     let cols: Vec<(str, u32)> = []
     for item in sel.items {
         if item is .Expr { expr, alias } {
@@ -2694,17 +2752,58 @@ priv fn try_exec_fast_join_count(
         }
     }
     let build_rows = s_atomic_load_u64(rs.row_count, .Relaxed)
+    let is_pk_build = match rschema.pk_col { .Some(pk_c) => pk_c == rc, .None => false }
+    let bs_limit = if build_rows >= 1_048_320 { 16_777_215 } else { build_rows * 16 + 4_096 }
+    let use_bitset = is_pk_build && match join_range {
+        .Some((lo, hi)) => i64_span(lo, hi) <= bs_limit,
+        .None => false,
+    }
+    let build = thread_count(build_rows * 40, db.tx_mgr.active_snapshots())
+    if use_bitset {
+        let (lo, hi) = join_range ?? (0, 0)
+        let bparts = std.tasks.par_map(numbers(build).view_of()) { k =>
+            let local = I64JoinBitset.new(lo, hi)
+            let ok = true
+            for i in share_start(TABLE_SHARDS, build, k)..share_start(TABLE_SHARDS, build, k + 1) {
+                rs.shard(i) { mut shard =>
+                    if ok && !shard.scan_i64_join_bitset_build(rc, my_tx, snap_ts, mut local) { ok = false }
+                }
+            }
+            (local, ok)
+        }
+        let all_ok = true
+        for p in bparts { if !p.1 { all_ok = false } }
+        if all_ok && bparts.len() > 0 {
+            let bs = I64JoinBitset.new(lo, hi)
+            for p in bparts { bs.or_with(p.0) }
+            let ways = thread_count(s_atomic_load_u64(ls.row_count, .Relaxed) * 15, db.tx_mgr.active_snapshots())
+            let tiles = pieces(ways, false)
+            let counts = spread(tiles, ways) { k =>
+                let n: u64 = 0
+                for i in share_start(TABLE_SHARDS, tiles, k)..share_start(TABLE_SHARDS, tiles, k + 1) {
+                    ls.shard(i) { mut shard => n += shard.scan_i64_join_bitset_count(lc, bs, my_tx, snap_ts) }
+                }
+                n
+            }
+            let total: u64 = 0
+            for n in counts { total += n }
+            Table.release(move ls)
+            Table.release(move rs)
+            let cn = alias.clone() ?? "count"
+            return .Some(QueryResult { cols: [(cn, 20)], rows: [[.Int(total.to_i64())]], tag: "SELECT 1", copy_out: std.bytes.Bytes.new() })
+        }
+    }
     let range_limit = if build_rows >= 16_128 { 65_535 } else { build_rows * 4 + 1_024 }
     let use_dense = match join_range {
         .Some((lo, hi)) => i64_span(lo, hi) <= range_limit,
         .None => false,
     }
-    let build = thread_count(s_atomic_load_u64(rs.row_count, .Relaxed) * 40, db.tx_mgr.active_snapshots())
+    let worker_cap = if build > 0 { build_rows * 2 / build + 64 } else { 64 }
     let rpartials = std.tasks.par_map(numbers(build).view_of()) { k =>
         let local = if use_dense {
             let (lo, hi) = join_range ?? (0, 0)
             I64JoinHash.dense(lo, hi)
-        } else { I64JoinHash.new(64) }
+        } else { I64JoinHash.new(worker_cap) }
         for i in share_start(TABLE_SHARDS, build, k)..share_start(TABLE_SHARDS, build, k + 1) {
             rs.shard(i) { mut shard => shard.scan_i64_join_build(rc, my_tx, snap_ts, mut local) }
         }
@@ -2713,7 +2812,7 @@ priv fn try_exec_fast_join_count(
     let ht = if use_dense {
         let (lo, hi) = join_range ?? (0, 0)
         I64JoinHash.dense(lo, hi)
-    } else { I64JoinHash.new(1024) }
+    } else { I64JoinHash.new(build_rows * 2 + 64) }
     for part in rpartials {
         for i in 0..part.slots.len() {
             if part.slots[i].used {
@@ -2736,6 +2835,191 @@ priv fn try_exec_fast_join_count(
     Table.release(move rs)
     let cn = alias.clone() ?? "count"
     .Some(QueryResult { cols: [(cn, 20)], rows: [[.Int(total.to_i64())]], tag: "SELECT 1", copy_out: std.bytes.Bytes.new() })
+}
+
+/// Fused FK->PK join + GROUP BY on a build-side integer column with COUNT(*) and/or SUM(probe int col).
+/// Avoids materializing joined rows by mapping `build.pk -> build.group_col` in a compact array and
+/// probing the fact table directly into per-worker `I64HashAgg` tables.
+priv fn try_exec_fast_join_group_agg(
+    db: Database,
+    left_ref: TableRef,
+    sel: SelectStmt,
+    my_tx: u64,
+    snap_ts: u64,
+) -> Option<QueryResult> needs { std.tasks.Tasks } {
+    if sel.where_expr.is_some() || sel.joins.len() != 1 || sel.group_by.len() != 1 || sel.items.len() == 0 || sel.limit.is_some() || sel.offset.is_some() || sel.order_by.len() > 1 { return .None }
+    let .Name { name: lname, alias: lalias } = left_ref else { return .None }
+    let j = sel.joins[0]
+    if !(j.kind is .Inner) { return .None }
+    let .Name { name: rname, alias: ralias } = j.right else { return .None }
+    let .Some(on) = j.on else { return .None }
+    let .Bin { op: .Eq, left, right } = on else { return .None }
+    let .Col { table: gtable, name: gname } = sel.group_by[0] else { return .None }
+    let lt = lalias.clone() ?? lname.clone()
+    let rt = ralias.clone() ?? rname.clone()
+    let ls = match db.get_table(lname) { .Some(t) => t, .None => return .None }
+    let rs = match db.get_table(rname) { .Some(t) => t, .None => { Table.release(move ls); return .None } }
+    let lschema = ls.schema_copy()
+    let rschema = rs.schema_copy()
+    let lenv = RowEnv.from_schema(lschema, lt)
+    let renv = RowEnv.from_schema(rschema, rt)
+    let lcol: Option<u64> = .None
+    let rcol: Option<u64> = .None
+    if left.view() is .Col { table, name } && right.view() is .Col { table: rt2, name: rn } {
+        if lenv.resolve(table, name) is .Some(li) && renv.resolve(rt2, rn) is .Some(ri) { lcol = .Some(li); rcol = .Some(ri) }
+        else if renv.resolve(table, name) is .Some(ri) && lenv.resolve(rt2, rn) is .Some(li) { lcol = .Some(li); rcol = .Some(ri) }
+    }
+    let .Some(lc) = lcol else { Table.release(move ls); Table.release(move rs); return .None }
+    let .Some(rc) = rcol else { Table.release(move ls); Table.release(move rs); return .None }
+    match lschema.cols[lc].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move ls); Table.release(move rs); return .None } }
+    match rschema.cols[rc].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move ls); Table.release(move rs); return .None } }
+
+    let lg = lenv.resolve(gtable, gname)
+    let rg = renv.resolve(gtable, gname)
+    if lg.is_some() == rg.is_some() { Table.release(move ls); Table.release(move rs); return .None }
+    let build_is_right = rg.is_some()
+    let (build_t, probe_t) = if build_is_right { (move rs, move ls) } else { (move ls, move rs) }
+    let (bschema, pschema) = if build_is_right { (move rschema, move lschema) } else { (move lschema, move rschema) }
+    let (benv, penv) = if build_is_right { (move renv, move lenv) } else { (move lenv, move renv) }
+    let bcol = if build_is_right { rc } else { lc }
+    let pcol = if build_is_right { lc } else { rc }
+    let gcol = (if build_is_right { rg } else { lg }) ?? 0
+
+    let is_pk_build = match bschema.pk_col { .Some(pk_c) => pk_c == bcol, .None => false }
+    if !is_pk_build { Table.release(move build_t); Table.release(move probe_t); return .None }
+    match bschema.cols[gcol].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move build_t); Table.release(move probe_t); return .None } }
+
+    let sort_at: u64 = 0
+    for oi in sel.order_by {
+        if oi.nulls_first.is_some() { Table.release(move build_t); Table.release(move probe_t); return .None }
+        if oi.expr is .Col { table, name } {
+            let at = sel.items.find_index { it => it is .Expr { expr, alias } && alias is .None && expr is .Col { .. } }
+            let named = sel.items.view_of().any({ it => it is .Expr { expr: _, alias } && alias is .Some(_) })
+            if benv.resolve(table, name) != .Some(gcol) || (table.is_none() && named) || at is .None {
+                Table.release(move build_t); Table.release(move probe_t); return .None
+            }
+            sort_at = at ?? 0
+        } else if !(oi.expr is .Lit(.Int(1))) {
+            Table.release(move build_t); Table.release(move probe_t); return .None
+        }
+    }
+
+    let val_col: Option<u64> = .None
+    let want_count = false
+    let want_sum = false
+    for item in sel.items {
+        let .Expr { expr, alias: _ } = item else { Table.release(move build_t); Table.release(move probe_t); return .None }
+        match expr {
+            .Col { table, name } => {
+                if benv.resolve(table, name) != .Some(gcol) {
+                    Table.release(move build_t); Table.release(move probe_t); return .None
+                }
+            }
+            .Call { name, args, distinct, star_arg } => {
+                if distinct { Table.release(move build_t); Table.release(move probe_t); return .None }
+                if name == "count" && star_arg { want_count = true }
+                else if name == "sum" && args.len() == 1 {
+                    let .Col { table: vt, name: vn } = args[0] else { Table.release(move build_t); Table.release(move probe_t); return .None }
+                    let .Some(ci) = penv.resolve(vt, vn) else { Table.release(move build_t); Table.release(move probe_t); return .None }
+                    if benv.resolve(vt, vn).is_some() { Table.release(move build_t); Table.release(move probe_t); return .None }
+                    match pschema.cols[ci].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move build_t); Table.release(move probe_t); return .None } }
+                    if val_col is .Some(old) && old != ci { Table.release(move build_t); Table.release(move probe_t); return .None }
+                    val_col = .Some(ci)
+                    want_sum = true
+                } else { Table.release(move build_t); Table.release(move probe_t); return .None }
+            }
+            _ => { Table.release(move build_t); Table.release(move probe_t); return .None }
+        }
+    }
+    if !want_count && !want_sum { Table.release(move build_t); Table.release(move probe_t); return .None }
+    let vc = val_col ?? pcol
+
+    let join_range: Option<(i64, i64)> = .None
+    for si in 0..TABLE_SHARDS {
+        build_t.shard(si) { mut shard =>
+            for block in shard.blocks {
+                let cb = block.cols[bcol]
+                if cb.has_stats {
+                    match join_range {
+                        .Some((lo, hi)) => join_range = .Some((if cb.min_i64 < lo { cb.min_i64 } else { lo }, if cb.max_i64 > hi { cb.max_i64 } else { hi }))
+                        .None => join_range = .Some((cb.min_i64, cb.max_i64))
+                    }
+                }
+            }
+        }
+    }
+    let .Some((lo, hi)) = join_range else { Table.release(move build_t); Table.release(move probe_t); return .None }
+    let build_rows = s_atomic_load_u64(build_t.row_count, .Relaxed)
+    let map_limit = if build_rows >= 262_144 { 1_048_575 } else { build_rows * 8 + 4_096 }
+    if i64_span(lo, hi) > map_limit { Table.release(move build_t); Table.release(move probe_t); return .None }
+
+    let map = I64JoinGroupMap.new(lo, hi)
+    let map_ok = true
+    if build_rows <= 65_536 {
+        for si in 0..TABLE_SHARDS {
+            build_t.shard(si) { mut shard =>
+                if map_ok && !shard.scan_i64_join_group_build(bcol, gcol, my_tx, snap_ts, mut map) { map_ok = false }
+            }
+        }
+    } else {
+        let build = thread_count(build_rows * 40, db.tx_mgr.active_snapshots())
+        let mparts = std.tasks.par_map(numbers(build).view_of()) { k =>
+            let local = I64JoinGroupMap.new(lo, hi)
+            let ok = true
+            for i in share_start(TABLE_SHARDS, build, k)..share_start(TABLE_SHARDS, build, k + 1) {
+                build_t.shard(i) { mut shard =>
+                    if ok && !shard.scan_i64_join_group_build(bcol, gcol, my_tx, snap_ts, mut local) { ok = false }
+                }
+            }
+            (local, ok)
+        }
+        for p in mparts {
+            if !p.1 || !map.merge(p.0) { map_ok = false }
+        }
+    }
+    Table.release(move build_t)
+    if !map_ok { Table.release(move probe_t); return .None }
+
+    let probe_rows = s_atomic_load_u64(probe_t.row_count, .Relaxed)
+    let g_lo = if map.has_group { map.min_group } else { 0 }
+    let g_hi = if map.has_group { map.max_group } else { 0 }
+    let range_limit = if probe_rows >= 16_128 { 65_535 } else { probe_rows * 4 + 1_024 }
+    let use_dense = !map.has_group || i64_span(g_lo, g_hi) <= range_limit
+    let ways = thread_count(probe_rows * 25, db.tx_mgr.active_snapshots())
+    let n = pieces(ways, false)
+    let partials = spread(n, ways) { k =>
+        let local = if use_dense { I64HashAgg.dense(g_lo, g_hi) } else { I64HashAgg.new(64) }
+        for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
+            probe_t.shard(i) { mut shard => shard.scan_i64_join_group_sum(pcol, vc, want_sum, map, my_tx, snap_ts, mut local) }
+        }
+        local
+    }
+    Table.release(move probe_t)
+
+    let merged = if use_dense { I64HashAgg.dense(g_lo, g_hi) } else { I64HashAgg.new(64) }
+    for p in partials { merged.merge_dense(p) }
+    let kept_dense = merged.dense
+    let used_len = merged.len
+    let slots = merged.finish()
+    for i in 0..slots.len() {
+        if slots[i].used && slots[i].overflow { return .None }
+    }
+    let order_by_group = sel.order_by.len() == 1 && match sel.order_by[0].expr {
+        .Col { .. } => true
+        .Lit(.Int(1)) => sel.items[0] is .Expr { expr: .Col { .. }, alias: _ }
+        _ => false
+    }
+    let desc = if sel.order_by.len() > 0 { sel.order_by[0].desc } else { false }
+    let rows = emit_i64_group_rows(slots.view_of(), used_len, sel, kept_dense, order_by_group, sort_at, desc, db.tx_mgr.active_snapshots())
+    let cols: Vec<(str, u32)> = []
+    for item in sel.items {
+        if item is .Expr { expr, alias } {
+            let cn = alias.clone() ?? match expr { .Col { table: _, name } => name.clone(), .Call { name, args: _, distinct: _, star_arg: _ } => name.clone(), _ => "?column?" }
+            let oid = if expr is .Col { bschema.cols[gcol].ty.oid() } else { 20 }
+            cols.push((cn, oid))
+        }
+    }
+    .Some(QueryResult { cols, rows, tag: "SELECT ${rows.len()}", copy_out: std.bytes.Bytes.new() })
 }
 
 /// Vectorized AVX2 / zone-map / all-visible fast path for ungrouped aggregates:
@@ -2764,6 +3048,11 @@ priv fn try_exec_fast_agg(
     }
     if sel.where_expr is .Some(we) {
         match we {
+            .IsNull { expr, negated } => {
+                let .Col { table: _, name } = expr.view() else { Table.release(move t); return .None }
+                let .Some(ci) = schema.find_col(name) else { Table.release(move t); return .None }
+                filter = .IsNull { col: ci, negated }
+            }
             .Between { expr, lo, hi, negated } if !negated => {
                 let .Col { table: _, name } = expr.view() else { Table.release(move t); return .None }
                 let .Some(ci) = schema.find_col(name) else { Table.release(move t); return .None }
@@ -2835,6 +3124,102 @@ priv fn try_exec_fast_agg(
     if val_col is .None && mm_col is .None && count_col is .Some(ci) { val_col = .Some(ci) }
     let scan_col = val_col ?? (mm_col ?? (count_col ?? 0))
     let mm_scan = mm_col
+    if filter is .IsNull { .. } && !(specs.len() == 1 && specs[0].0 == 0) {
+        Table.release(move t)
+        return .None
+    }
+
+    // COUNT(*) over an equality filter on an indexed integer column can probe
+    // the B+Tree directly when selectivity is small instead of scanning the table.
+    if specs.len() == 1 && specs[0].0 == 0 && filter is .Op { col, op: 0, value } {
+        let total_rows = s_atomic_load_u64(t.row_count, .Relaxed)
+        let cap = total_rows / 16 + 32
+        if schema.pk_col is .Some(pk_c) && pk_c == col {
+            let si = pk_shard_for_int(value)
+            let hit: u64 = 0
+            t.shard(si) { mut shard =>
+                if pk_lookup_in_shard(shard, .Int(value)) is .Some(lr) {
+                    let bi = row_block(lr)
+                    let sl = row_slot(lr)
+                    if bi < shard.blocks.len() && sl < shard.blocks[bi].row_count {
+                        let state = shard.row_state(bi, sl, my_tx, snap_ts)
+                        if state == 1 {
+                            let cb = shard.blocks[bi].cols[col]
+                            if !cb.is_null(sl) && cb.get_i64_fast(sl) == value { hit = 1 }
+                        } else if state == 2 {
+                            if shard.read_col_mvcc(bi, sl, col, my_tx, snap_ts).as_i64() is .Some(v) && v == value { hit = 1 }
+                        }
+                    }
+                }
+            }
+            let cname = specs[0].2.clone()
+            let cols: Vec<(str, u32)> = [(cname, 20)]
+            let rows: Vec<Vec<Value>> = [[.Int(hit.to_i64())]]
+            Table.release(move t)
+            return .Some(QueryResult { cols, rows, tag: "SELECT 1", copy_out: std.bytes.Bytes.new() })
+        }
+        if t.has_indexes() {
+            let ids: Vec<u64> = []
+            let used_idx = false
+            Shared.with_mutex(t.indexes) { mut set =>
+                let least = cap + 1
+                let best_i: u64 = 0
+                let best_kw: i64 = 0
+                let found = false
+                for i in 0..set.list.len() {
+                    let ix = set.list[i]
+                    let ok_cols = ix.schema.cols.len() > 0 && ix.schema.cols[0] == col
+                    if ok_cols && ix.schema.cols.len() > 1 {
+                        for ci_i in 1..ix.schema.cols.len() {
+                            if schema.cols[ix.schema.cols[ci_i]].nullable { ok_cols = false }
+                        }
+                    }
+                    if !ok_cols { continue }
+                    let kw = key_word(.Int(value), ix.kinds[0])
+                    let lo: [i64; 4] = [kw, 0, 0, 0]
+                    let hi: [i64; 4] = [kw, 0, 0, 0]
+                    let n = ix.btree.count(lo, 1, hi, 1, least)
+                    if n < least { least = n; best_i = i; best_kw = kw; found = true }
+                }
+                if found {
+                    let lo: [i64; 4] = [best_kw, 0, 0, 0]
+                    let hi: [i64; 4] = [best_kw, 0, 0, 0]
+                    let _ = set.list[best_i].btree.scan(lo, 1, hi, 1, false, std.u64.MAX, mut ids)
+                    used_idx = true
+                }
+            }
+            if used_idx {
+                ids.sort()
+                ids.dedup()
+                let count: u64 = 0
+                let i: u64 = 0
+                while i < ids.len() {
+                    let si = global_shard(ids[i])
+                    t.shard(si) { mut shard =>
+                        while i < ids.len() && global_shard(ids[i]) == si {
+                            let lr = global_local(ids[i])
+                            let bi = row_block(lr)
+                            let sl = row_slot(lr)
+                            i += 1
+                            if bi >= shard.blocks.len() || sl >= shard.blocks[bi].row_count { continue }
+                            let state = shard.row_state(bi, sl, my_tx, snap_ts)
+                            if state == 1 {
+                                let cb = shard.blocks[bi].cols[col]
+                                if !cb.is_null(sl) && cb.get_i64_fast(sl) == value { count += 1 }
+                            } else if state == 2 {
+                                if shard.read_col_mvcc(bi, sl, col, my_tx, snap_ts).as_i64() is .Some(v) && v == value { count += 1 }
+                            }
+                        }
+                    }
+                }
+                let cname = specs[0].2.clone()
+                let cols: Vec<(str, u32)> = [(cname, 20)]
+                let rows: Vec<Vec<Value>> = [[.Int(count.to_i64())]]
+                Table.release(move t)
+                return .Some(QueryResult { cols, rows, tag: "SELECT 1", copy_out: std.bytes.Bytes.new() })
+            }
+        }
+    }
 
     // COUNT(*) over an unfiltered table can be answered from the per-shard live
     // row counters. The counters include rows being changed by transactions,
