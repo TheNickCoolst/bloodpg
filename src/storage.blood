@@ -1049,9 +1049,41 @@ priv fn I64HashAgg.find_slot_raw(h: I64HashAgg, key: i64, key_null: bool) -> u64
     }
 }
 
+priv fn I64HashAgg.degrade_to_hash(mut h: I64HashAgg) {
+    let cap: u64 = 64
+    let need = (h.len + 2) * 2
+    while cap < need { cap *= 2 }
+    let old = std.mem.replace(mut h.slots, Vec.filled(cap, I64GroupSlot {}))
+    h.dense = false
+    h.mask = cap - 1
+    h.len = 0
+    for i in 0..old.len() {
+        if old[i].used {
+            let slot = h.find_slot_raw(old[i].key, old[i].is_null)
+            h.slots[slot] = old[i]
+            h.len += 1
+        }
+    }
+}
+
+@inline
+priv fn I64HashAgg.ensure_slot_raw(mut h: I64HashAgg, key: i64, key_null: bool) -> u64 {
+    if h.dense {
+        if key_null { return h.slots.len() - 1 }
+        let p = i64_span(h.offset, key)
+        if p < h.slots.len() - 1 { return p }
+        h.degrade_to_hash()
+    } else if (h.len + 1) * 4 >= h.slots.len() * 3 {
+        h.grow(h.slots.len() * 2)
+    }
+    h.find_slot_raw(key, key_null)
+}
+
 pub fn I64HashAgg.add(mut h: I64HashAgg, key: Option<i64>, val: Option<i64>) {
-    if !h.dense && (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
-    let p = h.find_slot(key)
+    let p = match key {
+        .Some(k) => h.ensure_slot_raw(k, false),
+        .None => h.ensure_slot_raw(0, true),
+    }
     if !h.slots[p].used { h.slots[p].used = true; h.slots[p].is_null = key is .None; h.slots[p].key = key ?? 0; h.len += 1 }
     h.slots[p].count += 1
     match val {
@@ -1071,8 +1103,7 @@ pub fn I64HashAgg.add(mut h: I64HashAgg, key: Option<i64>, val: Option<i64>) {
 /// Add one row without boxing either integer column in an Option.
 @inline
 priv fn I64HashAgg.add_raw(mut h: I64HashAgg, key: i64, key_null: bool, val: i64, val_null: bool) {
-    if !h.dense && (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
-    let p = h.find_slot_raw(key, key_null)
+    let p = h.ensure_slot_raw(key, key_null)
     if !h.slots[p].used {
         h.slots[p].used = true
         h.slots[p].is_null = key_null
@@ -1093,14 +1124,16 @@ priv fn I64HashAgg.add_raw(mut h: I64HashAgg, key: i64, key_null: bool, val: i64
 pub fn I64HashAgg.merge(mut h: I64HashAgg, other: I64HashAgg) {
     for i in 0..other.slots.len() {
         if other.slots[i].used {
-            let key: Option<i64> = if other.slots[i].is_null { Option.None } else { Option.Some(other.slots[i].key) }
-            if !h.dense && (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
-            let p = h.find_slot(key)
-            if !h.slots[p].used { h.slots[p] = I64GroupSlot { used: true, is_null: key is .None, key: key ?? 0 }; h.len += 1 }
+            let p = h.ensure_slot_raw(other.slots[i].key, other.slots[i].is_null)
+            if !h.slots[p].used { h.slots[p] = I64GroupSlot { used: true, is_null: other.slots[i].is_null, key: other.slots[i].key }; h.len += 1 }
             h.slots[p].count += other.slots[i].count
             h.slots[p].nonnull += other.slots[i].nonnull
-            if !h.slots[p].has_value { h.slots[p].sum = other.slots[i].sum; h.slots[p].has_value = other.slots[i].has_value }
-            else if other.slots[i].overflow { h.slots[p].overflow = true }
+            if !h.slots[p].has_value {
+                h.slots[p].sum = other.slots[i].sum
+                h.slots[p].has_value = other.slots[i].has_value
+                h.slots[p].overflow = other.slots[i].overflow
+            }
+            else if h.slots[p].overflow || other.slots[i].overflow { h.slots[p].overflow = true }
             else if other.slots[i].sum > 0 && h.slots[p].sum > std.i64.MAX - other.slots[i].sum { h.slots[p].overflow = true }
             else if other.slots[i].sum < 0 && h.slots[p].sum < std.i64.MIN - other.slots[i].sum { h.slots[p].overflow = true }
             else { h.slots[p].sum += other.slots[i].sum }
@@ -1196,12 +1229,39 @@ pub fn I64JoinHash.add(mut h: I64JoinHash, key: i64) {
     h.add_count(key, 1)
 }
 
+priv fn I64JoinHash.degrade_to_hash(mut h: I64JoinHash) {
+    let cap: u64 = 64
+    let need = (h.len + 2) * 2
+    while cap < need { cap *= 2 }
+    let old = std.mem.replace(mut h.slots, Vec.filled(cap, I64JoinSlot {}))
+    h.dense = false
+    h.mask = cap - 1
+    h.len = 0
+    for i in 0..old.len() {
+        if old[i].used {
+            let p = h.find_slot(old[i].key)
+            h.slots[p] = old[i]
+            h.len += 1
+        }
+    }
+}
+
 /// Add a known number of build-side matches in one hash-table operation.
 /// Worker-table merging uses this instead of replaying every source row.
 @inline
 pub fn I64JoinHash.add_count(mut h: I64JoinHash, key: i64, count: u64) {
     if count == 0 { return }
-    if !h.dense && (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
+    if h.dense {
+        let p = i64_span(h.offset, key)
+        if p < h.slots.len() {
+            if !h.slots[p].used { h.slots[p].used = true; h.slots[p].key = key; h.len += 1 }
+            h.slots[p].matches += count
+            return
+        }
+        h.degrade_to_hash()
+    } else if (h.len + 1) * 4 >= h.slots.len() * 3 {
+        h.grow(h.slots.len() * 2)
+    }
     let p = h.find_slot(key)
     if !h.slots[p].used { h.slots[p].used = true; h.slots[p].key = key; h.len += 1 }
     h.slots[p].matches += count

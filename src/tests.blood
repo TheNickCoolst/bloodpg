@@ -470,6 +470,75 @@ test "fast join count: dense keys skip NULL matches" {
     }
 }
 
+test "fast group: sparse key range preserves exact aggregates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 18, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE group_sparse (k INT, v INT)")
+        let _ = must_q(db, mut sess, "INSERT INTO group_sparse VALUES (0, 10), (65535, 20), (NULL, 5)")
+        let grouped = must_q(db, mut sess, "SELECT k, COUNT(*), SUM(v) FROM group_sparse GROUP BY k ORDER BY k")
+        assert(grouped[0].rows.len() == 3)
+        assert(expect_int(grouped, 0, 0) == 0)
+        assert(expect_int(grouped, 0, 2) == 10)
+        assert(expect_int(grouped, 1, 0) == 65535)
+        assert(expect_int(grouped, 1, 2) == 20)
+        assert(grouped[0].rows[2][0] is .Null)
+        assert(expect_int(grouped, 2, 2) == 5)
+        Database.release(move db)
+    }
+}
+
+test "dense hash structures: out-of-range writes degrade safely and merge preserves overflow" {
+    let agg = I64HashAgg.dense(0, 2)
+    agg.add(.Some(0), .Some(10))
+    agg.add(.None, .Some(7))
+    agg.add(.Some(-5), .Some(20))
+    agg.add(.Some(100), .Some(30))
+    assert(!agg.dense)
+    agg.add(.Some(100), .Some(5))
+    let slots = agg.finish()
+    let seen_0 = false
+    let seen_null = false
+    let seen_neg = false
+    let seen_100 = false
+    for s in slots {
+        if !s.used { continue }
+        if s.is_null { assert(s.count == 1 && s.sum == 7); seen_null = true }
+        else if s.key == 0 { assert(s.count == 1 && s.sum == 10); seen_0 = true }
+        else if s.key == -5 { assert(s.count == 1 && s.sum == 20); seen_neg = true }
+        else if s.key == 100 { assert(s.count == 2 && s.sum == 35); seen_100 = true }
+    }
+    assert(seen_0 && seen_null && seen_neg && seen_100)
+
+    // Merge into an empty target slot must retain overflow from the source slot.
+    let dst = I64HashAgg.new(16)
+    let src = I64HashAgg.new(16)
+    src.add(.Some(42), .Some(std.i64.MAX))
+    src.add(.Some(42), .Some(1))
+    dst.merge(src)
+    let dslots = dst.finish()
+    let saw_overflow = false
+    for s in dslots {
+        if s.used && s.key == 42 {
+            assert(s.has_value)
+            assert(s.overflow)
+            assert(s.count == 2)
+            saw_overflow = true
+        }
+    }
+    assert(saw_overflow)
+
+    let jh = I64JoinHash.dense(0, 2)
+    jh.add_count(1, 2)
+    jh.add_count(-5, 3)
+    jh.add_count(100, 4)
+    assert(!jh.dense)
+    assert(jh.count(1) == 2)
+    assert(jh.count(-5) == 3)
+    assert(jh.count(100) == 4)
+    assert(jh.count(2) == 0)
+}
+
 test "plan_cache: typed templates negative minimum and statement boundaries" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = Database.memory("postgres")?
