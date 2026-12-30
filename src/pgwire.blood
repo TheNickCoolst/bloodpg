@@ -291,17 +291,15 @@ priv fn encode_query_result_ex(
         if emit_row_desc {
             encode_row_desc(mut out, res.cols.view_of(), result_formats)
         }
-        if res.rows.len() < 2048 {
+        let ways = thread_count(res.rows.len() * res.cols.len() * 80, 0)
+        if ways == 1 {
             for row in res.rows { encode_data_row(mut out, row.view_of(), res.cols.view_of(), result_formats, mut cell_buf) }
         } else {
-            let starts: Vec<u64> = []
-            let step = res.rows.len() / 64 + 1
-            let at: u64 = 0
-            while at < res.rows.len() { starts.push(at); at += step }
-            let parts = std.tasks.par_map(starts.view_of()) { from =>
+            let n = pieces(ways, false)
+            let parts = spread(n, ways) { k =>
                 let b = std.bytes.Bytes.with_capacity(65536)
                 let cell = std.bytes.Bytes.with_capacity(64)
-                for i in from..(if from + step < res.rows.len() { from + step } else { res.rows.len() }) {
+                for i in share_start(res.rows.len(), n, k)..share_start(res.rows.len(), n, k + 1) {
                     encode_data_row(mut b, res.rows[i].view_of(), res.cols.view_of(), result_formats, mut cell)
                 }
                 b

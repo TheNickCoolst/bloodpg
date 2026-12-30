@@ -1539,6 +1539,18 @@ priv fn select_in_scope(
     for it in items { if has_agg_call(it.expr) { is_agg = true } }
     for o in order { if has_agg_call(o.expr) { is_agg = true } }
 
+    // DISTINCT is a grouping by all result columns, which runs in parallel.
+    if sel.distinct && on_keys.len() == 0 && sel.union_next.is_none() && !is_agg {
+        let simple = true
+        for it in items { if expr_needs_db(it.expr) { simple = false } }
+        for o in order { if o.out is .None { simple = false } }
+        if simple {
+            for it in items { agg.group.push(it.expr.clone()) }
+            is_agg = true
+            plain = true
+        }
+    }
+
     // 5. LIMIT and OFFSET
     let off_n = scope.count_arg(db, mut sess, sel.offset)? ?? 0
     let lim_n = scope.count_arg(db, mut sess, sel.limit)? ?? std.u64.MAX
@@ -1581,6 +1593,15 @@ priv fn select_in_scope(
     for s in agg.specs { mark_slots(s.arg, mut need); mark_slots(s.sep, mut need) }
     if having is .Some(h) { mark_slots(h, mut need) }
 
+    // Without sorting, the threads that find the rows also compute the result columns.
+    let project: Vec<Expr> = []
+    if !is_agg && plain && !db_exprs && !db_where && order.len() == 0 {
+        let same = items.len() == width
+        for i in 0..items.len() { if !(items[i].expr is .Slot(s) && s == i) { same = false } }
+        if !same { for it in items { project.push(it.expr.clone()) } }
+    }
+    let projected = false
+
     let rows: Vec<Vec<Value>> = []
     let sorted = false
     let grouped_early = false
@@ -1594,13 +1615,14 @@ priv fn select_in_scope(
             if slots_only { scan_limit = want; sorted = want != std.u64.MAX && order.len() > 0 }
         }
         if want == 0 && scan_limit == 0 { rows = [] } else {
-            let c = scan_source(db, srcs[0], pool, need, width, scan_order, scan_limit, if is_agg { .Some(agg.clone()) } else { .None }, my_tx, snap_ts)?
+            let c = scan_source(db, srcs[0], pool, need, width, scan_order, scan_limit, if is_agg { .Some(agg.clone()) } else { .None }, project, my_tx, snap_ts)?
+            projected = project.len() > 0
             rows = if is_agg { c.groups.finish(agg, width)? } else { c.rows }
         }
     } else {
         if srcs.len() == 0 { rows = [Vec.filled(0, .Null)] }
         else {
-            let last = ScanPlan { width, agg: if is_agg && db_args.len() == 0 { .Some(agg.clone()) } else { .None } }
+            let last = ScanPlan { width, active: db.tx_mgr.active_snapshots(), project: project.clone(), agg: if is_agg && db_args.len() == 0 { .Some(agg.clone()) } else { .None } }
             if !is_agg && plain && !db_exprs && want != std.u64.MAX && want > 0 {
                 let slots_only = true
                 for o in order { if o.expr is .Slot(s) { last.order.push(SortKey { slot: s, desc: o.desc, nulls_first: o.nulls_first }) } else { slots_only = false } }
@@ -1609,7 +1631,7 @@ priv fn select_in_scope(
             let done = false
             let c = join_sources(db, mut srcs, sel.joins, scope, mut pool, mut need, width, last, mut done, my_tx, snap_ts)?
             if done && is_agg && last.agg is .Some(_) { rows = c.groups.finish(agg, width)?; grouped_early = true }
-            else { rows = c.rows; sorted = done && last.order.len() > 0 }
+            else { rows = c.rows; sorted = done && last.order.len() > 0; projected = done && project.len() > 0 }
         }
         if db_where {
             let kept: Vec<Vec<Value>> = []
@@ -1619,10 +1641,10 @@ priv fn select_in_scope(
                 if ok { kept.push(std.mem.replace(mut rows[i], [])) }
             }
             rows = kept
-        } else if !grouped_early { rows = filter_rows(move rows, pool)? }
+        } else if !grouped_early && !projected { rows = filter_rows(move rows, pool)? }
         if is_agg && !grouped_early {
             for a in db_args { for i in 0..rows.len() { let v = scope.eval_db(db, mut sess, a, rows[i].view_of())?; rows[i].push(move v) } }
-            rows = group_rows(rows, agg)?.finish(agg, row_width)?
+            rows = group_rows(rows, agg, db.tx_mgr.active_snapshots())?.finish(agg, row_width)?
         }
     }
     if having is .Some(h) {
@@ -1637,7 +1659,11 @@ priv fn select_in_scope(
     let none: [Value] = []
     let ncols = items.len()
     let out: Vec<Vec<Value>> = []
-    if plain && !db_exprs {
+    if projected {
+        out = rows
+        if want < out.len() { out.truncate(want) }
+        if off_n > 0 { out.drop_front(if off_n < out.len() { off_n } else { out.len() }) }
+    } else if plain && !db_exprs {
         // Sorting first means only the rows that are returned have to be computed.
         if order.len() > 0 && !sorted {
             let keys: Vec<SortKey> = []
@@ -2234,10 +2260,12 @@ priv fn load_table_ref(
     }
 }
 
-priv fn scan_source(db: Database, s: Source, conj: Vec<Expr>, need: Vec<bool>, width: u64, order: Vec<SortKey>, limit: u64, agg: Option<AggPlan>, my_tx: u64, snap: u64) -> Collected needs { std.tasks.Tasks } fails { PgError } {
+priv fn scan_source(db: Database, s: Source, conj: Vec<Expr>, need: Vec<bool>, width: u64, order: Vec<SortKey>, limit: u64, agg: Option<AggPlan>, project: Vec<Expr>, my_tx: u64, snap: u64) -> Collected needs { std.tasks.Tasks } fails { PgError } {
     let .Some(t) = db.get_table_by_id(s.schema.id) else { fail pg_err_owned("42P01", "relation \"${s.table}\" does not exist") }
     let p = ScanPlan.new(s.schema, s.cols, s.base, width, conj, need, order, limit)
     p.agg = agg.clone()
+    p.project = project.clone()
+    p.active = db.tx_mgr.active_snapshots()
     let r = try run_scan(t, s.schema, p, conj, my_tx, snap)
     Table.release(move t)
     r?
@@ -2246,7 +2274,7 @@ priv fn scan_source(db: Database, s: Source, conj: Vec<Expr>, need: Vec<bool>, w
 /// Rows of one FROM item that pass its own filter, in full width.
 priv fn load_source(db: Database, mut s: Source, need: Vec<bool>, width: u64, my_tx: u64, snap: u64) -> Vec<Vec<Value>> needs { std.tasks.Tasks } fails { PgError } {
     if s.table.len() > 0 {
-        let c = scan_source(db, s, s.filter, need, width, [], std.u64.MAX, .None, my_tx, snap)?
+        let c = scan_source(db, s, s.filter, need, width, [], std.u64.MAX, .None, [], my_tx, snap)?
         return c.rows
     }
     let rows = std.mem.replace(mut s.rows, [])
@@ -2334,6 +2362,7 @@ priv fn join_step(db: Database, mut srcs: Vec<Source>, at: u64, move rows0: Vec<
         let j = Probing.new(rows, taken, keys, rest, false, classes)
         let .Some(t) = db.get_table_by_id(srcs[at].schema.id) else { fail pg_err_owned("42P01", "relation \"${srcs[at].table}\" does not exist") }
         let p = ScanPlan.new(srcs[at].schema, srcs[at].cols, srcs[at].base, width, srcs[at].filter, need, [], std.u64.MAX)
+        p.active = sink.active
         p.probe.push(ProbeStage { join: j, build: rows, sink: sink.clone() })
         let r = try run_scan(t, srcs[at].schema, p, srcs[at].filter, my_tx, snap)
         Table.release(move t)
@@ -2355,7 +2384,7 @@ priv fn join_step(db: Database, mut srcs: Vec<Source>, at: u64, move rows0: Vec<
     let fill: Vec<u64> = []
     for k in 0..srcs[at].len { fill.push(srcs[at].base + k) }
     // Rows with temporary columns are not what `sink` expects: cut them first.
-    let first = if extra > 0 { ScanPlan { width: width + extra } } else { sink.clone() }
+    let first = if extra > 0 { ScanPlan { width: width + extra, active: sink.active } } else { sink.clone() }
     let c: Collected = if inner && keys.len() > 0 && right.len() > rows.len() {
         // The hash table belongs on the smaller side.
         let swapped: Vec<(u64, u64)> = []
@@ -2410,7 +2439,7 @@ priv fn join_sources(db: Database, mut srcs: Vec<Source>, joins: Vec<JoinClause>
     done = later.len() == 0 && srcs.len() > 1
     pool = later
     if empty { return Collected.new() }
-    let through = ScanPlan { width }
+    let through = ScanPlan { width, active: last.active }
 
     if outer {
         let rows = load_source(db, mut srcs[0], need, width, my_tx, snap)?
@@ -2530,9 +2559,13 @@ priv fn try_exec_fast_group_agg(
     if !want_count && !want_sum { Table.release(move t); return .None }
     let vc = val_col ?? gcol
     let sv = t.shards.view_linear()
-    let partials = std.tasks.par_map(sv) { sh =>
+    let ways = thread_count(s_atomic_load_u64(t.row_count, .Relaxed) * 25, db.tx_mgr.active_snapshots())
+    let n = pieces(ways, false)
+    let partials = spread(n, ways) { k =>
         let local = I64HashAgg.new(64)
-        Shared.with_mutex(sh) { mut shard => shard.scan_i64_group_sum(gcol, vc, my_tx, snap_ts, mut local) }
+        for i in share_start(sv.len(), n, k)..share_start(sv.len(), n, k + 1) {
+            Shared.with_mutex(sv[i]) { mut shard => shard.scan_i64_group_sum(gcol, vc, my_tx, snap_ts, mut local) }
+        }
         local
     }
     Table.release(move t)
@@ -2616,9 +2649,12 @@ priv fn try_exec_fast_join_count(
     match lschema.cols[lc].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move ls); Table.release(move rs); return .None } }
     match rschema.cols[rc].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move ls); Table.release(move rs); return .None } }
     let rsv = rs.shards.view_linear()
-    let rpartials = std.tasks.par_map(rsv) { sh =>
-        let local = I64JoinHash.new(1024)
-        Shared.with_mutex(sh) { mut shard => shard.scan_i64_join_build(rc, my_tx, snap_ts, mut local) }
+    let build = thread_count(s_atomic_load_u64(rs.row_count, .Relaxed) * 40, db.tx_mgr.active_snapshots())
+    let rpartials = std.tasks.par_map(numbers(build).view_of()) { k =>
+        let local = I64JoinHash.new(64)
+        for i in share_start(rsv.len(), build, k)..share_start(rsv.len(), build, k + 1) {
+            Shared.with_mutex(rsv[i]) { mut shard => shard.scan_i64_join_build(rc, my_tx, snap_ts, mut local) }
+        }
         local
     }
     let ht = I64JoinHash.new(1024)
@@ -2630,8 +2666,14 @@ priv fn try_exec_fast_join_count(
         }
     }
     let lsv = ls.shards.view_linear()
-    let counts = std.tasks.par_map(lsv) { sh =>
-        Shared.with_mutex(sh) { mut shard => shard.scan_i64_join_count(lc, ht, my_tx, snap_ts) }
+    let ways = thread_count(s_atomic_load_u64(ls.row_count, .Relaxed) * 15, db.tx_mgr.active_snapshots())
+    let tiles = pieces(ways, false)
+    let counts = spread(tiles, ways) { k =>
+        let n: u64 = 0
+        for i in share_start(lsv.len(), tiles, k)..share_start(lsv.len(), tiles, k + 1) {
+            Shared.with_mutex(lsv[i]) { mut shard => n += shard.scan_i64_join_count(lc, ht, my_tx, snap_ts) }
+        }
+        n
     }
     let total: u64 = 0
     for n in counts { total += n }
@@ -2735,8 +2777,19 @@ priv fn try_exec_fast_agg(
     let mm_scan = mm_col
 
     let sv = t.shards.view_linear()
-    let partials = std.tasks.par_map(sv) { sh =>
-        Shared.with_mutex(sh) { mut shard => shard.scan_i64_agg(scan_col, mm_scan, filter, my_tx, snap_ts) }
+    let ways = thread_count(s_atomic_load_u64(t.row_count, .Relaxed) * (if filter is .None { 4 } else { 11 }), db.tx_mgr.active_snapshots())
+    let n = pieces(ways, false)
+    let partials = spread(n, ways) { k =>
+        let a = I64AggPartial.empty()
+        let b = I64AggPartial.empty()
+        for i in share_start(sv.len(), n, k)..share_start(sv.len(), n, k + 1) {
+            Shared.with_mutex(sv[i]) { mut shard =>
+                let r = shard.scan_i64_agg(scan_col, mm_scan, filter, my_tx, snap_ts)
+                a.merge(r.0)
+                b.merge(r.1)
+            }
+        }
+        (a, b)
     }
     Table.release(move t)
 

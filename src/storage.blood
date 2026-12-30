@@ -1909,6 +1909,8 @@ pub fn Table.has_indexes(t: Table) -> bool {
 /// Fill an index from the current rows; with `history` also from versions older snapshots can still see.
 pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex, history: bool) {
     ix.btree.clear()
+    // Entered in key order the leaves come out full.
+    let found: Vec<(i64, u64)> = []
     let row: Vec<Value> = []
     let sv = t.shards.view_linear()
     for si in 0..sv.len() {
@@ -1922,11 +1924,11 @@ pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex, history: bool) {
                     let gid = pack_global_row(si, pack_local_row(bi, r))
                     sh.read_row_current(bi, r, sh.blocks[bi].cols.len(), mut row)
                     let last = ix.key_of(row.view_of())
-                    if last is .Some(k) { ix.btree.insert(k, gid) }
+                    if last is .Some(k) { found.push((k, gid)) }
                     while u != NO_UNDO {
                         if sh.undo_log[u].kind is .Update { row[sh.undo_log[u].col_idx] = sh.undo_log[u].old_val.clone() }
                         if (sh.undo_log[u].prev_flags & ROW_COMMITTED) != 0 && ix.key_of(row.view_of()) is .Some(k) {
-                            if !(last is .Some(l) && l == k) { ix.btree.insert(k, gid) }
+                            if !(last is .Some(l) && l == k) { found.push((k, gid)) }
                             last = .Some(k)
                         }
                         u = sh.undo_log[u].prev_undo
@@ -1935,6 +1937,8 @@ pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex, history: bool) {
             }
         }
     }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    for (k, gid) in found { ix.btree.insert(k, gid) }
 }
 
 /// Add an index entry; once stale entries dominate, rebuild from the rows.

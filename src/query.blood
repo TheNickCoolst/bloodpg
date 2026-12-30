@@ -451,9 +451,15 @@ pub struct ScanPlan {
     pub order: Vec<SortKey> = []
     pub limit: u64 = std.u64.MAX
     pub ids_only: bool = false
+    /// Time to read the columns of one row, in ns.
+    pub col_cost: u64 = 0
     /// Integer-backed column of the first sort key: whole blocks can be out of the running.
     pub lead: Option<u64> = .None
     pub agg: Option<AggPlan> = .None
+    /// Statements running at the moment, 0 if unknown.
+    pub active: u64 = 0
+    /// Result columns, computed right where the row is found. Empty: the row itself is the result.
+    pub project: Vec<Expr> = []
     /// Rows go through this hash join first, and from there to its own plan.
     pub probe: Vec<ProbeStage> = []
 }
@@ -468,6 +474,13 @@ pub struct ProbeStage {
 @inline
 pub fn Collected.accept(mut c: Collected, mut row: Vec<Value>, p: ScanPlan) fails { PgError } {
     if p.agg is .Some(a) { c.groups.feed(row.view_of(), a)?; return }
+    if p.project.len() > 0 {
+        let none: [Value] = []
+        let r: Vec<Value> = Vec.with_capacity(p.project.len())
+        for e in p.project { r.push(eval_expr(e, row.view_of(), none)?) }
+        c.rows.push(move r)
+        return
+    }
     if c.cut && !(cmp_rows(row.view_of(), c.rows[p.limit - 1].view_of(), p.order) is .Less) { return }
     c.rows.push(std.mem.replace(mut row, Vec.filled(p.width, .Null)))
     if p.limit != std.u64.MAX && p.order.len() > 0 && c.rows.len() >= p.limit * 2 + 256 { c.trim(p) }
@@ -568,6 +581,7 @@ pub fn ScanPlan.new(schema: TableSchema, cols: Vec<u64>, base: u64, width: u64, 
     for i in 0..cols.len() {
         let s = base + i
         if any[s] { p.all_test_cols.push(i) }
+        if slow[s] || sorts[s] || need[s] { p.col_cost += match schema.cols[cols[i]].ty { .Text | .Numeric | .Bytea => 70, _ => 15 } }
         if slow[s] { p.test_cols.push(i) } else if sorts[s] { p.order_cols.push(i) } else if need[s] { p.late_cols.push(i) }
     }
     if order.len() > 0 && limit != std.u64.MAX {
@@ -667,8 +681,102 @@ priv fn scan_shard(sh: TableShard, p: ScanPlan, si: u64, my_tx: u64, snap: u64, 
     if p.order.len() > 0 && p.limit != std.u64.MAX { c.trim(p) }
 }
 
-/// Below this many rows a second thread costs more than it saves.
-const PARALLEL_ROWS: u64 = 2048
+/// Threads for `work_ns` of single-threaded work: all of them, unless waking them (250 µs of CPU time
+/// each) would cost more than the work itself. While only few statements are `active`, unused
+/// processors cost nothing, so there may be more (lean/Efficiency.lean, section 1).
+pub fn thread_count(work_ns: u64, active: u64) -> u64 needs { std.tasks.Tasks } {
+    let p = work_ns / 250_000
+    if p <= 1 { return 1 }
+    let n = std.tasks.Tasks.width()
+    if active > 0 && 4 * n / active > p { p = 4 * n / active }
+    if p < n { p } else { n }
+}
+
+/// 0, 1, .. n-1: one entry per thread for par_map.
+pub fn numbers(n: u64) -> Vec<u64> {
+    let v: Vec<u64> = Vec.with_capacity(n)
+    for k in 0..n { v.push(k) }
+    v
+}
+
+/// Pieces the work of `ways` threads is cut into: whoever is done takes the next one, so a late thread
+/// costs at most one piece. A grouping combines the groups of all pieces, so there it is one per thread.
+pub fn pieces(ways: u64, grouped: bool) -> u64 {
+    let n = if grouped { ways } else { ways * 4 }
+    if n > 64 { 64 } else { n }
+}
+
+/// Rows looked at to find out how many groups there are. A rough number is enough: the best thread
+/// count only grows with the square root of it.
+const SAMPLE_ROWS: u64 = 256
+
+/// Different keys among `rows` rows when `fed` of them had `found`.
+priv fn estimate_distinct(rows: u64, fed: u64, found: u64) -> u64 {
+    if found >= fed { rows } else { std.num.min(rows, found * fed / (fed - found)) }
+}
+
+/// Threads for a grouping. Each thread collects its own groups, and combining one costs about 550 ns
+/// because it moves between processors. `sample` holds what `fed` of `seen` rows brought in `ns`
+/// (lean/Efficiency.lean, section 6).
+priv fn group_threads(sample: Groups, seen: u64, ns: u64, total: u64, most: u64) -> u64 {
+    if sample.fed == 0 || most <= 1 { return most }
+    let found = sample.first.len()
+    let sets: u64 = 0
+    for a in sample.accs { if a.more.len() > 0 { sets += a.more[0].seen.len() } }
+    let rows = total * sample.fed / seen
+    let groups = estimate_distinct(rows, sample.fed, found)
+    // Entries of a DISTINCT set are cheaper to combine than groups.
+    let entries = if sets == 0 { 0 } else { estimate_distinct(rows, sample.fed, sets) }
+    let work = ns * (total / seen + 1)
+    let best: u64 = 1
+    let best_ns = work
+    for p in 2..=most {
+        let t = work / p + 550 * std.num.min(rows, p * groups) + 120 * std.num.min(rows, p * entries)
+        if t < best_ns { best = p; best_ns = t }
+    }
+    best
+}
+
+/// Results that take effort to combine: groups, or sets of distinct values.
+priv fn AggPlan.has_groups(a: AggPlan) -> bool {
+    if a.group.len() > 0 { return true }
+    for s in a.specs { if s.distinct { return true } }
+    false
+}
+
+/// `f` for the pieces 0..n on `ways` threads, results in order. With nearly a thread per piece there is
+/// nothing to balance, and the fixed split starts faster.
+pub fn spread<U: std.Portable>(n: u64, ways: u64, f: |u64| -> U from {}) -> Vec<U> needs { std.tasks.Tasks } {
+    if ways * 2 > n { std.tasks.run_workers(n, f) } else { std.tasks.for_n_bounded(n, ways, f) }
+}
+
+/// First item of share `k` when `n` items are split into `parts` equal shares.
+@inline
+pub fn share_start(n: u64, parts: u64, k: u64) -> u64 { n * k / parts }
+
+/// Rough time to evaluate an expression once.
+priv fn expr_cost(e: Expr) -> u64 {
+    let ns: u64 = 0
+    walk_expr(e) { x => match x { .Slot(_) | .Lit(_) => (), _ => ns += 60 } }
+    ns
+}
+
+/// Rough single-threaded time per table row, from measurements. Errors only shift the thread count a
+/// little: it grows more slowly than the work.
+priv fn ScanPlan.row_cost(p: ScanPlan) -> u64 {
+    let ns: u64 = 10
+    for t in p.preds { ns += match t.fast { .Ints { .. } => 4, .TextEq { .. } => 25, .TextLike { .. } => 60, .None => 30 + expr_cost(t.expr) } }
+    let rest: u64 = p.col_cost
+    if p.probe.len() > 0 { rest += 150 }
+    let sink = if p.probe.len() > 0 { p.probe[0].sink } else { p }
+    if sink.agg is .Some(a) {
+        rest += 40
+        for g in a.group { rest += 80 + expr_cost(g) }
+        for s in a.specs { rest += 30 + expr_cost(s.arg) }
+    } else if p.ids_only { rest += 5 } else if sink.order.len() > 0 && sink.limit != std.u64.MAX { rest += 40 } else { rest += 100 }
+    // Without knowing better: half of the rows pass the conditions.
+    ns + (if p.preds.len() > 0 { rest / 2 } else { rest })
+}
 
 /// Collect the qualifying rows of a table: by key or index if that narrows it down, else by a scan
 /// that uses all cores.
@@ -697,19 +805,44 @@ pub fn run_scan(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_
     }
     // A LIMIT without an order is often satisfied by the first shards.
     let next: u64 = 0
-    let single = if total < PARALLEL_ROWS { sv.len() } else if p.order.len() == 0 && p.limit != std.u64.MAX { 4 } else { 0 }
+    let ways = thread_count(total * p.row_cost(), p.active)
+    let grouped = if p.probe.len() > 0 { p.probe[0].sink.agg is .Some(a) && a.has_groups() } else { p.agg is .Some(a) && a.has_groups() }
+    if grouped && ways > 1 {
+        let probe = Collected.new()
+        let t0 = std.perf.now_ns()
+        let seen: u64 = 0
+        let row: Vec<Value> = Vec.filled(p.width, .Null)
+        for si in 0..sv.len() {
+            if seen >= SAMPLE_ROWS { break }
+            Shared.with_mutex(sv[si]) { mut sh =>
+                if sh.blocks.len() == 0 { return }
+                for r in 0..std.num.min(sh.blocks[0].row_count, SAMPLE_ROWS - seen) {
+                    seen += 1
+                    let state = sh.row_state(0, r, my_tx, snap)
+                    if state != 0 { visit_row(sh, p, si, 0, r, state, my_tx, snap, mut row, mut probe)? }
+                }
+            }
+        }
+        let most = ways
+        if seen > 0 { ways = group_threads(probe.groups, seen, std.perf.now_ns() - t0, total, ways) }
+        // Only few groups: combining them does not matter.
+        if ways == most { grouped = false }
+    }
+    let single = if ways == 1 { sv.len() } else if p.order.len() == 0 && p.limit != std.u64.MAX { 4 } else { 0 }
     while next < single {
         Shared.with_mutex(sv[next]) { mut sh => scan_shard(sh, p, next, my_tx, snap, mut c)? }
         next += 1
         if p.order.len() == 0 && c.rows.len() >= p.limit { return c }
     }
     if next == sv.len() { return c }
-    let rest: Vec<u64> = []
-    for si in next..sv.len() { rest.push(si) }
-    let parts = std.tasks.par_map(rest.view_of()) { si =>
+    let left = sv.len() - next
+    let n = pieces(ways, grouped)
+    let parts = spread(n, ways) { k =>
         let own = Collected.new()
         let r: Result<Collected, PgError> = try {
-            Shared.with_mutex(sv[si]) { mut sh => scan_shard(sh, p, si, my_tx, snap, mut own)? }
+            for i in share_start(left, n, k)..share_start(left, n, k + 1) {
+                Shared.with_mutex(sv[next + i]) { mut sh => scan_shard(sh, p, next + i, my_tx, snap, mut own)? }
+            }
             own
         }
         r
@@ -723,7 +856,7 @@ priv fn gather(move first: Collected, move parts0: Vec<Result<Collected, PgError
     let parts = parts0
     if p.agg is .Some(a) {
         for x in parts { if x is .Err(e) { fail e.clone() } }
-        c.groups = merge_groups(parts, a)?
+        c.groups = merge_groups(parts, a, p.active)?
         // Releasing many small groups takes longer than merging them.
         std.tasks.par_for_chunks_mut(mut parts.view_of_mut(), 1) { _i, mut one => one[0] = .Ok(Collected.new()) }
         return c
@@ -935,6 +1068,7 @@ pub struct Groups {
     pub first: Vec<Vec<Value>> = []
     pub accs: Vec<Acc> = []
     pub key: std.bytes.Bytes
+    pub fed: u64 = 0
 }
 
 pub fn Groups.new() -> Groups { Groups { key: std.bytes.Bytes.new() } }
@@ -951,6 +1085,7 @@ priv fn Groups.find(mut g: Groups, row: [Value], nspecs: u64) -> u64 {
 
 pub fn Groups.feed(mut g: Groups, row: [Value], p: AggPlan) fails { PgError } {
     let none: [Value] = []
+    g.fed += 1
     g.key.clear()
     for e in p.group {
         if leaf(e, row) is .Some(v) { push_hash_key(mut g.key, v) } else { let v = eval_expr(e, row, none)?; push_hash_key(mut g.key, v) }
@@ -980,13 +1115,12 @@ priv fn Acc.take(mut a: Acc, s: AggSpec, v: Value, row: [Value]) fails { PgError
 }
 
 /// Combine the groups of all threads. Many groups are split by key, so that this runs in parallel too.
-priv fn merge_groups(parts: Vec<Result<Collected, PgError>>, p: AggPlan) -> Groups needs { std.tasks.Tasks } fails { PgError } {
+priv fn merge_groups(parts: Vec<Result<Collected, PgError>>, p: AggPlan, active: u64) -> Groups needs { std.tasks.Tasks } fails { PgError } {
     let total: u64 = 0
     for x in parts { if x is .Ok(o) { total += o.groups.first.len() } }
-    let split: u64 = if total < 4096 { 1 } else { 16 }
-    let ids: Vec<u64> = []
-    for k in 0..split { ids.push(k) }
-    let done = std.tasks.par_map(ids.view_of()) { k =>
+    // Every part looks at the keys of all groups, so more than 16 do not help.
+    let split = std.num.min(thread_count(total * 600, active), 16)
+    let done = std.tasks.par_map(numbers(split).view_of()) { k =>
         let g = Groups.new()
         let r: Result<Groups, PgError> = try {
             for x in parts { if x is .Ok(o) { g.merge(o.groups, p, k, split)? } }
@@ -1032,26 +1166,31 @@ pub fn Groups.merge(mut g: Groups, o: Groups, p: AggPlan, part: u64, split: u64)
 }
 
 /// Group rows that are already in memory.
-pub fn group_rows(rows: Vec<Vec<Value>>, p: AggPlan) -> Groups needs { std.tasks.Tasks } fails { PgError } {
+pub fn group_rows(rows: Vec<Vec<Value>>, p: AggPlan, active: u64) -> Groups needs { std.tasks.Tasks } fails { PgError } {
     let g = Groups.new()
-    if rows.len() < PARALLEL_ROWS {
+    let ways = thread_count(rows.len() * 200, active)
+    if ways > 1 && p.has_groups() {
+        let sample = Groups.new()
+        let t0 = std.perf.now_ns()
+        let n = std.num.min(rows.len(), SAMPLE_ROWS)
+        for i in 0..n { sample.feed(rows[i].view_of(), p)? }
+        ways = group_threads(sample, n, std.perf.now_ns() - t0, rows.len(), ways)
+    }
+    if ways == 1 {
         for r in rows { g.feed(r.view_of(), p)? }
         return g
     }
-    let starts: Vec<u64> = []
-    let step = rows.len() / 64 + 1
-    let at: u64 = 0
-    while at < rows.len() { starts.push(at); at += step }
-    let parts = std.tasks.par_map(starts.view_of()) { from =>
+    let n = pieces(ways, true)
+    let parts = spread(n, ways) { k =>
         let c = Collected.new()
         let r: Result<Collected, PgError> = try {
-            for i in from..(if from + step < rows.len() { from + step } else { rows.len() }) { c.groups.feed(rows[i].view_of(), p)? }
+            for i in share_start(rows.len(), n, k)..share_start(rows.len(), n, k + 1) { c.groups.feed(rows[i].view_of(), p)? }
             c
         }
         r
     }
     for x in parts { if x is .Err(e) { fail e.clone() } }
-    merge_groups(parts, p)?
+    merge_groups(parts, p, active)?
 }
 
 /// One row per group: the first row's values followed by the aggregate results.
@@ -1098,18 +1237,24 @@ pub fn join_rows(left: Vec<Vec<Value>>, move right: Vec<Vec<Value>>, fill: Vec<u
     let used: Vec<bool> = if keep_right { Vec.filled(right.len(), false) } else { [] }
     let j = Probing.new(right, fill, keys, rest, kind is .Left || kind is .Full, slot_classes(left, keys))
     let c = Collected.new()
-    if left.len() < PARALLEL_ROWS || keep_right || j.keys.len() == 0 {
+    let ways = thread_count(left.len() * 150 + right.len() * 200, sink.active)
+    if ways == 1 || keep_right || j.keys.len() == 0 {
         for l in left { j.feed(l, right, sink, mut c, mut used)? }
     } else {
-        let starts: Vec<u64> = []
-        let step = left.len() / 64 + 1
-        let at: u64 = 0
-        while at < left.len() { starts.push(at); at += step }
-        let parts = std.tasks.par_map(starts.view_of()) { from =>
+        let grouped = sink.agg is .Some(a) && a.has_groups()
+        if grouped {
+            let sample = Collected.new()
+            let t0 = std.perf.now_ns()
+            let m = std.num.min(left.len(), SAMPLE_ROWS)
+            for i in 0..m { j.feed(left[i], right, sink, mut sample, mut used)? }
+            ways = std.num.max(group_threads(sample.groups, m, std.perf.now_ns() - t0, left.len(), ways), 2)
+        }
+        let n = pieces(ways, grouped)
+        let parts = spread(n, ways) { k =>
             let own = Collected.new()
             let none: Vec<bool> = []
             let r: Result<Collected, PgError> = try {
-                for i in from..(if from + step < left.len() { from + step } else { left.len() }) { j.feed(left[i], right, sink, mut own, mut none)? }
+                for i in share_start(left.len(), n, k)..share_start(left.len(), n, k + 1) { j.feed(left[i], right, sink, mut own, mut none)? }
                 own
             }
             r

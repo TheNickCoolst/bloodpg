@@ -7,6 +7,7 @@ const CTRL_OCC_FLAG: u8 = 128
 /// Flat open-addressing hash map (i64 -> u64) with 1-byte fingerprint control array.
 /// Lazily allocates arrays on first insert/reserve; optional compact mode stores
 /// i32 keys / u32 values (9 B/slot vs 17 B/slot) and widens transparently on overflow.
+/// Any number of slots, at most 7/8 full: sizes and start slots follow lean/Efficiency.lean, section 3.
 pub struct IntHashIndex {
     pub ctrl: Vec<u8>
     pub keys: Vec<i64>
@@ -17,21 +18,25 @@ pub struct IntHashIndex {
     pub compact_vals: bool = false
     pub len: u64 = 0
     pub tombs: u64 = 0
-    pub mask: u64 = 0
 }
+
+/// Slots for `n` entries at 7/8 load.
+@inline
+priv fn slots_for(n: u64) -> u64 { if n < 7 { 8 } else { n + n / 7 + 1 } }
+
+/// First slot to try. The high half of the hash decides: all keys of a shard share the low bits.
+@overflow(wrap)
+@inline
+priv fn start_slot(h: u64, cap: u64) -> u64 { ((h >> 32) * cap) >> 32 }
 
 pub fn IntHashIndex.new() -> IntHashIndex {
     IntHashIndex.with_capacity(0)
 }
 
-/// Create an index sized for at least `expected_len` entries at a 75% load factor.
+/// Create an index sized for `expected_len` entries.
 /// Passing 0 performs zero heap allocation until the first insert or reserve.
 pub fn IntHashIndex.with_capacity(expected_len: u64) -> IntHashIndex {
-    let cap: u64 = 0
-    if expected_len > 0 {
-        cap = 16
-        while expected_len * 4 >= cap * 3 { cap *= 2 }
-    }
+    let cap: u64 = if expected_len > 0 { slots_for(expected_len) } else { 0 }
     IntHashIndex {
         ctrl: if cap > 0 { Vec.filled(cap, CTRL_EMPTY) } else { [] },
         keys: if cap > 0 { Vec.filled(cap, 0) } else { [] },
@@ -42,17 +47,12 @@ pub fn IntHashIndex.with_capacity(expected_len: u64) -> IntHashIndex {
         compact_vals: false,
         len: 0,
         tombs: 0,
-        mask: if cap > 0 { cap - 1 } else { 0 },
     }
 }
 
 /// Create a compact PK index (i32 keys + u32 local RowIds; widens automatically if needed).
 pub fn IntHashIndex.with_capacity_compact(expected_len: u64) -> IntHashIndex {
-    let cap: u64 = 0
-    if expected_len > 0 {
-        cap = 16
-        while expected_len * 4 >= cap * 3 { cap *= 2 }
-    }
+    let cap: u64 = if expected_len > 0 { slots_for(expected_len) } else { 0 }
     IntHashIndex {
         ctrl: if cap > 0 { Vec.filled(cap, CTRL_EMPTY) } else { [] },
         keys: [],
@@ -63,7 +63,6 @@ pub fn IntHashIndex.with_capacity_compact(expected_len: u64) -> IntHashIndex {
         compact_vals: true,
         len: 0,
         tombs: 0,
-        mask: if cap > 0 { cap - 1 } else { 0 },
     }
 }
 
@@ -72,10 +71,8 @@ pub fn IntHashIndex.reserve(mut idx: IntHashIndex, additional: u64) {
     if additional == 0 { return }
     let needed = idx.len + idx.tombs + additional
     let cap = idx.ctrl.len()
-    if cap > 0 && needed * 4 < cap * 3 { return }
-    let new_cap: u64 = if cap > 0 { cap } else { 16 }
-    while needed * 4 >= new_cap * 3 { new_cap *= 2 }
-    idx.grow(new_cap)
+    if cap > 0 && needed * 8 <= cap * 7 { return }
+    idx.grow(slots_for(idx.len + additional))
 }
 
 pub fn IntHashIndex.clear(mut idx: IntHashIndex) {
@@ -90,7 +87,8 @@ pub fn IntHashIndex.clear(mut idx: IntHashIndex) {
 @overflow(wrap)
 @inline
 priv fn int_fp(h: u64) -> u8 {
-    CTRL_OCC_FLAG | ((h >> 57).to_u8() & 0x7f)
+    // Neither the bits that choose the shard nor those that choose the slot.
+    CTRL_OCC_FLAG | ((h >> 6) & 0x7f).to_u8()
 }
 
 @inline
@@ -150,8 +148,8 @@ pub fn IntHashIndex.get(idx: IntHashIndex, key: i64) -> Option<u64> {
     if idx.len == 0 { return .None }
     let h = hash_i64(key)
     let fp = int_fp(h)
-    let mask = idx.mask
-    let pos = h & mask
+    let cap = idx.ctrl.len()
+    let pos = start_slot(h, cap)
     if idx.compact_keys {
         if !key_fits_i32(key) { return .None }
         let k32 = key.to_i32()
@@ -161,7 +159,8 @@ pub fn IntHashIndex.get(idx: IntHashIndex, key: i64) -> Option<u64> {
             if c == fp && idx.keys32[pos] == k32 {
                 return .Some(if idx.compact_vals { idx.vals32[pos].to_u64() } else { idx.vals[pos] })
             }
-            pos = (pos + 1) & mask
+            pos += 1
+            if pos == cap { pos = 0 }
         }
     }
     loop {
@@ -170,7 +169,8 @@ pub fn IntHashIndex.get(idx: IntHashIndex, key: i64) -> Option<u64> {
         if c == fp && idx.keys[pos] == key {
             return .Some(idx.val_at(pos))
         }
-        pos = (pos + 1) & mask
+        pos += 1
+        if pos == cap { pos = 0 }
     }
 }
 
@@ -178,16 +178,15 @@ pub fn IntHashIndex.insert(mut idx: IntHashIndex, key: i64, val: u64) -> Option<
     if idx.compact_keys && !key_fits_i32(key) { idx.widen_keys() }
     if idx.compact_vals && val > 0xFFFF_FFFF { idx.widen_vals() }
     let cap = idx.ctrl.len()
-    if cap == 0 {
-        idx.grow(16)
-    } else if (idx.len + idx.tombs + 1) * 4 >= cap * 3 {
-        let new_cap = if idx.len * 2 >= cap { cap * 2 } else { cap }
-        idx.grow(new_cap)
+    if (idx.len + idx.tombs + 1) * 8 > cap * 7 {
+        // Mostly removed entries: clean up in place. Otherwise double small tables, and add a quarter to
+        // large ones, which wastes less memory for at most five moves per insert.
+        idx.grow(if cap == 0 { 8 } else if idx.tombs * 4 >= cap { cap } else if cap < 4096 { cap * 2 } else { cap + cap / 4 })
+        cap = idx.ctrl.len()
     }
     let h = hash_i64(key)
     let fp = int_fp(h)
-    let mask = idx.mask
-    let pos = h & mask
+    let pos = start_slot(h, cap)
     let first_tomb: u64 = std.u64.MAX
     loop {
         let c = idx.ctrl[pos]
@@ -208,7 +207,8 @@ pub fn IntHashIndex.insert(mut idx: IntHashIndex, key: i64, val: u64) -> Option<
             idx.set_v(pos, val)
             return .Some(prev)
         }
-        pos = (pos + 1) & mask
+        pos += 1
+        if pos == cap { pos = 0 }
     }
 }
 
@@ -217,8 +217,8 @@ pub fn IntHashIndex.remove(mut idx: IntHashIndex, key: i64) -> Option<u64> {
     if idx.compact_keys && !key_fits_i32(key) { return .None }
     let h = hash_i64(key)
     let fp = int_fp(h)
-    let mask = idx.mask
-    let pos = h & mask
+    let cap = idx.ctrl.len()
+    let pos = start_slot(h, cap)
     loop {
         let c = idx.ctrl[pos]
         if c == CTRL_EMPTY { return .None }
@@ -229,7 +229,8 @@ pub fn IntHashIndex.remove(mut idx: IntHashIndex, key: i64) -> Option<u64> {
             idx.tombs += 1
             return .Some(prev)
         }
-        pos = (pos + 1) & mask
+        pos += 1
+        if pos == cap { pos = 0 }
     }
 }
 
@@ -241,7 +242,6 @@ priv fn IntHashIndex.grow(mut idx: IntHashIndex, new_cap: u64) {
     let old_vals = std.mem.replace(mut idx.vals, if cv { [] } else { Vec.filled(new_cap, 0) })
     let old_k32 = std.mem.replace(mut idx.keys32, if ck { Vec.filled(new_cap, 0) } else { [] })
     let old_v32 = std.mem.replace(mut idx.vals32, if cv { Vec.filled(new_cap, 0) } else { [] })
-    idx.mask = new_cap - 1
     idx.len = 0
     idx.tombs = 0
     for i in 0..old_ctrl.len() {
@@ -361,8 +361,10 @@ pub fn BPlusTree.insert(mut bt: BPlusTree, key: i64, row_id: u64) {
 
     if bt.leaves[leaf_idx].keys.len() <= BTREE_LEAF_CAP { return }
 
-    // Split leaf
-    let mid = bt.leaves[leaf_idx].keys.len() / 2
+    // Split leaf. A new largest key only takes itself along: ascending keys leave full leaves behind
+    // (lean/Efficiency.lean, section 4).
+    let ascending = bt.leaves[leaf_idx].next == std.u64.MAX && ins_pos == BTREE_LEAF_CAP
+    let mid = if ascending { BTREE_LEAF_CAP } else { bt.leaves[leaf_idx].keys.len() / 2 }
     let right_keys: Vec<i64> = Vec.with_capacity(BTREE_LEAF_CAP + 1)
     let right_vals: Vec<u64> = Vec.with_capacity(BTREE_LEAF_CAP + 1)
     let total = bt.leaves[leaf_idx].keys.len()
@@ -391,7 +393,7 @@ pub fn BPlusTree.insert(mut bt: BPlusTree, key: i64, row_id: u64) {
 
         // Split internal node
         let p_total = bt.internals[parent_idx].keys.len()
-        let p_mid = p_total / 2
+        let p_mid = if ascending { p_total - 2 } else { p_total / 2 }
         let up_key = bt.internals[parent_idx].keys[p_mid]
         let r_keys: Vec<i64> = Vec.with_capacity(BTREE_INT_CAP + 1)
         let r_ch: Vec<u64> = Vec.with_capacity(BTREE_INT_CAP + 2)

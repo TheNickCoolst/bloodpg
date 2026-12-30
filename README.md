@@ -89,7 +89,14 @@ TLS, no password check and no query cancellation: listen on trusted interfaces o
 ```sh
 blood check --all-errors
 blood test --show-output
+./bench/check.py race ./bloodpg    # readers against writers
+./bench/check.py crash ./bloodpg   # confirmed commits survive a crash, also during a checkpoint
+lean lean/Efficiency.lean          # Lean 4.37, no libraries needed
 ```
+
+[`lean/Efficiency.lean`](lean/Efficiency.lean) holds the cost models behind the tuning constants: threads per query,
+when to flush the WAL, size of the primary key index, fill of ordered indexes, checkpoint distance and grouping. Bounds
+are proved, predictions are computed from measured inputs. Change a constant there first.
 
 ## Benchmark
 

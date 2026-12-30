@@ -2070,15 +2070,30 @@ pub fn Table.keyed_shards(t: Table, new_schema: TableSchema, pk_c: u64) -> Optio
     for si in 0..TABLE_SHARDS { Shared.with_mutex(old[si]) { mut sh => rows += sh.live_rows } }
     let per_shard = rows / TABLE_SHARDS + 1
     let init_cap: u64 = if per_shard > 256 { BLOCK_SIZE } else { 16 }
-    let ways: u64 = if rows < 20_000 { 1 } else { 16 }
-    let ids: Vec<u64> = []
-    for k in 0..ways { ids.push(k) }
+    // A power of two, so that every thread fills the same number of shards.
+    let most = thread_count(rows * 300, 0)
+    let ways: u64 = 1
+    while ways * 2 <= most { ways *= 2 }
     // Each thread reads all old shards in order and fills its own share of the new ones.
-    let parts = std.tasks.par_map(ids.view_of()) { k =>
+    let parts = std.tasks.par_map(numbers(ways).view_of()) { k =>
         let fresh: Vec<TableShard> = []
-        for _ in 0..TABLE_SHARDS / ways {
+        // Counted first, so that the key index gets exactly the size it needs.
+        let sizes: Vec<u64> = Vec.filled(TABLE_SHARDS / ways, 0)
+        for si in 0..TABLE_SHARDS {
+            Shared.with_mutex(old[si]) { mut sh =>
+                for bi in 0..sh.blocks.len() {
+                    let cb = sh.blocks[bi].cols[pk_c]
+                    for r in 0..sh.blocks[bi].row_count {
+                        if cb.is_null(r) { continue }
+                        let dst = pk_shard_for_int(cb.get_i64_fast(r))
+                        if dst % ways == k { sizes[dst / ways] += 1 }
+                    }
+                }
+            }
+        }
+        for i in 0..TABLE_SHARDS / ways {
             let ns = TableShard.new()
-            ns.reserve_pk_int(per_shard)
+            ns.reserve_pk_int(sizes[i])
             fresh.push(move ns)
         }
         let ok = true
