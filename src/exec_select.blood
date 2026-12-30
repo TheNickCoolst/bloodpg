@@ -2677,19 +2677,43 @@ priv fn try_exec_fast_join_count(
     let .Some(rc) = rcol else { Table.release(move ls); Table.release(move rs); return .None }
     match lschema.cols[lc].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move ls); Table.release(move rs); return .None } }
     match rschema.cols[rc].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move ls); Table.release(move rs); return .None } }
+    let join_range: Option<(i64, i64)> = .None
+    for si in 0..TABLE_SHARDS {
+        rs.shard(si) { mut shard =>
+            for block in shard.blocks {
+                let cb = block.cols[rc]
+                if cb.has_stats {
+                    match join_range {
+                        .Some((lo, hi)) => join_range = .Some((if cb.min_i64 < lo { cb.min_i64 } else { lo }, if cb.max_i64 > hi { cb.max_i64 } else { hi }))
+                        .None => join_range = .Some((cb.min_i64, cb.max_i64))
+                    }
+                }
+            }
+        }
+    }
+    let use_dense = match join_range {
+        .Some((lo, hi)) => i64_span(lo, hi) <= 65_535,
+        .None => false,
+    }
     let build = thread_count(s_atomic_load_u64(rs.row_count, .Relaxed) * 40, db.tx_mgr.active_snapshots())
     let rpartials = std.tasks.par_map(numbers(build).view_of()) { k =>
-        let local = I64JoinHash.new(64)
+        let local = if use_dense {
+            let (lo, hi) = join_range ?? (0, 0)
+            I64JoinHash.dense(lo, hi)
+        } else { I64JoinHash.new(64) }
         for i in share_start(TABLE_SHARDS, build, k)..share_start(TABLE_SHARDS, build, k + 1) {
             rs.shard(i) { mut shard => shard.scan_i64_join_build(rc, my_tx, snap_ts, mut local) }
         }
         local
     }
-    let ht = I64JoinHash.new(1024)
+    let ht = if use_dense {
+        let (lo, hi) = join_range ?? (0, 0)
+        I64JoinHash.dense(lo, hi)
+    } else { I64JoinHash.new(1024) }
     for part in rpartials {
         for i in 0..part.slots.len() {
             if part.slots[i].used {
-                for _ in 0..part.slots[i].matches { ht.add(part.slots[i].key) }
+                ht.add_count(part.slots[i].key, part.slots[i].matches)
             }
         }
     }
