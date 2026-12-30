@@ -30,6 +30,8 @@ pub const WAL_INSERT_AT: u8 = 20
 pub const WAL_CREATE_INDEX2: u8 = 21
 /// Neighbouring rows of a bulk load: [table:u32][first global_row:u64][ncols:u32][nrows:u32][values].
 pub const WAL_INSERT_MANY: u8 = 22
+/// The integer or text primary key becomes an ordinary column: [table:u32].
+pub const WAL_DROP_PK: u8 = 23
 
 /// Frame one WAL record into `out`:
 /// [magic:u32le][lsn:u64le][tx_id:u64le][op:u8][len:u32le][crc32c:u32le][payload]

@@ -80,6 +80,8 @@ pub enum SetOp {
 pub enum TableRef {
     Name { name: str, alias: Option<str> }
     Subquery { query: Box<SelectStmt>, alias: str }
+    /// LATERAL (SELECT ..): runs once for every row of the FROM items before it.
+    Lateral { query: Box<SelectStmt>, alias: str }
     /// Set-returning function; `alias` names the table and, without `col`, also its column.
     Func { name: str, args: Vec<Expr>, alias: str, col: str }
 }
@@ -117,6 +119,8 @@ pub struct SelectStmt {
     pub union_next: Option<Box<SelectStmt>> = .None
     pub union_all: bool = false
     pub set_op: SetOp = .None
+    /// FOR UPDATE / FOR SHARE: the rows stay locked until the transaction ends.
+    pub for_update: bool = false
 }
 
 pub enum OnConflict {
@@ -132,6 +136,8 @@ pub enum AlterColAction {
     DropDefault
     SetDefault(Value)
     SetDefaultExpr(str)
+    /// ALTER COLUMN .. TYPE, as far as stored values stay as they are.
+    SetType { ty: TypeId, decl: str }
 }
 
 /// PRIMARY KEY / UNIQUE constraint. An empty name means "derive the PostgreSQL default name".
@@ -139,6 +145,8 @@ pub struct KeyDef {
     pub name: str = ""
     pub cols: Vec<str>
     pub primary: bool = false
+    /// ADD CONSTRAINT .. USING INDEX: the existing unique index to take over.
+    pub index: str = ""
 }
 
 pub enum Stmt {
@@ -153,13 +161,14 @@ pub enum Stmt {
     AlterRenameColumn { table: str, old_name: str, new_name: str }
     AlterRenameTable { table: str, new_name: str }
     AlterColumnMeta { table: str, col_name: str, action: AlterColAction }
-    CreateIndex { name: str, if_not_exists: bool, unique: bool, table: str, cols: Vec<str>, kind: IndexKind }
+    CreateIndex { name: str, if_not_exists: bool, unique: bool, table: str, cols: Vec<str>, kind: IndexKind, pred: str }
     DropIndex { name: str, if_exists: bool }
     Insert { table: str, cols: Option<Vec<str>>, values: Vec<Vec<Expr>>, on_conflict: OnConflict, returning: Vec<SelectItem> }
     InsertSelect { table: str, cols: Option<Vec<str>>, query: Box<SelectStmt>, on_conflict: OnConflict, returning: Vec<SelectItem> }
     Values(Vec<Vec<Expr>>)
-    Update { table: str, sets: Vec<(str, Expr)>, where_expr: Option<Expr>, returning: Vec<SelectItem> }
-    Delete { table: str, where_expr: Option<Expr>, returning: Vec<SelectItem> }
+    /// `alias` is the name the statement knows the table by.
+    Update { table: str, alias: str, sets: Vec<(str, Expr)>, where_expr: Option<Expr>, returning: Vec<SelectItem> }
+    Delete { table: str, alias: str, where_expr: Option<Expr>, returning: Vec<SelectItem> }
     CopyFrom { table: str, cols: Option<Vec<str>>, from_stdin: bool, path: Option<str>, delimiter: u8 }
     CopyTo { table: str, cols: Option<Vec<str>>, to_stdout: bool, path: Option<str>, delimiter: u8 }
     Begin { isolation: Option<IsolationLevel> }

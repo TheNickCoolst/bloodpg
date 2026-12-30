@@ -63,6 +63,10 @@ pub struct SessionState {
     pub dep_ts: u64 = 0
     /// WITH queries in scope, innermost last.
     pub ctes: Vec<CteRows> = []
+    /// The open transaction holds advisory locks.
+    pub advisory: bool = false
+    /// Nothing has been read under the snapshot of this statement yet, so it may still be replaced.
+    pub fresh: bool = false
 }
 
 /// Fix the snapshot of a statement; nested statements share it. Returns false if one is already fixed.
@@ -746,7 +750,7 @@ priv fn try_build_cached_plan(db: Database, stmt: Stmt, tpl_params: [Value]) -> 
         .Select(sel) => {
             if sel.ctes.len() > 0 || sel.joins.len() > 0 || sel.distinct || sel.group_by.len() > 0
                 || sel.order_by.len() > 0 || sel.limit.is_some() || sel.offset.is_some()
-                || sel.union_next.is_some() || sel.having.is_some() {
+                || sel.union_next.is_some() || sel.having.is_some() || sel.for_update {
                 return .None
             }
             let .Some(.Name { name: tname, alias: _ }) = sel.from else { return .None }
@@ -793,7 +797,7 @@ priv fn try_build_cached_plan(db: Database, stmt: Stmt, tpl_params: [Value]) -> 
                         for c in 0..schema.cols.len() {
                             proj_cols.push(c)
                             out_names.push(schema.cols[c].name.clone())
-                            out_oids.push(schema.cols[c].ty.oid())
+                            out_oids.push(schema.cols[c].wire_oid())
                         }
                     }
                     .Expr { expr, alias } => {
@@ -801,7 +805,7 @@ priv fn try_build_cached_plan(db: Database, stmt: Stmt, tpl_params: [Value]) -> 
                             if schema.find_col(name) is .Some(ci) {
                                 proj_cols.push(ci)
                                 out_names.push(alias.clone() ?? schema.cols[ci].name.clone())
-                                out_oids.push(schema.cols[ci].ty.oid())
+                                out_oids.push(schema.cols[ci].wire_oid())
                             } else { return .None }
                         } else { return .None }
                     }
@@ -1308,7 +1312,7 @@ pub fn exec_prepared_wire(
 /// Result columns of a statement; None if it returns no rows.
 pub fn describe_stmt(db: Database, mut sess: SessionState, stmt: Stmt) -> Option<Vec<(str, u32)>> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let none: [Value] = []
-    let (name, returning) = match stmt {
+    let (name, alias, returning) = match stmt {
         .Select(s) => return .Some(describe_select(db, mut sess, s)?)
         .Values(rows) => {
             let cols: Vec<(str, u32)> = []
@@ -1317,17 +1321,17 @@ pub fn describe_stmt(db: Database, mut sess: SessionState, stmt: Stmt) -> Option
         }
         .Show(n) => return .Some(if ascii_eq_ci(n, "all") { [("name", 25), ("setting", 25), ("description", 25)] } else { [(to_ascii_lower(n), 25)] })
         .Explain { .. } => return .Some([("QUERY PLAN", 25)])
-        .Insert { table, returning, .. } => (table.clone(), returning.clone())
-        .InsertSelect { table, returning, .. } => (table.clone(), returning.clone())
-        .Update { table, returning, .. } => (table.clone(), returning.clone())
-        .Delete { table, returning, .. } => (table.clone(), returning.clone())
+        .Insert { table, returning, .. } => (table.clone(), table.clone(), returning.clone())
+        .InsertSelect { table, returning, .. } => (table.clone(), table.clone(), returning.clone())
+        .Update { table, alias, returning, .. } => (table.clone(), alias.clone(), returning.clone())
+        .Delete { table, alias, returning, .. } => (table.clone(), alias.clone(), returning.clone())
         _ => return .None
     }
     if returning.len() == 0 { return .None }
     let .Some(t) = db.get_table(name) else { fail pg_err_owned("42P01", "relation \"$name\" does not exist") }
     let schema = t.schema_copy()
     Table.release(move t)
-    let r = Returning.new(db, mut sess, returning, schema, none)?
+    let r = Returning.new(db, mut sess, returning, schema, alias, none)?
     .Some(r.cols)
 }
 
@@ -1354,7 +1358,9 @@ pub fn exec_stmt(
     for v in params { full.push(v.clone()) }
     full.push(.TsTz(if sess.tx.active { sess.tx.start_us } else { std.time.wall_ns() / 1000 }))
     let pin = snap_enter(db, mut sess)
+    sess.fresh = pin
     let res = try exec_stmt_inner(db, mut sess, stmt, full.view_of())
+    sess.fresh = false
     snap_leave(db, mut sess, pin)
     res?
 }
@@ -1447,10 +1453,7 @@ priv fn run_ddl(db: Database, mut sess: SessionState, stmt: Stmt, params: [Value
             QueryResult.empty("ALTER TABLE")
         }
         .AlterDropConstraint { table, name, if_exists } => {
-            if name == "${table}_pkey" && table_has_hash_pk(db, table) {
-                fail pg_err("0A000", "dropping an integer or text primary key is not supported by bloodpg")
-            }
-            db.drop_index(name, if_exists)?
+            if name == "${table}_pkey" && table_has_hash_pk(db, table) { db.drop_hash_pk(table)? } else { db.drop_index(name, if_exists)? }
             QueryResult.empty("ALTER TABLE")
         }
         .AlterDropColumn { table, col_name, if_exists } => {
@@ -1469,8 +1472,8 @@ priv fn run_ddl(db: Database, mut sess: SessionState, stmt: Stmt, params: [Value
             db.alter_column_meta(table, col_name, action)?
             QueryResult.empty("ALTER TABLE")
         }
-        .CreateIndex { name, if_not_exists, unique, table, cols, kind } => {
-            db.create_index(name, table, cols, unique, kind, if_not_exists, false)?
+        .CreateIndex { name, if_not_exists, unique, table, cols, kind, pred } => {
+            db.create_index(name, table, cols, unique, kind, if_not_exists, false, pred)?
             QueryResult.empty("CREATE INDEX")
         }
         .DropIndex { name, if_exists } => {
@@ -1490,6 +1493,7 @@ priv fn table_has_hash_pk(db: Database, table: str) -> bool {
 
 /// PRIMARY KEY / UNIQUE: a single integer or text primary key uses the key hash, the rest a unique index.
 priv fn add_table_key(db: Database, table: str, k: KeyDef) needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+    if k.index.len() > 0 { db.adopt_index(table, k.index, k.name, k.primary)?; return }
     if k.primary && k.cols.len() == 1 && db.get_table(table) is .Some(t) {
         let s = t.schema_copy()
         Table.release(move t)
@@ -1499,7 +1503,7 @@ priv fn add_table_key(db: Database, table: str, k: KeyDef) needs { std.sys.Fs, s
         }
     }
     let name = if k.name.len() > 0 { k.name.clone() } else if k.primary { "${table}_pkey" } else { "${table}_${std.text.join(k.cols, "_")}_key" }
-    db.create_index(name, table, k.cols, true, .BTree, false, k.primary)?
+    db.create_index(name, table, k.cols, true, .BTree, false, k.primary, "")?
 }
 
 /// Run one writing statement inside the gate and its own transaction if none is open.
@@ -1518,8 +1522,8 @@ priv fn exec_dml(db: Database, mut sess: SessionState, stmt: Stmt, params: [Valu
                 }
                 insert_rows(db, mut sess, table, cols, src, on_conflict, returning, params)?
             }
-            .Update { table, sets, where_expr, returning } => exec_row_changes(db, mut sess, table, .Some(sets.clone()), where_expr, returning, params)?
-            .Delete { table, where_expr, returning } => exec_row_changes(db, mut sess, table, .None, where_expr, returning, params)?
+            .Update { table, alias, sets, where_expr, returning } => exec_row_changes(db, mut sess, table, alias, .Some(sets.clone()), where_expr, returning, params)?
+            .Delete { table, alias, where_expr, returning } => exec_row_changes(db, mut sess, table, alias, .None, where_expr, returning, params)?
             _ => fail pg_err("XX000", "not a DML statement")
         }
     }
@@ -1643,7 +1647,7 @@ priv fn exec_stmt_inner(
                 } else { fail pg_err_owned("42P01", "relation \"$n\" does not exist") }
             }
             if !empty {
-                for n in names { let _ = exec_dml(db, mut sess, .Delete { table: n.clone(), where_expr: .None, returning: [] }, params)? }
+                for n in names { let _ = exec_dml(db, mut sess, .Delete { table: n.clone(), alias: n.clone(), where_expr: .None, returning: [] }, params)? }
             }
             QueryResult.empty("TRUNCATE TABLE")
         }
@@ -1792,6 +1796,14 @@ priv fn count_lines(d: [u8]) -> u64 {
 }
 
 pub fn commit_tx_cached(db: Database, mut sess: SessionState, mut tcache: ConnTableCache) needs { std.sys.Fs } fails { PgError } {
+    let id = sess.tx.tx_id
+    let r = try commit_open_tx(db, mut sess, mut tcache)
+    // Whoever waits for an advisory lock must see what this transaction wrote.
+    advisory_release(db, mut sess, id)
+    r?
+}
+
+priv fn commit_open_tx(db: Database, mut sess: SessionState, mut tcache: ConnTableCache) needs { std.sys.Fs } fails { PgError } {
     if !sess.tx.active { return }
     if sess.tx.aborted {
         // COMMIT of a failed transaction block rolls back.
@@ -1917,12 +1929,14 @@ priv fn undo_touched(db: Database, mut sess: SessionState, keep_count: u64, keep
 
 pub fn rollback_tx(db: Database, mut sess: SessionState) {
     if !sess.tx.active { return }
+    let id = sess.tx.tx_id
     let own = gate_enter(db, mut sess)
     undo_touched(db, mut sess, 0, 0)
     end_streaming(db, mut sess)
     sess.tx.reset()
     gate_leave(db, mut sess, own)
     snap_drop(db, mut sess)
+    advisory_release(db, mut sess, id)
 }
 
 /// Insert one row inside the open transaction and the write gate.
@@ -2013,8 +2027,10 @@ priv fn add_index_entries(
         let cname: str = ""
         Shared.with_mutex(t.indexes) { mut set =>
             for i in 0..set.list.len() {
-                if !set.list[i].schema.unique || !index_affected(set.list[i].schema, changed) { continue }
-                if set.list[i].has_null(row) { continue }
+                if !set.list[i].schema.unique { continue }
+                let affected = index_affected(set.list[i].schema, changed)
+                for c in set.list[i].pred_cols { if changed.contains(c) { affected = true } }
+                if !affected || set.list[i].has_null(row) || !set.list[i].covers(row) { continue }
                 let k = set.list[i].key_of(row)
                 let cands: Vec<u64> = []
                 let _ = set.list[i].btree.scan(k, set.list[i].btree.words, k, set.list[i].btree.words, false, std.u64.MAX, mut cands)
@@ -2036,7 +2052,8 @@ priv fn add_index_entries(
                         versions = if foreign { 2 } else { 1 }
                     }
                     if versions == 0 { continue }
-                    if set.list[i].same_key(row, other.view_of()) || (versions == 2 && set.list[i].same_key(row, before.view_of())) { state = versions.to_u8() }
+                    if (set.list[i].same_key(row, other.view_of()) && set.list[i].covers(other.view_of()))
+                        || (versions == 2 && set.list[i].same_key(row, before.view_of()) && set.list[i].covers(before.view_of())) { state = versions.to_u8() }
                     if state != 0 {
                         conflict = g
                         cname = set.list[i].schema.name.clone()
@@ -2055,7 +2072,7 @@ priv fn add_index_entries(
     }
 }
 
-priv fn parse_default_expr(text: str) -> Expr fails { PgError } {
+pub fn parse_default_expr(text: str) -> Expr fails { PgError } {
     let stmts = parse_sql("SELECT $text")?
     if stmts.len() == 1 && stmts[0] is .Select(sel) && sel.items.len() == 1 && sel.items[0] is .Expr { expr, alias: _ } {
         return expr.clone()
@@ -2415,7 +2432,7 @@ priv fn insert_rows_into(
     params: [Value],
 ) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let schema = t.schema_copy()
-    let ret = Returning.new(db, mut sess, returning, schema, params)?
+    let ret = Returning.new(db, mut sess, returning, schema, schema.name, params)?
     let ncols = schema.cols.len()
     let col_map = resolve_columns(schema, col_names)?
     let defaults = default_exprs(schema)?
@@ -2487,7 +2504,7 @@ priv fn upsert_row(
     params: [Value],
     mut out_row: Vec<Value>,
 ) -> u8 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
-    let scope = Scope.of_table(schema, params)
+    let scope = Scope.of_table(schema, schema.name, params)
     scope.env.append(RowEnv.from_schema(schema, "excluded"))
     let (set_cols, raw_exprs) = split_sets(schema, sets)?
     let set_exprs = prepare_sets(scope, db, mut sess, raw_exprs)?
@@ -2676,6 +2693,7 @@ priv fn exec_row_changes(
     db: Database,
     mut sess: SessionState,
     table_name: str,
+    alias: str,
     sets: Option<Vec<(str, Expr)>>,
     where_expr: Option<Expr>,
     returning: Vec<SelectItem>,
@@ -2684,7 +2702,7 @@ priv fn exec_row_changes(
     let .Some(t) = db.get_table(table_name) else {
         fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
     }
-    let r = try row_changes_on(db, mut sess, t, sets, where_expr, returning, params)
+    let r = try row_changes_on(db, mut sess, t, alias, sets, where_expr, returning, params)
     Table.release(move t)
     r?
 }
@@ -2693,6 +2711,7 @@ priv fn row_changes_on(
     db: Database,
     mut sess: SessionState,
     t: Table,
+    alias: str,
     sets: Option<Vec<(str, Expr)>>,
     where_expr: Option<Expr>,
     returning: Vec<SelectItem>,
@@ -2703,9 +2722,9 @@ priv fn row_changes_on(
     let no_sets: Vec<(str, Expr)> = []
     let (set_cols, raw_exprs) = split_sets(schema, sets ?? no_sets)?
     let defaults = default_exprs(schema)?
-    let ret = Returning.new(db, mut sess, returning, schema, params)?
+    let ret = Returning.new(db, mut sess, returning, schema, alias, params)?
     // Independent subqueries are evaluated once, before any row changes.
-    let scope = Scope.of_table(schema, params)
+    let scope = Scope.of_table(schema, alias, params)
     let cond: Option<Expr> = if where_expr is .Some(we) { .Some(scope.prepare_where(db, mut sess, we)?) } else { .None }
     let set_exprs = prepare_sets(scope, db, mut sess, raw_exprs)?
     let correlated = cond is .Some(c0) && expr_needs_db(c0)
@@ -2713,6 +2732,8 @@ priv fn row_changes_on(
     let no_row: Vec<Value> = []
     let changed: u64 = 0
     let ret_rows: Vec<Vec<Value>> = []
+    // From here on the statement depends on its snapshot.
+    sess.fresh = false
     let cands = candidate_rows(sess, t, schema, cond)?
     let plans: Vec<Option<RowPlan>> = []
     if correlated {
@@ -2741,6 +2762,61 @@ priv fn row_changes_on(
         }
     }
     QueryResult { cols: ret.cols, rows: ret_rows, tag: "${if is_delete { "DELETE" } else { "UPDATE" }} $changed", copy_out: std.bytes.Bytes.new() }
+}
+
+/// SELECT .. FOR UPDATE: lock every row of the one table that meets the condition, as an update that
+/// changes nothing would. A statement that has read nothing yet goes on with a snapshot in which all
+/// matching rows are locked; otherwise the newest version of each row is what counts.
+pub fn lock_rows(db: Database, mut sess: SessionState, sel: SelectStmt, params: [Value], outer_env: RowEnv, outer_row: [Value]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let .Some(.Name { name, alias }) = sel.from else { fail pg_err("0A000", "FOR UPDATE is supported by bloodpg for a single table only") }
+    if sel.joins.len() > 0 || sel.group_by.len() > 0 || sel.having.is_some() || sel.distinct || sel.union_next.is_some() || sel.ctes.len() > 0 {
+        fail pg_err("0A000", "FOR UPDATE is supported by bloodpg for a single table only")
+    }
+    let .Some(t) = db.get_table(name) else { fail pg_err_owned("42P01", "relation \"$name\" does not exist") }
+    let r = try lock_rows_of(db, mut sess, t, alias.clone() ?? name, sel, params, outer_env, outer_row)
+    Table.release(move t)
+    r?
+}
+
+priv fn lock_rows_of(db: Database, mut sess: SessionState, t: Table, alias: str, sel: SelectStmt, params: [Value], outer_env: RowEnv, outer_row: [Value]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let schema = t.schema_copy()
+    let scope = Scope.of_table(schema, alias, params)
+    scope.outer_env = outer_env.clone()
+    scope.outer_row = outer_row.to_vec()
+    let cond: Option<Expr> = if sel.where_expr is .Some(we) { .Some(scope.prepare_where(db, mut sess, we)?) } else { .None }
+    // The column written back must not be part of a key or index.
+    let busy: Vec<u64> = []
+    if schema.pk_col is .Some(p) { busy.push(p) }
+    Shared.with_mutex(t.indexes) { mut set => for i in 0..set.list.len() { for c in set.list[i].schema.cols { busy.push(c) } } }
+    let at: u64 = 0
+    for c in 0..schema.cols.len() { if !busy.contains(c) { at = c; break } }
+    let cols: Vec<u64> = [at]
+    let exprs: Vec<Expr> = [.Slot(at)]
+    let defaults: Vec<Option<Expr>> = Vec.filled(schema.cols.len(), .None)
+    let no_row: Vec<Value> = []
+    let my_tx = sess.tx.tx_id
+    loop {
+        let taken: u64 = 0
+        for (si, lr) in candidate_rows(sess, t, schema, cond)? {
+            let mine = false
+            t.shard(si) { mut sh =>
+                let bi = row_block(lr)
+                let sl = row_slot(lr)
+                mine = (sh.blocks[bi].flags[sl] & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) == my_tx
+            }
+            if mine { continue }
+            let spins: u64 = 0
+            loop {
+                let .Some(p) = plan_row(db, mut sess, t, schema, si, lr, cond, cols, exprs, false, defaults, scope, no_row)? else { break }
+                if apply_row_locked(db, mut sess, t, schema, p, false, cols)? { taken += 1; break }
+                wait_for_row(db, mut sess, mut spins)?
+            }
+        }
+        if !sess.fresh || !(sess.tx.isolation is .ReadCommitted) { return }
+        snap_drop(db, mut sess)
+        let _ = snap_enter(db, mut sess)
+        if taken == 0 { return }
+    }
 }
 
 pub fn pk_lookup_in_shard(sh: TableShard, pkv: Value) -> Option<u64> {
@@ -3324,16 +3400,16 @@ priv struct Returning {
     pub scope: Scope
 }
 
-priv fn Returning.new(db: Database, mut sess: SessionState, items: Vec<SelectItem>, schema: TableSchema, params: [Value]) -> Returning needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
-    let r = Returning { scope: Scope.of_table(schema, params) }
+priv fn Returning.new(db: Database, mut sess: SessionState, items: Vec<SelectItem>, schema: TableSchema, alias: str, params: [Value]) -> Returning needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let r = Returning { scope: Scope.of_table(schema, alias, params) }
     for item in items {
         match item {
             .Star | .TableStar(_) => {
-                for i in 0..schema.cols.len() { r.exprs.push(.Slot(i)); r.cols.push((schema.cols[i].name.clone(), schema.cols[i].ty.oid())) }
+                for i in 0..schema.cols.len() { r.exprs.push(.Slot(i)); r.cols.push((schema.cols[i].name.clone(), schema.cols[i].wire_oid())) }
             }
             .Expr { expr, alias } => {
                 let e = r.scope.prepare(db, mut sess, expr, false)?
-                let n = alias.clone() ?? match expr { .Col { table: _, name } => name.clone(), _ => "?column?" }
+                let n = alias.clone() ?? column_label(expr)
                 let oid = expr_type(e, r.scope.env.col_oids)
                 r.cols.push((n, if oid == 0 { 25 } else { oid }))
                 r.exprs.push(move e)

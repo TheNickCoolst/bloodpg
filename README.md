@@ -55,7 +55,7 @@ What it guarantees:
 - `to-pg` refuses if PostgreSQL was modified after the switch (`--overwrite-changed` overrides this, after a backup).
 - Tables and columns created on bloodpg are created in PostgreSQL too. Columns dropped on bloodpg need `--drop-columns`.
 
-While a database runs on bloodpg, `CHECK` and `FOREIGN KEY` constraints, partial or expression unique indexes, triggers,
+While a database runs on bloodpg, `CHECK` and `FOREIGN KEY` constraints, expression unique indexes, triggers,
 views and functions are not active. `to-bloodpg` lists them. PostgreSQL checks all rows against them on the way back.
 
 `to-bloodpg` refuses databases it cannot hold completely: partitioned or foreign tables, table inheritance, generated
@@ -80,6 +80,20 @@ a range, `IN` lists, `IS NULL`, and `ORDER BY … LIMIT` in both directions, als
 for one column and 12 for two. Texts are ordered by their first four bytes in an index and compared in full afterwards.
 Columns stored in order, such as serial keys, need no index for ranges, `MIN`, `MAX` and `ORDER BY … LIMIT`.
 
+A partial index (`CREATE UNIQUE INDEX … WHERE …`) keeps an entry for every row; its condition decides which rows have to be unique.
+
+## Locks, JSON and arrays
+
+- `pg_advisory_xact_lock` and `pg_try_advisory_xact_lock` hold until the transaction ends, also after `ROLLBACK TO SAVEPOINT`.
+  Session-level and shared advisory locks are refused. Waiting ends after 60 s with error `55P03`.
+- `SELECT … FOR UPDATE` locks the rows of a single table. Joins, `NOWAIT` and `SKIP LOCKED` are refused. `FOR SHARE` locks like
+  `FOR UPDATE`. With `LIMIT`, all rows that meet the condition are locked.
+- `jsonb` is stored in PostgreSQL's canonical form, so equal values compare equal. `->`, `->>` and `jsonb_typeof` work;
+  `||`, `@>` and paths on `jsonb` are refused.
+- Text arrays: `||`, `@>`, `<@`, `= ANY`. `hashtext` and `hashtextextended` give the same numbers as PostgreSQL.
+- `LATERAL` subqueries, `UPDATE … FROM`, `DROP CONSTRAINT` of a primary key, `ADD CONSTRAINT … USING INDEX`, and
+  `ALTER COLUMN … TYPE` where a text column gets more room.
+
 ## Clients
 
 Simple and extended protocol, prepared statements with text or binary parameters, arrays as parameters, cursors through
@@ -89,9 +103,10 @@ TLS, no password check and no query cancellation: listen on trusted interfaces o
 ## Differences from PostgreSQL
 
 - DDL takes effect immediately. `DROP TABLE` and `DROP COLUMN` on tables with rows are refused inside a transaction block.
+- A function bloodpg does not know is an error (`42883`), except for `pg_…` catalog helpers, which give NULL.
 - Types without native support (enums, arrays, `json`, `time`, `interval`, ...) are stored as text exactly as written.
 - `COPY` supports the text format only.
-- Text sorts by bytes (collation `C`). `WITH RECURSIVE`, window functions, `UPDATE … FROM` and `ORDER BY` inside an
+- Text sorts by bytes (collation `C`). `WITH RECURSIVE`, window functions, `DELETE … USING` and `ORDER BY` inside an
   aggregate are not supported.
 - An index can hold up to 67 million rows per shard, about 4 billion rows per table.
 

@@ -1440,3 +1440,91 @@ test "storage: overwritten text does not pile up and shared text stays intact" {
         assert(cb.get_value(i).to_owned_str() == want)
     }
 }
+
+priv fn relay_schema(db: Database, mut sess: SessionState) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    let _ = must_q(db, mut sess, "CREATE TABLE att (id varchar(36) PRIMARY KEY, job varchar(4), th varchar(3), st jsonb, tags text[])")
+    let _ = must_q(db, mut sess, "CREATE UNIQUE INDEX att_job ON att (job)")
+    let _ = must_q(db, mut sess, "INSERT INTO att VALUES ('a', 'j1', 'x', '{\"bb\":1, \"a\":[1,2]}', '{p,q}'), ('b', 'j2', 'y', 'null', NULL)")
+    let _ = must_q(db, mut sess, "CREATE TABLE req (id varchar(9) PRIMARY KEY, e varchar(9), status varchar(16), gone int)")
+    let _ = must_q(db, mut sess, "CREATE UNIQUE INDEX req_open ON req (e) WHERE status IN ('pending', 'approved')")
+    let _ = must_q(db, mut sess, "INSERT INTO req VALUES ('r1', 'e', 'pending'), ('r2', 'e', 'denied'), ('r3', 'e', 'denied')")
+    let _ = must_q(db, mut sess, "CHECKPOINT")
+    let _ = must_q(db, mut sess, "ALTER TABLE att DROP CONSTRAINT att_pkey")
+    let _ = must_q(db, mut sess, "ALTER TABLE att ADD CONSTRAINT att_pkey PRIMARY KEY USING INDEX att_job")
+    let _ = must_q(db, mut sess, "ALTER TABLE att ALTER COLUMN th SET DATA TYPE varchar(20) USING th::varchar(20)")
+    let _ = must_q(db, mut sess, "INSERT INTO att VALUES ('a', 'j3', 'a longer text', '[]', '{}')")
+    let _ = must_q(db, mut sess, "ALTER TABLE req DROP COLUMN gone")
+}
+
+priv fn relay_schema_check(db: Database, mut sess: SessionState) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+    assert(q_text(db, mut sess, "SELECT id, job, th FROM att ORDER BY job") == "a|j1|x/b|j2|y/a|j3|a longer text")
+    assert(q_text(db, mut sess, "INSERT INTO att VALUES ('z', 'j1', 'x')") == "ERR 23505")
+    assert(q_text(db, mut sess, "INSERT INTO att VALUES ('z', NULL, 'x')") == "ERR 23502")
+    assert(q_text(db, mut sess, "INSERT INTO att VALUES ('z', 'j9', 'longer than twenty characters')") == "ERR 22001")
+    assert(q_text(db, mut sess, "ALTER TABLE att ALTER COLUMN th TYPE varchar(5)") == "ERR 0A000")
+    assert(q_text(db, mut sess, "SELECT job FROM att WHERE st = '{\"a\":[1, 2],\"bb\":1}'") == "j1")
+    assert(q_text(db, mut sess, "INSERT INTO req VALUES ('r4', 'e', 'approved')") == "ERR 23505")
+    assert(q_text(db, mut sess, "UPDATE req SET status = 'approved' WHERE id = 'r2'") == "ERR 23505")
+    assert(q_text(db, mut sess, "ALTER TABLE req RENAME COLUMN status TO state") == "ERR 0A000")
+    assert(q_text(db, mut sess, "SELECT indexdef FROM pg_indexes WHERE indexname = 'req_open'").contains("WHERE"))
+}
+
+test "recovery: changed keys, column types and partial indexes survive WAL replay and checkpoint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "${std.test.TempDir.keep(std.test.TempDir.new()?)}/db"
+        for round in 0..3 {
+            let db = Database.open(dir, "postgres", true)?
+            let sess = SessionState.new(true, 61, "postgres")
+            if round == 0 { relay_schema(db, mut sess) }
+            relay_schema_check(db, mut sess)
+            if round == 1 { let _ = must_q(db, mut sess, "CHECKPOINT") }
+            Database.release(move db)
+        }
+    }
+}
+
+test "json: canonical form, access and refusal of invalid text" {
+    let r: Result<(), PgError> = try {
+        assert(json_canon(" {\"b\" : 1 ,\"aa\":2, \"b\":[ 1e2 , -0, 1.50 ]} ")? == "{\"b\": [100, 0, 1.50], \"aa\": 2}")
+        assert(json_canon("\"\\u00e4\\ud83d\\ude00\\/\\n\"")? == "\"ä😀/\\n\"")
+        assert(json_canon("{}")? == "{}" && json_canon("[ ]")? == "[]" && json_canon("null")? == "null")
+    }
+    assert(r.is_ok())
+    for bad in ["", "{", "{\"a\"}", "[1,]", "{\"a\":1,}", "01", "1.", "tru", "\"\\ud83d\"", "\"\\x\"", "1 2", "'a'", "-", "\"a"] {
+        assert((try json_canon(bad)).is_err())
+    }
+    let deep: str = ""
+    for _ in 0..100000 { deep.push("[") }
+    assert((try json_canon(deep)).is_err())
+}
+
+test "sql: lateral joins, arrays, UPDATE FROM and hashes match PostgreSQL" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 62, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE l (u int, e int, live boolean, PRIMARY KEY (u, e))")
+        let _ = must_q(db, mut sess, "CREATE TABLE a (e int, th text, st jsonb, tags text[])")
+        let _ = must_q(db, mut sess, "INSERT INTO l VALUES (1, 1, true), (1, 2, false), (2, 1, true)")
+        let _ = must_q(db, mut sess, "INSERT INTO a VALUES (1, 'x', '{\"p\":\"done\"}', '{a}'), (1, 'y', 'null', NULL)")
+        assert(q_text(db, mut sess, "SELECT l.u, l.e, s.th FROM l LEFT JOIN LATERAL (SELECT a.th FROM a WHERE a.e = l.e ORDER BY a.th DESC LIMIT 1) s ON true ORDER BY 1, 2") == "1|1|y/1|2|/2|1|y")
+        assert(q_text(db, mut sess, "SELECT s.th FROM l CROSS JOIN LATERAL (SELECT * FROM a WHERE a.e = l.e OFFSET 0) s WHERE l.u = 1 AND l.live ORDER BY s.th") == "x/y")
+        assert(q_text(db, mut sess, "SELECT th FROM a WHERE st->>'p' IN ('done') OR jsonb_typeof(st) = 'null' ORDER BY 1") == "x/y")
+        assert(q_text(db, mut sess, "SELECT tags || ARRAY['b c'], tags @> ARRAY['a'], coalesce(tags @> '{z}', false) FROM a ORDER BY th") == "{a,\"b c\"}|t|f/{\"b c\"}||f")
+        assert(q_text(db, mut sess, "UPDATE l AS t SET live = false FROM a AS b WHERE b.e = t.e AND b.th = 'x'") == "")
+        assert(q_text(db, mut sess, "SELECT u, e, live FROM l ORDER BY 1, 2") == "1|1|f/1|2|f/2|1|f")
+        assert(q_text(db, mut sess, "SELECT hashtext('abc'), hashtextextended('abc', 7)") == "-785388649|1967049030278966041")
+        assert(q_text(db, mut sess, "SELECT no_such_function(1)") == "ERR 42883")
+        assert(q_text(db, mut sess, "SELECT 1 FROM l JOIN a ON a.e = l.e FOR UPDATE") == "1/1/1/1")
+        let _ = must_q(db, mut sess, "BEGIN")
+        assert(q_text(db, mut sess, "SELECT u FROM l WHERE e = 2 FOR UPDATE") == "1")
+        assert(q_text(db, mut sess, "SELECT pg_advisory_xact_lock(1, 2)") == "")
+        let other = SessionState.new(false, 63, "postgres")
+        let _ = must_q(db, mut other, "BEGIN")
+        assert(q_text(db, mut other, "SELECT pg_try_advisory_xact_lock(1, 2), pg_try_advisory_xact_lock(1, 3)") == "f|t")
+        let _ = must_q(db, mut sess, "ROLLBACK")
+        assert(q_text(db, mut other, "SELECT pg_try_advisory_xact_lock(1, 2)") == "t")
+        let _ = must_q(db, mut other, "COMMIT")
+        assert(Shared.with_mutex(db.advisory) { held => held.len() } == 0)
+        Database.release(move db)
+    }
+}

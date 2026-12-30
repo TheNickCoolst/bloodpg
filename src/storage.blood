@@ -1948,12 +1948,36 @@ pub struct SecondaryIndex {
     pub btree: BPlusTree
     /// Entry count at which stale entries are worth a rebuild.
     pub limit: u64 = 4096
+    /// Condition of a partial index, bound to the columns of the table, and the columns it reads.
+    pub pred: Option<Expr> = .None
+    pub pred_cols: Vec<u64> = []
+}
+
+/// Does uniqueness apply to this row?
+pub fn SecondaryIndex.covers(ix: SecondaryIndex, row: [Value]) -> bool {
+    let .Some(p) = ix.pred else { return true }
+    let none: [Value] = []
+    match (try eval_expr(p, row, none)).ok() { .Some(v) => v.as_bool() ?? false, .None => true }
+}
+
+/// The condition of a partial index: only columns of the table, literals and operators.
+pub fn bind_predicate(text: str, table: TableSchema) -> Expr fails { PgError } {
+    let e = parse_default_expr(text)?
+    if expr_needs_db(e) { fail pg_err("0A000", "subqueries and volatile functions cannot be used in an index predicate") }
+    let none: [Value] = []
+    Scope.of_table(table, table.name, none).bind(e)?
 }
 
 pub fn SecondaryIndex.new(move schema: IndexSchema, table: TableSchema) -> SecondaryIndex {
     let words = std.num.min(schema.cols.len(), KEY_WORDS)
     let kinds = key_kinds(schema, table)
-    SecondaryIndex { schema, kinds, btree: BPlusTree.new(words) }
+    let pred: Option<Expr> = .None
+    let pred_cols: Vec<u64> = []
+    if schema.pred.len() > 0 && (try bind_predicate(schema.pred, table)).ok() is .Some(e) {
+        walk_expr(e) { x => if x is .Slot(c) && !pred_cols.contains(c) { pred_cols.push(c) } }
+        pred = .Some(e)
+    }
+    SecondaryIndex { schema, kinds, btree: BPlusTree.new(words), pred, pred_cols }
 }
 
 priv fn key_kinds(ix: IndexSchema, table: TableSchema) -> Vec<(TypeId, Option<u64>)> {

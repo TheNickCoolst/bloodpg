@@ -78,7 +78,7 @@ priv fn push_keys_and_indexes(s: TableSchema, indexes: Vec<IndexSchema>, mut out
             out.push_str(if ix.kind is .Hash && !ix.unique { " USING hash (" } else { " USING btree (" })
         }
         push_ident_list(ix.col_names(s), mut out)
-        out.push_str(");\n")
+        out.push_str(if ix.pred.len() > 0 { ") WHERE ${ix.pred};\n" } else { ");\n" })
     }
 }
 
