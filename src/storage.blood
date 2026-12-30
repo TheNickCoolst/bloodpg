@@ -973,15 +973,33 @@ pub struct I64HashAgg {
     pub slots: Vec<I64GroupSlot>
     pub mask: u64
     pub len: u64
+    /// When set, integer keys use a bounded direct-address range instead of
+    /// probing. The final slot is reserved for NULL.
+    pub dense: bool = false
+    pub offset: i64 = 0
 }
+
+/// Distance between ordered signed integers, represented without trapping at
+/// the sign boundary.
+@overflow(wrap)
+@inline
+pub fn i64_span(lo: i64, hi: i64) -> u64 { hi.to_u64() - lo.to_u64() }
 
 pub fn I64HashAgg.new(capacity: u64) -> I64HashAgg {
     let cap: u64 = 16
     while cap < capacity { cap *= 2 }
-    I64HashAgg { slots: Vec.filled(cap, I64GroupSlot {}), mask: cap - 1, len: 0 }
+    I64HashAgg { slots: Vec.filled(cap, I64GroupSlot {}), mask: cap - 1, len: 0, dense: false, offset: 0 }
+}
+
+/// Create a direct-address integer aggregate for a small known key range.
+/// `max_key - min_key` is checked by the caller before this allocation.
+pub fn I64HashAgg.dense(min_key: i64, max_key: i64) -> I64HashAgg {
+    let cap = i64_span(min_key, max_key) + 2
+    I64HashAgg { slots: Vec.filled(cap, I64GroupSlot {}), mask: 0, len: 0, dense: true, offset: min_key }
 }
 
 priv fn I64HashAgg.grow(mut h: I64HashAgg, new_cap: u64) {
+    if h.dense { return }
     let old = std.mem.replace(mut h.slots, Vec.filled(new_cap, I64GroupSlot {}))
     h.mask = new_cap - 1
     h.len = 0
@@ -996,6 +1014,12 @@ priv fn I64HashAgg.grow(mut h: I64HashAgg, new_cap: u64) {
 }
 
 priv fn I64HashAgg.find_slot(h: I64HashAgg, key: Option<i64>) -> u64 {
+    if h.dense {
+        match key {
+            .Some(k) => return i64_span(h.offset, k),
+            .None => return h.slots.len() - 1,
+        }
+    }
     let hash = match key { .Some(k) => hash_i64(k), .None => 0x9e3779b97f4a7c15 }
     let p = hash & h.mask
     loop {
@@ -1007,8 +1031,26 @@ priv fn I64HashAgg.find_slot(h: I64HashAgg, key: Option<i64>) -> u64 {
     }
 }
 
+/// Hash slot lookup for the dense typed-column path. Keeping the NULL bit
+/// separate avoids constructing an Option for every row in an all-visible
+/// integer block.
+@inline
+priv fn I64HashAgg.find_slot_raw(h: I64HashAgg, key: i64, key_null: bool) -> u64 {
+    if h.dense {
+        return if key_null { h.slots.len() - 1 } else { i64_span(h.offset, key) }
+    }
+    let hash = if key_null { 0x9e3779b97f4a7c15u64 } else { hash_i64(key) }
+    let p = hash & h.mask
+    loop {
+        let s = h.slots[p]
+        if !s.used { return p }
+        if s.is_null == key_null && (key_null || s.key == key) { return p }
+        p = (p + 1) & h.mask
+    }
+}
+
 pub fn I64HashAgg.add(mut h: I64HashAgg, key: Option<i64>, val: Option<i64>) {
-    if (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
+    if !h.dense && (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
     let p = h.find_slot(key)
     if !h.slots[p].used { h.slots[p].used = true; h.slots[p].is_null = key is .None; h.slots[p].key = key ?? 0; h.len += 1 }
     h.slots[p].count += 1
@@ -1026,11 +1068,33 @@ pub fn I64HashAgg.add(mut h: I64HashAgg, key: Option<i64>, val: Option<i64>) {
     }
 }
 
+/// Add one row without boxing either integer column in an Option.
+@inline
+priv fn I64HashAgg.add_raw(mut h: I64HashAgg, key: i64, key_null: bool, val: i64, val_null: bool) {
+    if !h.dense && (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
+    let p = h.find_slot_raw(key, key_null)
+    if !h.slots[p].used {
+        h.slots[p].used = true
+        h.slots[p].is_null = key_null
+        h.slots[p].key = key
+        h.len += 1
+    }
+    h.slots[p].count += 1
+    if val_null { return }
+    h.slots[p].nonnull += 1
+    if !h.slots[p].has_value { h.slots[p].sum = val; h.slots[p].has_value = true }
+    else if !h.slots[p].overflow {
+        if val > 0 && h.slots[p].sum > std.i64.MAX - val { h.slots[p].overflow = true }
+        else if val < 0 && h.slots[p].sum < std.i64.MIN - val { h.slots[p].overflow = true }
+        else { h.slots[p].sum += val }
+    }
+}
+
 pub fn I64HashAgg.merge(mut h: I64HashAgg, other: I64HashAgg) {
     for i in 0..other.slots.len() {
         if other.slots[i].used {
             let key: Option<i64> = if other.slots[i].is_null { Option.None } else { Option.Some(other.slots[i].key) }
-            if (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
+            if !h.dense && (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
             let p = h.find_slot(key)
             if !h.slots[p].used { h.slots[p] = I64GroupSlot { used: true, is_null: key is .None, key: key ?? 0 }; h.len += 1 }
             h.slots[p].count += other.slots[i].count
@@ -1056,6 +1120,20 @@ pub fn TableShard.scan_i64_group_sum(
 ) {
     for bi in 0..s.blocks.len() {
         let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let gcb = b.cols[group_col]
+            let vcb = b.cols[val_col]
+            if !gcb.has_nulls && !vcb.has_nulls {
+                for sl in 0..b.row_count {
+                    agg.add_raw(gcb.get_i64_fast(sl), false, vcb.get_i64_fast(sl), false)
+                }
+                continue
+            }
+            for sl in 0..b.row_count {
+                agg.add_raw(gcb.get_i64_fast(sl), gcb.is_null(sl), vcb.get_i64_fast(sl), vcb.is_null(sl))
+            }
+            continue
+        }
         for sl in 0..b.row_count {
             if b.is_all_visible(snap_ts) || s.is_row_visible(bi, sl, tx_id, snap_ts) {
                 let g = if b.is_all_visible(snap_ts) { column_i64(b.cols[group_col], sl) } else { s.read_col_mvcc(bi, sl, group_col, tx_id, snap_ts).as_i64() }

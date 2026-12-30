@@ -2570,10 +2570,36 @@ priv fn try_exec_fast_group_agg(
     }
     if !want_count && !want_sum { Table.release(move t); return .None }
     let vc = val_col ?? gcol
+    // A small integer key range is faster and smaller than open addressing for
+    // common dimension keys such as 0..99. Column statistics include every
+    // historical value, so the range remains safe while MVCC versions exist.
+    let dense_range: Option<(i64, i64)> = .None
+    for si in 0..TABLE_SHARDS {
+        t.shard(si) { mut shard =>
+            for block in shard.blocks {
+                let cb = block.cols[gcol]
+                if cb.has_stats {
+                    match dense_range {
+                        .Some((lo, hi)) => {
+                            dense_range = .Some((if cb.min_i64 < lo { cb.min_i64 } else { lo }, if cb.max_i64 > hi { cb.max_i64 } else { hi }))
+                        }
+                        .None => dense_range = .Some((cb.min_i64, cb.max_i64))
+                    }
+                }
+            }
+        }
+    }
+    let use_dense = match dense_range {
+        .Some((lo, hi)) => i64_span(lo, hi) <= 65_535,
+        .None => false,
+    }
     let ways = thread_count(s_atomic_load_u64(t.row_count, .Relaxed) * 25, db.tx_mgr.active_snapshots())
     let n = pieces(ways, false)
     let partials = spread(n, ways) { k =>
-        let local = I64HashAgg.new(64)
+        let local = if use_dense {
+            let (lo, hi) = dense_range ?? (0, 0)
+            I64HashAgg.dense(lo, hi)
+        } else { I64HashAgg.new(64) }
         for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
             t.shard(i) { mut shard => shard.scan_i64_group_sum(gcol, vc, my_tx, snap_ts, mut local) }
         }
@@ -2781,6 +2807,35 @@ priv fn try_exec_fast_agg(
     if val_col is .None && mm_col is .None && count_col is .Some(ci) { val_col = .Some(ci) }
     let scan_col = val_col ?? (mm_col ?? (count_col ?? 0))
     let mm_scan = mm_col
+
+    // COUNT(*) over an unfiltered table can be answered from the per-shard live
+    // row counters. The counters include rows being changed by transactions,
+    // so only use them when every block is all-visible for this snapshot. That
+    // keeps the shortcut exact while reducing a large-table count to one pass
+    // over the blocks and shard locks instead of one pass over every row.
+    if specs.len() == 1 && specs[0].0 == 0 && filter is .None {
+        let visible = true
+        let count: u64 = 0
+        for si in 0..TABLE_SHARDS {
+            t.shard(si) { mut shard =>
+                if !visible { return }
+                for block in shard.blocks {
+                    if !block.is_all_visible(snap_ts) {
+                        visible = false
+                        return
+                    }
+                }
+                count += shard.live_rows
+            }
+        }
+        if visible {
+            let cname = specs[0].2.clone()
+            let cols: Vec<(str, u32)> = [(cname, 20)]
+            let rows: Vec<Vec<Value>> = [[.Int(count.to_i64())]]
+            Table.release(move t)
+            return .Some(QueryResult { cols, rows, tag: "SELECT 1", copy_out: std.bytes.Bytes.new() })
+        }
+    }
 
     let ways = thread_count(s_atomic_load_u64(t.row_count, .Relaxed) * (if filter is .None { 4 } else { 11 }), db.tx_mgr.active_snapshots())
     let n = pieces(ways, false)

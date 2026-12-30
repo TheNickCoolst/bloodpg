@@ -414,6 +414,48 @@ test "sql: OLAP aggregates grouping joins and collision-safe keys" {
     }
 }
 
+test "fast count: live-row metadata preserves transaction visibility" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let s1 = SessionState.new(false, 14, "postgres")
+        let s2 = SessionState.new(false, 15, "postgres")
+        let _ = must_q(db, mut s1, "CREATE TABLE count_fast (id INT)")
+        let _ = must_q(db, mut s1, "INSERT INTO count_fast VALUES (1), (2), (3)")
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM count_fast"), 0, 0) == 3)
+
+        // A writer's uncommitted insert makes its block non-all-visible, so
+        // both sessions use the exact MVCC scan until the transaction ends.
+        let _ = must_q(db, mut s1, "BEGIN")
+        let _ = must_q(db, mut s1, "INSERT INTO count_fast VALUES (4)")
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM count_fast"), 0, 0) == 4)
+        assert(expect_int(must_q(db, mut s2, "SELECT COUNT(*) FROM count_fast"), 0, 0) == 3)
+        let _ = must_q(db, mut s1, "ROLLBACK")
+        assert(expect_int(must_q(db, mut s2, "SELECT COUNT(*) FROM count_fast"), 0, 0) == 3)
+        Database.release(move db)
+    }
+}
+
+test "fast group: dense signed keys preserve NULL aggregates" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 16, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE group_fast (k INT, v INT)")
+        let _ = must_q(db, mut sess, "INSERT INTO group_fast VALUES (-5, 10), (-2, 20), (-5, NULL), (100, 7), (NULL, 4)")
+        let grouped = must_q(db, mut sess, "SELECT k, COUNT(*), SUM(v) FROM group_fast GROUP BY k ORDER BY k")
+        assert(grouped[0].rows.len() == 4)
+        assert(expect_int(grouped, 0, 0) == -5)
+        assert(expect_int(grouped, 0, 1) == 2)
+        assert(expect_int(grouped, 0, 2) == 10)
+        assert(expect_int(grouped, 1, 0) == -2)
+        assert(expect_int(grouped, 1, 1) == 1)
+        assert(expect_int(grouped, 1, 2) == 20)
+        assert(grouped[0].rows[3][0] is .Null)
+        assert(expect_int(grouped, 3, 1) == 1)
+        assert(expect_int(grouped, 3, 2) == 4)
+        Database.release(move db)
+    }
+}
+
 test "plan_cache: typed templates negative minimum and statement boundaries" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = Database.memory("postgres")?
