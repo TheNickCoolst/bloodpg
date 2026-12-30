@@ -998,6 +998,7 @@ pub fn I64HashAgg.merge(mut h: I64HashAgg, other: I64HashAgg) {
     for i in 0..other.slots.len() {
         if other.slots[i].used {
             let key: Option<i64> = if other.slots[i].is_null { Option.None } else { Option.Some(other.slots[i].key) }
+            if (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
             let p = h.find_slot(key)
             if !h.slots[p].used { h.slots[p] = I64GroupSlot { used: true, is_null: key is .None, key: key ?? 0 }; h.len += 1 }
             h.slots[p].count += other.slots[i].count
