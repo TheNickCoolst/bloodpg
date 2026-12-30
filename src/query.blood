@@ -74,6 +74,51 @@ pub fn map_expr(e: Expr, f: |Expr| -> Option<Expr> fails E) -> Expr fails E {
     }
 }
 
+/// Like map_expr, but from the leaves up: `f` sees a node after everything below it has been replaced.
+pub fn map_up(e: Expr, f: |Expr| -> Option<Expr>) -> Expr {
+    let n: Expr = match e {
+        .Bin { op, left, right } => .Bin { op, left: Box.new(map_up(left.view(), f)), right: Box.new(map_up(right.view(), f)) }
+        .Unary { op, expr } => .Unary { op, expr: Box.new(map_up(expr.view(), f)) }
+        .IsNull { expr, negated } => .IsNull { expr: Box.new(map_up(expr.view(), f)), negated }
+        .Cast { expr, ty } => .Cast { expr: Box.new(map_up(expr.view(), f)), ty }
+        .Between { expr, lo, hi, negated } => .Between {
+            expr: Box.new(map_up(expr.view(), f)),
+            lo: Box.new(map_up(lo.view(), f)),
+            hi: Box.new(map_up(hi.view(), f)),
+            negated,
+        }
+        .InList { expr, items, negated } => {
+            let out: Vec<Expr> = Vec.with_capacity(items.len())
+            for it in items { out.push(map_up(it, f)) }
+            .InList { expr: Box.new(map_up(expr.view(), f)), items: out, negated }
+        }
+        .InSet { exprs, set, has_null, negated, exact } => {
+            let out: Vec<Expr> = Vec.with_capacity(exprs.len())
+            for x in exprs { out.push(map_up(x, f)) }
+            .InSet { exprs: out, set: set.clone(), has_null, negated, exact }
+        }
+        .InSubquery { expr, query, negated } => .InSubquery { expr: Box.new(map_up(expr.view(), f)), query: query.clone(), negated }
+        .Like { expr, pat, ci, negated } => .Like { expr: Box.new(map_up(expr.view(), f)), pat: Box.new(map_up(pat.view(), f)), ci, negated }
+        .Case { operand, whens, else_expr } => {
+            let op: Option<Box<Expr>> = if operand is .Some(o) { .Some(Box.new(map_up(o.view(), f))) } else { .None }
+            let ws: Vec<(Expr, Expr)> = Vec.with_capacity(whens.len())
+            for (c, v) in whens {
+                let nc = map_up(c, f)
+                ws.push((nc, map_up(v, f)))
+            }
+            let el: Option<Box<Expr>> = if else_expr is .Some(x) { .Some(Box.new(map_up(x.view(), f))) } else { .None }
+            .Case { operand: op, whens: ws, else_expr: el }
+        }
+        .Call { name, args, distinct, star_arg } => {
+            let out: Vec<Expr> = Vec.with_capacity(args.len())
+            for a in args { out.push(map_up(a, f)) }
+            .Call { name: name.clone(), args: out, distinct, star_arg }
+        }
+        _ => e.clone()
+    }
+    f(n) ?? n
+}
+
 /// Lower-cased names of all columns an expression or statement mentions, subqueries included.
 priv fn collect_names(e: Expr, mut names: Set<str>) {
     walk_expr(e) { x =>
@@ -106,6 +151,7 @@ pub fn collect_stmt_names(s: SelectStmt, mut names: Set<str>) {
 priv fn collect_ref_names(r: TableRef, mut names: Set<str>) {
     match r {
         .Subquery { query, alias: _ } => collect_stmt_names(query.view(), mut names)
+        .Lateral { query, alias: _ } => collect_stmt_names(query.view(), mut names)
         .Func { name: _, args, alias: _, col: _ } => { for a in args { collect_names(a, mut names) } }
         _ => ()
     }

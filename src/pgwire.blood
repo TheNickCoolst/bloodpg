@@ -12,6 +12,8 @@ pub struct PreparedStmt {
     pub compiled: Option<CachedPlanKind> = .None
     /// Result columns as announced to the client; execution sticks to them.
     pub cols: Option<Vec<(str, u32)>> = .None
+    /// The open parameter types have been looked up.
+    pub inferred: bool = false
 }
 
 pub struct PortalState {
@@ -205,6 +207,14 @@ pub fn encode_data_row(mut out: std.bytes.Bytes, row: [Value], col_oids: [(str, 
                     out.push_u32_be(cell_buf.len().to_u32())
                     out.push_bytes(cell_buf.view_of())
                 }
+                3802 => {
+                    // Version number, then the text.
+                    cell_buf.clear()
+                    cell_buf.push_byte(1)
+                    push_value_text_oid(v, oid, mut cell_buf)
+                    out.push_u32_be(cell_buf.len().to_u32())
+                    out.push_bytes(cell_buf.view_of())
+                }
                 23 => {
                     out.push_u32_be(4)
                     out.push_u32_be((v.as_i64() ?? 0).to_u32())
@@ -372,10 +382,11 @@ priv fn infer_params(db: Database, mut sess: SessionState, mut stmts: Map<str, P
     let .Some(i) = stmts.index_of_opt(name) else { return }
     let types: Vec<u32> = []
     if stmts.get_view(name) is .Some(ps) {
-        if ps.stmts.len() != 1 { return }
+        if ps.stmts.len() != 1 || ps.inferred { return }
         types = (try param_types(db, mut sess, ps.stmts[0])).ok() ?? []
     }
     stmts.with_value_mut(i) { mut ps =>
+        ps.inferred = true
         for k in 0..types.len() {
             if k >= ps.param_oids.len() { ps.param_oids.push(types[k]) } else if ps.param_oids[k] == 0 { ps.param_oids[k] = types[k] }
         }
@@ -687,7 +698,11 @@ pub fn handle_connection(
                         pos += 4
                     }
                 }
-                let pres = try parse_sql(sql_str)
+                let pres: Result<Vec<Stmt>, PgError> = try {
+                    let all = parse_sql(sql_str)?
+                    if all.len() > 1 { fail pg_err("42601", "cannot insert multiple commands into a prepared statement") }
+                    all
+                }
                 match move pres {
                     .Ok(parsed) => {
                         let compiled: Option<CachedPlanKind> = if parsed.len() == 1 {
@@ -760,6 +775,8 @@ pub fn handle_connection(
                 }
                 let any_binary = false
                 for f in pfmts { if f == 1 { any_binary = true } }
+                // '123' for a text column is not a number. Compiled plans know their column anyway.
+                if stmts_map.get_view(stmt_name) is .Some(ps) && ps.compiled is .None && n_pvals > 0 { any_binary = true }
                 if any_binary { infer_params(db, mut sess, mut stmts_map, stmt_name) }
                 let pvals: Vec<Value> = Vec.with_capacity(n_pvals)
                 for i in 0..n_pvals {
@@ -1026,6 +1043,7 @@ priv fn binary_array(raw: [u8], elem: u32) -> Value fails { PgError } {
 
 priv fn decode_wire_param(raw: [u8], fmt: i16, oid: u32) -> Value fails { PgError } {
     if fmt == 1 {
+        if oid == 3802 && raw.len() > 1 && raw[0] == 1 { return decode_wire_param(raw[1..], 0, 25)? }
         if oid == 1082 && raw.len() == 4 {
             let d = read_u32_be(raw, 0).to_i32().to_i64()
             return .Date(if d == DATE_INF || d == DATE_NEG_INF { d } else { d + 10957 })

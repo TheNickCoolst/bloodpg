@@ -187,7 +187,7 @@ SELECT json_build_object(
   'keys', (SELECT coalesce(json_agg(c.oid), '[]') FROM pg_constraint c JOIN tab t ON t.oid = c.conrelid
       WHERE c.contype IN ('p', 'u') AND NOT EXISTS (SELECT 1 FROM idx WHERE indexrelid = c.conindid AND NOT idx.indnullsnotdistinct IS NOT TRUE)),
   'indexes', (SELECT coalesce(json_agg(json_build_object('oid', indexrelid, 'name', relname, 'unique', indisunique,
-      'plain', indexprs IS NULL AND indpred IS NULL AND NOT indnullsnotdistinct AND amname IN ('btree', 'hash'))), '[]')
+      'plain', indexprs IS NULL AND NOT indnullsnotdistinct AND amname IN ('btree', 'hash'))), '[]')
       FROM idx WHERE NOT EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = idx.indexrelid AND c.contype IN ('p', 'u', 'x'))),
   'foreign_keys', (SELECT coalesce(json_agg(json_build_object('name', c.conname, 'table', (SELECT format('%I.%I', n.nspname, r.relname) FROM pg_class r JOIN pg_namespace n ON n.oid = r.relnamespace WHERE r.oid = c.conrelid),
       'def', pg_get_constraintdef(c.oid), 'comment', obj_description(c.oid, 'pg_constraint')) ORDER BY c.oid), '[]')
@@ -199,7 +199,7 @@ SELECT json_build_object(
       SELECT 'CHECK ' || c.conname || ' on ' || t.relname AS what FROM pg_constraint c JOIN tab t ON t.oid = c.conrelid WHERE c.contype = 'c'
       UNION ALL SELECT 'FOREIGN KEY ' || c.conname || ' on ' || t.relname FROM pg_constraint c JOIN tab t ON t.oid = c.conrelid WHERE c.contype = 'f'
       UNION ALL SELECT 'EXCLUDE ' || c.conname || ' on ' || t.relname FROM pg_constraint c JOIN tab t ON t.oid = c.conrelid WHERE c.contype = 'x'
-      UNION ALL SELECT 'UNIQUE INDEX ' || relname || ' (partial or expression)' FROM idx WHERE indisunique AND (indexprs IS NOT NULL OR indpred IS NOT NULL OR indnullsnotdistinct)
+      UNION ALL SELECT 'UNIQUE INDEX ' || relname || ' (expression or NULLS NOT DISTINCT)' FROM idx WHERE indisunique AND (indexprs IS NOT NULL OR indnullsnotdistinct)
       UNION ALL SELECT 'TRIGGER ' || g.tgname || ' on ' || t.relname FROM pg_trigger g JOIN tab t ON t.oid = g.tgrelid WHERE NOT g.tgisinternal
       UNION ALL SELECT CASE relkind WHEN 'v' THEN 'VIEW ' ELSE 'MATERIALIZED VIEW ' END || relname FROM rel WHERE relkind IN ('v', 'm')
       UNION ALL SELECT 'FUNCTION ' || p.oid::regprocedure FROM pg_proc p JOIN user_ns n ON n.oid = p.pronamespace

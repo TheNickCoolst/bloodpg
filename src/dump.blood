@@ -78,7 +78,7 @@ priv fn push_keys_and_indexes(s: TableSchema, indexes: Vec<IndexSchema>, mut out
             out.push_str(if ix.kind is .Hash && !ix.unique { " USING hash (" } else { " USING btree (" })
         }
         push_ident_list(ix.col_names(s), mut out)
-        out.push_str(");\n")
+        out.push_str(if ix.pred.len() > 0 { ") WHERE ${ix.pred};\n" } else { ");\n" })
     }
 }
 
@@ -498,11 +498,11 @@ pub fn import_pg_dump_sql_file(db: Database, mut sess: SessionState, sql_path: s
 /// the indexes: versions before the fix of the cached point update could let such rows in.
 pub fn find_duplicate_keys(db: Database, mut sess: SessionState) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let out: Vec<str> = []
-    // Table, constraint and columns of everything that has to be unique.
-    let keys: Vec<(str, str, Vec<str>)> = []
+    // Table, constraint, columns and condition of everything that has to be unique.
+    let keys: Vec<(str, str, Vec<str>, str)> = []
     let schemas = db.list_table_schemas()
     for s in schemas {
-        if s.pk_col is .Some(pk) { keys.push((s.name.clone(), "${s.name}_pkey", [s.cols[pk].name.clone()])) }
+        if s.pk_col is .Some(pk) { keys.push((s.name.clone(), "${s.name}_pkey", [s.cols[pk].name.clone()], "")) }
     }
     for ix in db.list_table_indexes() {
         if !ix.unique { continue }
@@ -510,10 +510,10 @@ pub fn find_duplicate_keys(db: Database, mut sess: SessionState) -> Vec<str> nee
             if s.id != ix.table_id { continue }
             let names: Vec<str> = []
             for c in ix.cols { names.push(s.cols[c].name.clone()) }
-            keys.push((s.name.clone(), ix.name.clone(), move names))
+            keys.push((s.name.clone(), ix.name.clone(), move names, ix.pred.clone()))
         }
     }
-    for (table, name, cols) in keys {
+    for (table, name, cols, pred) in keys {
         let q = std.bytes.Bytes.with_capacity(256)
         q.push_str("SELECT ")
         push_ident_list(cols, mut q)
@@ -524,6 +524,7 @@ pub fn find_duplicate_keys(db: Database, mut sess: SessionState) -> Vec<str> nee
             push_pg_ident(cols[i], mut q)
             q.push_str(" IS NOT NULL")
         }
+        if pred.len() > 0 { q.push_str(" AND ("); q.push_str(pred); q.push_str(")") }
         q.push_str(" GROUP BY ")
         push_ident_list(cols, mut q)
         q.push_str(" HAVING count(*) > 1 ORDER BY ")

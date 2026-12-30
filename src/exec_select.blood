@@ -14,7 +14,7 @@ pub fn RowEnv.from_schema(s: TableSchema, alias: str) -> RowEnv {
     for c in s.cols {
         col_names.push(c.name.clone())
         col_tables.push(alias.clone())
-        col_oids.push(c.ty.oid())
+        col_oids.push(c.wire_oid())
     }
     RowEnv { col_names, col_tables, col_oids }
 }
@@ -1309,7 +1309,12 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
     if name == "now_ms" {
         return .Int((std.perf.now_ns() / 1_000_000).to_i64())
     }
-    .Null
+    let vals: Vec<Value> = Vec.with_capacity(args.len())
+    for a in args { vals.push(eval_expr_env(a, row, env, params)?) }
+    if ext_function(name, vals)? is .Some(v) { return v }
+    // Catalog helpers that psql and drivers call for display only.
+    if name.starts_with("pg_") && !name.starts_with("pg_advisory") && !name.starts_with("pg_try") { return .Null }
+    fail pg_err_owned("42883", "function $name does not exist")
 }
 
 /// Subqueries and functions that read or change more than the row itself.
@@ -1340,6 +1345,8 @@ pub fn expr_needs_db(e: Expr) -> bool {
                 "gen_random_uuid" => hit = true
                 "uuid_generate_v4" => hit = true
                 "random" => hit = true
+                "pg_advisory_xact_lock" => hit = true
+                "pg_try_advisory_xact_lock" => hit = true
                 _ => ()
             }
             _ => ()
@@ -1417,7 +1424,12 @@ priv fn exec_select_corr(
     dry: bool,
 ) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let mark = sess.ctes.len()
+    let fresh = sess.fresh
+    // Without a transaction block the locks would end with the statement.
+    if sel.for_update && !dry && sess.tx.active { lock_rows(db, mut sess, sel, params, outer_env, outer_row)? }
+    sess.fresh = false
     let r = try select_in_scope(db, mut sess, sel, params, outer_env, outer_row, dry)
+    sess.fresh = fresh
     sess.ctes.truncate(mark)
     r?
 }
@@ -1472,8 +1484,17 @@ priv fn select_in_scope(
     let env = RowEnv.empty()
     let lenient = false
     let srcs: Vec<Source> = []
-    if sel.from is .Some(f) { srcs.push(open_source(db, mut sess, f, names, star, mut env, mut lenient, params, outer_env, outer_row, dry)?) }
-    for j in sel.joins { srcs.push(open_source(db, mut sess, j.right, names, star, mut env, mut lenient, params, outer_env, outer_row, dry)?) }
+    let joins: Vec<JoinClause> = []
+    let laterals: u64 = 0
+    for i in 0..sel.joins.len() { if sel.joins[i].right is .Lateral { .. } { laterals = i + 1 } }
+    for i in laterals..sel.joins.len() { joins.push(sel.joins[i].clone()) }
+    if laterals > 0 {
+        // Everything up to the last LATERAL item becomes one FROM item with finished rows.
+        let (lenv, lrows) = lateral_rows(db, mut sess, sel, laterals, params, outer_env, outer_row, dry)?
+        env.append(lenv)
+        srcs.push(Source { schema: TableSchema { id: 0, name: "", cols: [] }, base: 0, len: lenv.col_names.len(), total: lrows.len(), rows: lrows })
+    } else if sel.from is .Some(f) { srcs.push(open_source(db, mut sess, f, names, star, mut env, mut lenient, params, outer_env, outer_row, dry)?) }
+    for j in joins { srcs.push(open_source(db, mut sess, j.right, names, star, mut env, mut lenient, params, outer_env, outer_row, dry)?) }
     if srcs.len() > 60 { fail pg_err("54000", "too many tables in one query") }
     let width = env.col_names.len()
     let scope = Scope { env, lenient, outer_env: outer_env.clone(), outer_row: outer_row.to_vec(), params: params.to_vec() }
@@ -1496,11 +1517,7 @@ priv fn select_in_scope(
                 }
                 let e = scope.prepare(db, mut sess, expr, dry)?
                 if oid == 0 { oid = expr_type(e, scope.env.col_oids) }
-                let name = alias.clone() ?? match expr {
-                    .Col { table: _, name } => name.clone()
-                    .Call { name, args: _, distinct: _, star_arg: _ } => name.clone()
-                    _ => "?column?"
-                }
+                let name = alias.clone() ?? column_label(expr)
                 items.push(OutItem { expr: e, name, oid })
             }
         }
@@ -1633,7 +1650,7 @@ priv fn select_in_scope(
                 if slots_only { last.limit = want } else { last.order = [] }
             }
             let done = false
-            let c = join_sources(db, mut srcs, sel.joins, scope, mut pool, mut need, width, last, mut done, my_tx, snap_ts)?
+            let c = join_sources(db, mut srcs, joins, scope, mut pool, mut need, width, last, mut done, my_tx, snap_ts)?
             if done && is_agg && last.agg is .Some(_) { rows = c.groups.finish(agg, width)?; grouped_early = true }
             else { rows = c.rows; sorted = done && last.order.len() > 0; projected = done && project.len() > 0 }
         }
@@ -1756,6 +1773,21 @@ priv fn select_in_scope(
     QueryResult { cols, rows: out, tag: "SELECT $n", copy_out: std.bytes.Bytes.new() }
 }
 
+/// Name PostgreSQL gives a result column without an alias.
+pub fn column_label(e: Expr) -> str {
+    match e {
+        .Col { table: _, name } => name.clone()
+        .Cast { expr, ty: _ } => column_label(expr.view())
+        .Call { name, args, distinct: _, star_arg: _ } => {
+            if (name == "__typmod__" || name == "__array__") && args.len() > 0 { column_label(args[0]) }
+            else if name == "array_lit" { "array" } else if name.starts_with("__") { "?column?" } else { name.clone() }
+        }
+        .Exists { .. } => "exists"
+        .Case { .. } => "case"
+        _ => "?column?"
+    }
+}
+
 /// The result column an ORDER BY / GROUP BY entry names by number or by name.
 priv fn output_position(e: Expr, items: Vec<OutItem>) -> Option<u64> fails { PgError } {
     match e {
@@ -1794,20 +1826,21 @@ pub fn param_types(db: Database, mut sess: SessionState, stmt: Stmt) -> Vec<u32>
 }
 
 priv fn stmt_params(db: Database, mut sess: SessionState, stmt: Stmt, mut types: Vec<u32>) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let alias: str = ""
     let name: str = match stmt {
         .Select(s) => { select_params(db, mut sess, s, RowEnv.empty(), mut types)?; return }
         .Values(rows) => { for r in rows { for e in r { expr_params(db, mut sess, e, RowEnv.empty(), mut types)? } }; return }
         .Explain { analyze: _, inner } => { stmt_params(db, mut sess, inner.view(), mut types)?; return }
         .Insert { table, .. } => table.clone()
         .InsertSelect { table, .. } => table.clone()
-        .Update { table, .. } => table.clone()
-        .Delete { table, .. } => table.clone()
+        .Update { table, alias: a, .. } => { alias = a.clone(); table.clone() }
+        .Delete { table, alias: a, .. } => { alias = a.clone(); table.clone() }
         _ => return
     }
     let .Some(t) = db.get_table(name) else { fail pg_err_owned("42P01", "relation \"$name\" does not exist") }
     let schema = t.schema_copy()
     Table.release(move t)
-    let env = RowEnv.from_schema(schema, schema.name)
+    let env = RowEnv.from_schema(schema, if alias.len() > 0 { alias } else { schema.name })
     match stmt {
         .Insert { table: _, cols, values, on_conflict, returning } => {
             for r in values {
@@ -1832,12 +1865,12 @@ priv fn stmt_params(db: Database, mut sess: SessionState, stmt: Stmt, mut types:
             select_params(db, mut sess, query.view(), RowEnv.empty(), mut types)?
             items_params(db, mut sess, returning, env, mut types)?
         }
-        .Update { table: _, sets, where_expr, returning } => {
+        .Update { table: _, alias: _, sets, where_expr, returning } => {
             for (c, e) in sets { target_param(db, mut sess, e, schema.find_col(c), env, mut types)? }
             if where_expr is .Some(e) { expr_params(db, mut sess, e, env, mut types)? }
             items_params(db, mut sess, returning, env, mut types)?
         }
-        .Delete { table: _, where_expr, returning } => {
+        .Delete { table: _, alias: _, where_expr, returning } => {
             if where_expr is .Some(e) { expr_params(db, mut sess, e, env, mut types)? }
             items_params(db, mut sess, returning, env, mut types)?
         }
@@ -1881,6 +1914,14 @@ priv fn select_params_in_scope(db: Database, mut sess: SessionState, s: SelectSt
     let outer_row: Vec<Value> = Vec.filled(outer.col_names.len(), .Null)
     for r in refs {
         if r is .Subquery { query, alias: _ } { select_params(db, mut sess, query.view(), outer, mut types)? }
+        if r is .Lateral { query, alias } {
+            let seen = env.clone()
+            seen.append(outer)
+            select_params(db, mut sess, query.view(), seen, mut types)?
+            let nulls: Vec<Value> = Vec.filled(seen.col_names.len(), .Null)
+            env.append(RowEnv.of_result(exec_select_corr(db, mut sess, query.view(), none, seen, nulls.view_of(), true)?.cols, alias))
+            continue
+        }
         if r is .Func { name: _, args, alias: _, col: _ } { for a in args { if a is .Param(p) { note_param(mut types, p, 20) } } }
         let _ = open_source(db, mut sess, r, Set.new(), true, mut env, mut lenient, none, outer, outer_row.view_of(), true)?
     }
@@ -1944,8 +1985,8 @@ pub struct Scope {
     pub params: Vec<Value> = []
 }
 
-pub fn Scope.of_table(schema: TableSchema, params: [Value]) -> Scope {
-    Scope { env: RowEnv.from_schema(schema, schema.name), outer_env: RowEnv.empty(), params: params.to_vec() }
+pub fn Scope.of_table(schema: TableSchema, alias: str, params: [Value]) -> Scope {
+    Scope { env: RowEnv.from_schema(schema, alias), outer_env: RowEnv.empty(), params: params.to_vec() }
 }
 
 /// Resolve names, compute constants and run independent subqueries.
@@ -1981,7 +2022,7 @@ priv fn Scope.count_arg(s: Scope, db: Database, mut sess: SessionState, e: Optio
 /// Resolve names; with `values` also parameters.
 priv fn Scope.bind_names(s: Scope, e: Expr, values: bool) -> Expr fails { PgError } {
     let none: [Value] = []
-    map_expr(e) { n =>
+    let named = map_expr(e) { n =>
         match n {
             .Col { table, name } => {
                 if s.env.resolve(table, name) is .Some(i) { return .Some(.Slot(i)) }
@@ -1999,9 +2040,34 @@ priv fn Scope.bind_names(s: Scope, e: Expr, values: bool) -> Expr fails { PgErro
             _ => .None
         }
     }?
+    typed_operators(named, s.env.col_oids)
 }
 
-priv fn Scope.bind(s: Scope, e: Expr) -> Expr fails { PgError } {
+/// `||` joins texts or arrays, `@>` compares arrays or JSON: the types of the operands decide.
+priv fn typed_operators(e: Expr, oids: Vec<u32>) -> Expr {
+    let refused: Expr = .Call { name: "__json_operator__", args: [], distinct: false, star_arg: false }
+    map_up(e) { n =>
+        match n {
+            .Bin { op: .Concat, left, right } => {
+                let tl = expr_type(left.view(), oids)
+                let tr = expr_type(right.view(), oids)
+                if tl == 3802 || tr == 3802 { return Option<Expr>.Some(refused.clone()) }
+                let al = array_elem_oid(tl) != 0
+                let ar = array_elem_oid(tr) != 0
+                if !al && !ar { return .None }
+                // An untyped literal beside an array is an array, as in PostgreSQL.
+                let mode: i64 = if al && !ar && !(right.view() is .Lit(_)) { 1 } else if ar && !al && !(left.view() is .Lit(_)) { 2 } else { 0 }
+                .Some(.Call { name: "__array_cat__", args: [left.view().to_owned(), right.view().to_owned(), .Lit(.Int(mode))], distinct: false, star_arg: false })
+            }
+            .Call { name, args, distinct: _, star_arg: _ } if name == "__contains__" && args.len() == 2 => {
+                if expr_type(args[0], oids) == 3802 || expr_type(args[1], oids) == 3802 { .Some(refused.clone()) } else { .None }
+            }
+            _ => .None
+        }
+    }
+}
+
+pub fn Scope.bind(s: Scope, e: Expr) -> Expr fails { PgError } {
     let none: [Value] = []
     let named = s.bind_names(e, true)?
     let folded = map_expr(named) { n =>
@@ -2063,6 +2129,7 @@ priv fn Scope.typed(s: Scope, slot: u64, e: Expr) -> Expr {
         1114 => .Timestamp
         1184 => .Timestamptz
         1700 => .Numeric
+        3802 => { if e is .Lit(.Text(x)) && (try json_canon(x)).ok() is .Some(c) { return .Lit(.Text(c)) }; return e.clone() }
         _ => return e.clone()
     }
     if e is .Lit(v) && (try coerce_value(v, ty)).ok() is .Some(t) { .Lit(t) } else { e.clone() }
@@ -2079,7 +2146,7 @@ priv fn is_const(e: Expr) -> bool {
     walk_expr(e) { n =>
         match n {
             .Lit(_) | .Bin { .. } | .Unary { .. } | .Cast { .. } | .IsNull { .. } | .Between { .. } => ()
-            .Call { name, args: _, distinct: _, star_arg: _ } => { if name != "__typmod__" { ok = false } }
+            .Call { name, args: _, distinct: _, star_arg: _ } => { if name != "__typmod__" && name != "__array__" { ok = false } }
             _ => ok = false
         }
     }
@@ -2124,7 +2191,16 @@ pub fn expr_type(e: Expr, oids: Vec<u32>) -> u32 {
                 "every" => 16
                 "string_agg" => 25
                 "array_agg" => 1009
-                "__typmod__" => first
+                "__typmod__" => if args.len() == 4 && args[1] is .Lit(.Int(sem)) && sem == SEM_JSON.to_i64() { if args[2] is .Lit(.Int(1)) { 3802 } else { 114 } } else { first }
+                "__array__" => if args.len() == 2 && args[1] is .Lit(.Int(o)) { o.to_u32() } else { 1009 }
+                "array_lit" => array_oid(first)
+                "__array_cat__" => { let r = if args.len() > 1 { expr_type(args[1], oids) } else { 0 }; if array_elem_oid(first) != 0 { first } else { r } }
+                "__json_get__" => first
+                "__json_text__" | "jsonb_typeof" | "json_typeof" => 25
+                "__contains__" | "pg_try_advisory_xact_lock" => 16
+                "hashtext" => 23
+                "hashtextextended" => 20
+                "pg_advisory_xact_lock" => 2278
                 "coalesce" => { for a in args { let t = expr_type(a, oids); if t != 0 { return t } }; 0 }
                 "nullif" => first
                 "greatest" => first
@@ -2157,6 +2233,89 @@ priv fn has_agg_call(e: Expr) -> bool {
     hit
 }
 
+/// Rows of the FROM items up to and including the join number `upto`, the last LATERAL one. LATERAL
+/// subqueries run once for every row found so far.
+priv fn lateral_rows(
+    db: Database,
+    mut sess: SessionState,
+    sel: SelectStmt,
+    upto: u64,
+    params: [Value],
+    outer_env: RowEnv,
+    outer_row: [Value],
+    dry: bool,
+) -> (RowEnv, Vec<Vec<Value>>) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let first: u64 = 0
+    while !(sel.joins[first].right is .Lateral { .. }) { first += 1 }
+    let plain = SelectStmt { items: [.Star], from: sel.from.clone() }
+    let env = RowEnv.empty()
+    let lenient = false
+    if sel.from is .Some(f) { let _ = open_source(db, mut sess, f, Set.new(), true, mut env, mut lenient, params, outer_env, outer_row, true)? }
+    let early = true
+    for i in 0..sel.joins.len() {
+        match sel.joins[i].kind { .Right | .Full => early = false, _ => () }
+        if i < first {
+            plain.joins.push(sel.joins[i].clone())
+            let _ = open_source(db, mut sess, sel.joins[i].right, Set.new(), true, mut env, mut lenient, params, outer_env, outer_row, true)?
+        }
+    }
+    // Conditions on these items alone spare the subquery most of its runs. They are checked again later.
+    if early && sel.where_expr is .Some(we) {
+        let conj: Vec<Expr> = []
+        split_and(we, mut conj)
+        for c in conj {
+            if expr_needs_db(c) || expr_side(c, env, outer_env) == 9 || !only_columns_of(c, env) { continue }
+            plain.where_expr = .Some(if plain.where_expr is .Some(w) { .Bin { op: .And, left: Box.new(w.clone()), right: Box.new(c.clone()) } } else { c.clone() })
+        }
+    }
+    let rows: Vec<Vec<Value>> = if dry { [] } else { exec_select_corr(db, mut sess, plain, params, outer_env, outer_row, false)?.rows }
+    for i in first..upto {
+        let join = sel.joins[i]
+        let left = match join.kind { .Left => true, .Inner | .Cross => false, _ => fail pg_err("0A000", "RIGHT and FULL JOIN with LATERAL are not supported by bloodpg") }
+        let (query, alias, each): (SelectStmt, str, bool) = match join.right {
+            .Lateral { query, alias } => (query.view().to_owned(), alias.clone(), true)
+            _ => (SelectStmt { items: [.Star], from: .Some(join.right.clone()) }, "", false)
+        }
+        let seen = env.clone()
+        seen.append(outer_env)
+        let blank: Vec<Value> = Vec.filled(seen.col_names.len(), .Null)
+        let mine = RowEnv.empty()
+        if each { mine = RowEnv.of_result(exec_select_corr(db, mut sess, query, params, seen, blank.view_of(), true)?.cols, alias) }
+        else { let _ = open_source(db, mut sess, join.right, Set.new(), true, mut mine, mut lenient, params, outer_env, outer_row, true)? }
+        env.append(mine)
+        let fixed: Vec<Vec<Value>> = if each || dry { [] } else { exec_select_corr(db, mut sess, query, params, outer_env, outer_row, false)?.rows }
+        let out: Vec<Vec<Value>> = []
+        for l in rows {
+            let matched = false
+            let ours: Vec<Vec<Value>> = if each {
+                let at = l.clone()
+                for v in outer_row { at.push(v.clone()) }
+                exec_select_corr(db, mut sess, query, params, seen, at.view_of(), false)?.rows
+            } else { fixed.clone() }
+            for r in ours {
+                let row = l.clone()
+                for v in r { row.push(v.clone()) }
+                if join.on is .Some(on) && !(eval_expr_corr(db, mut sess, on, row.view_of(), env, outer_env, outer_row, params)?.as_bool() ?? false) { continue }
+                matched = true
+                out.push(move row)
+            }
+            if left && !matched {
+                let row = l.clone()
+                for _ in mine.col_names { row.push(.Null) }
+                out.push(move row)
+            }
+        }
+        rows = out
+    }
+    (env, rows)
+}
+
+priv fn only_columns_of(e: Expr, env: RowEnv) -> bool {
+    let ok = true
+    walk_expr(e) { x => if x is .Col { table, name } && env.resolve(table, name) is .None { ok = false } }
+    ok
+}
+
 priv fn open_source(
     db: Database,
     mut sess: SessionState,
@@ -2182,7 +2341,7 @@ priv fn open_source(
                 if !all_cols && !names.contains(to_ascii_lower(schema.cols[i].name)) { continue }
                 env.col_names.push(schema.cols[i].name.clone())
                 env.col_tables.push(alias.clone() ?? name.clone())
-                env.col_oids.push(schema.cols[i].ty.oid())
+                env.col_oids.push(schema.cols[i].wire_oid())
                 cols.push(i)
             }
             return Source { table: name.clone(), schema, len: cols.len(), cols, base, total }
@@ -2230,6 +2389,7 @@ priv fn load_table_ref(
             let res = exec_select_corr(db, mut sess, query.view(), params, outer_env, outer_row, dry)?
             (RowEnv.of_result(res.cols, alias), res.rows)
         }
+        .Lateral { .. } => fail pg_err("42601", "LATERAL needs a FROM item before it")
         .Name { name, alias } => {
             let eff_alias = alias.clone() ?? name.clone()
             let i = sess.ctes.len()
@@ -3757,7 +3917,7 @@ priv fn eval_pg_get_indexdef(db: Database, idx_oid: u32) -> Value {
                 col_name = std.text.join(idx.col_names(t.schema_copy()), ", ")
                 Table.release(move t)
             }
-            return .Text("CREATE ${uniq}INDEX ${idx.name} ON public.${idx.table_name} USING ${am} (${col_name})")
+            return .Text("CREATE ${uniq}INDEX ${idx.name} ON public.${idx.table_name} USING ${am} (${col_name})${if idx.pred.len() > 0 { " WHERE (${idx.pred})" } else { "" }}")
         }
     }
     .Null
@@ -3770,7 +3930,7 @@ priv fn eval_pg_get_constraintdef(db: Database, con_oid: u32) -> Value {
         }
     }
     for idx in db.list_table_indexes() {
-        if idx.unique && (400000 + idx.id) == con_oid {
+        if idx.unique && idx.pred.len() == 0 && (400000 + idx.id) == con_oid {
             let col_name = "?"
             if db.get_table_by_id(idx.table_id) is .Some(t) {
                 col_name = std.text.join(idx.col_names(t.schema_copy()), ", ")
@@ -3847,6 +4007,20 @@ priv fn eval_expr_corr(
                 let gval = eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?.to_owned_str()
                 sess.set_guc(gname, gval)
                 return .Text(gval)
+            }
+            if name == "pg_advisory_xact_lock" || name == "pg_try_advisory_xact_lock" {
+                if args.len() == 0 || args.len() > 2 { fail pg_err_owned("42883", "function $name with ${args.len()} arguments does not exist") }
+                let keys: Vec<i64> = []
+                for a in args {
+                    let v = eval_expr_corr(db, mut sess, a, row, env, outer_env, outer_row, params)?
+                    if v is .Null { return .Null }
+                    let .Some(n) = v.as_i64() else { fail pg_err("22P02", "advisory lock keys must be integers") }
+                    keys.push(n)
+                }
+                let key = if keys.len() == 2 { (keys[0] << 32) | (keys[1] & 0xFFFF_FFFF) } else { keys[0] }
+                let wait = name == "pg_advisory_xact_lock"
+                let got = advisory_lock(db, mut sess, keys.len() == 2, key, wait)?
+                return if wait { .Text("") } else { .Bool(got) }
             }
             if name == "gen_random_uuid" || name == "uuid_generate_v4" {
                 let r = db.random_bytes()
@@ -4214,7 +4388,7 @@ priv fn load_virtual_table(db: Database, sess: SessionState, name: str, alias: s
             }
         }
         for idx in indexes {
-            if idx.unique {
+            if idx.unique && idx.pred.len() == 0 {
                 rows.push([.Text(db.db_name.clone()), .Text("public"), .Text(idx.name.clone()), .Text(db.db_name.clone()), .Text("public"), .Text(idx.table_name.clone()), .Text("UNIQUE"), .Text("NO"), .Text("NO")])
             }
         }
@@ -4232,7 +4406,7 @@ priv fn load_virtual_table(db: Database, sess: SessionState, name: str, alias: s
             }
         }
         for idx in indexes {
-            if idx.unique {
+            if idx.unique && idx.pred.len() == 0 {
                 let cn = "?"
                 for s in schemas { if s.id == idx.table_id { cn = std.text.join(idx.col_names(s), ", ") } }
                 rows.push([.Text(db.db_name.clone()), .Text("public"), .Text(idx.name.clone()), .Text(db.db_name.clone()), .Text("public"), .Text(idx.table_name.clone()), .Text(cn), .Int(1)])
@@ -4372,7 +4546,7 @@ priv fn load_virtual_table(db: Database, sess: SessionState, name: str, alias: s
             }
         }
         for idx in indexes {
-            if idx.unique {
+            if idx.unique && idx.pred.len() == 0 {
                 rows.push([
                     .Int((400000 + idx.id).to_i64()), .Text(idx.name.clone()), .Int(2200), .Text("u"), .Bool(false),
                     .Bool(false), .Bool(true), .Int(idx.table_id.to_i64()), .Int(0), .Int((100000 + idx.id).to_i64()),
@@ -4522,7 +4696,7 @@ priv fn load_virtual_table(db: Database, sess: SessionState, name: str, alias: s
             let am = if idx.kind is .BTree { "btree" } else { "hash" }
             let cn = "?"
             for s in schemas { if s.id == idx.table_id { cn = std.text.join(idx.col_names(s), ", ") } }
-            rows.push([.Text("public"), .Text(idx.table_name.clone()), .Text(idx.name.clone()), .Null, .Text("CREATE ${uniq}INDEX ${idx.name} ON public.${idx.table_name} USING ${am} (${cn})")])
+            rows.push([.Text("public"), .Text(idx.table_name.clone()), .Text(idx.name.clone()), .Null, .Text("CREATE ${uniq}INDEX ${idx.name} ON public.${idx.table_name} USING ${am} (${cn})${if idx.pred.len() > 0 { " WHERE (${idx.pred})" } else { "" }}")])
         }
         return (env, rows)
     }

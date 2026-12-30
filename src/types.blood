@@ -943,6 +943,7 @@ pub fn apply_typmod(v: Value, sem: u8, a: i64, b: i64, explicit_cast: bool) -> V
                 if nd != 32 { fail pg_err_owned("22P02", "invalid input syntax for type uuid: \"$s\"") }
                 return .Text(hex.to_str() ?? "")
             }
+            if sem == SEM_JSON && a == 1 { return .Text(json_canon(s)?) }
             if sem == SEM_JSON {
                 let r = try std.json.format_pretty(s)
                 if r.is_err() { fail pg_err("22P02", "invalid input syntax for type json") }
@@ -1057,6 +1058,8 @@ pub fn ColDef.set_decl(mut c: ColDef, decl: str) {
     else if decl == "json" || decl == "jsonb" { c.sem = SEM_JSON }
     else if decl.starts_with("timestamp(") { c.sem = SEM_TSPREC }
     if has { c.mod_a = a; c.mod_b = b }
+    // jsonb is stored in its canonical form, json as written.
+    if decl == "jsonb" { c.mod_a = 1 }
 }
 
 pub fn ColDef.type_text(c: ColDef) -> str {
@@ -1071,6 +1074,16 @@ pub fn ColDef.catalog_oid(c: ColDef) -> u32 {
     else if c.decl == "json" { 114 }
     else if c.decl == "jsonb" { 3802 }
     else { c.ty.oid() }
+}
+
+/// Type a client is told for this column: arrays and JSON as such, the rest by storage type.
+pub fn ColDef.wire_oid(c: ColDef) -> u32 {
+    if c.decl.ends_with("[]") {
+        let base = c.decl[0..c.decl.len() - 2].clone()
+        if base.starts_with("character varying") { return 1015 }
+        return match base { "text" => 1009, "integer" => 1007, "bigint" => 1016, "smallint" => 1005, "boolean" => 1000, _ => 25 }
+    }
+    if c.decl == "jsonb" { 3802 } else if c.decl == "json" { 114 } else { c.ty.oid() }
 }
 
 pub fn ColDef.typmod(c: ColDef) -> i64 {
@@ -1138,6 +1151,8 @@ pub struct IndexSchema {
     pub kind: IndexKind
     /// PRIMARY KEY that the per-shard key hash cannot hold (several columns or a type other than integer/text).
     pub primary: bool = false
+    /// WHERE condition of a partial index. The index holds all rows; only uniqueness is limited to those that meet it.
+    pub pred: str = ""
 }
 
 pub fn IndexSchema.col_names(ix: IndexSchema, s: TableSchema) -> Vec<str> {

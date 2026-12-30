@@ -423,6 +423,7 @@ priv fn make_cast(move e: Expr, t: SqlType) -> Expr {
     let c = ColDef { name: "", ty: t.ty }
     c.set_decl(t.decl)
     let base: Expr = .Cast { expr: Box.new(move e), ty: t.ty }
+    if array_elem_oid(c.wire_oid()) != 0 { return .Call { name: "__array__", args: [move base, .Lit(.Int(c.wire_oid().to_i64()))], distinct: false, star_arg: false } }
     if c.sem == SEM_NONE { return base }
     .Call { name: "__typmod__", args: [move base, .Lit(.Int(c.sem.to_i64())), .Lit(.Int(c.mod_a)), .Lit(.Int(c.mod_b))], distinct: false, star_arg: false }
 }
@@ -667,6 +668,7 @@ priv fn Parser.parse_create_index(mut p: Parser, src: [u8], unique: bool) -> Stm
     let table = p.parse_table_name(src)?
     let kind: IndexKind = .BTree
     let odd: str = ""
+    let pred: str = ""
     if p.eat_kw(src, "USING") {
         let kname = p.parse_ident_lower(src)?
         if kname == "hash" { kind = .Hash }
@@ -689,7 +691,12 @@ priv fn Parser.parse_create_index(mut p: Parser, src: [u8], unique: bool) -> Stm
     if odd.len() == 0 {
         p.expect(.RParen)?
         while !p.at(.Semi) && !p.at(.Eof) {
-            if p.at_kw(src, "WHERE") { odd = "partial index" }
+            if p.eat_kw(src, "WHERE") {
+                let from = p.pos
+                let _ = p.parse_expr(src)?
+                pred = p.text_between(src, from, p.pos)
+                break
+            }
             if p.at_kw(src, "NULLS") && ascii_eq_ci(p.tok_text(src, p.tokens[p.pos + 1])?, "not") { odd = "NULLS NOT DISTINCT index" }
             p.pos += 1
         }
@@ -701,7 +708,7 @@ priv fn Parser.parse_create_index(mut p: Parser, src: [u8], unique: bool) -> Stm
         return .Unsupported { what: "unique $odd \"$name\"" }
     }
     if name.len() == 0 { name = "${table}_${std.text.join(cols, "_")}_idx" }
-    .CreateIndex { name, if_not_exists: ine, unique, table, cols, kind }
+    .CreateIndex { name, if_not_exists: ine, unique, table, cols, kind, pred }
 }
 
 priv fn Parser.parse_drop(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
@@ -754,7 +761,25 @@ priv fn Parser.parse_alter(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
     if p.eat_kw(src, "ALTER") {
         let _ = p.eat_kw(src, "COLUMN")
         let col_name = p.parse_ident_lower(src)?
-        if p.eat_kw(src, "SET") {
+        let typed = p.eat_kw(src, "TYPE")
+        if typed || p.eat_kw(src, "SET") {
+            if typed || p.eat_kw(src, "DATA") {
+                if !typed { p.expect_kw(src, "TYPE")? }
+                let st = p.parse_type_name(src)?
+                if p.eat_kw(src, "COLLATE") { let _ = p.parse_table_name(src)? }
+                if p.eat_kw(src, "USING") {
+                    let e = p.parse_expr(src)?
+                    let only_cast = true
+                    walk_expr(e) { x => match x {
+                        .Cast { .. } | .Lit(_) => ()
+                        .Col { table: _, name } => { if name != col_name { only_cast = false } }
+                        .Call { name, args: _, distinct: _, star_arg: _ } => { if name != "__typmod__" && name != "__array__" { only_cast = false } }
+                        _ => only_cast = false
+                    } }
+                    if !only_cast { fail pg_err("0A000", "ALTER COLUMN ... TYPE ... USING is supported by bloodpg only as a cast of the column") }
+                }
+                return .AlterColumnMeta { table, col_name, action: .SetType { ty: st.ty, decl: st.decl } }
+            }
             if p.eat_kw(src, "DEFAULT") {
                 let from = p.pos
                 let e = p.parse_expr(src)?
@@ -786,8 +811,6 @@ priv fn Parser.parse_alter(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
             p.expect_kw(src, "GENERATED")?
             p.skip_stmt()
             return .AlterColumnMeta { table, col_name, action: .SetSerial }
-        } else if p.at_kw(src, "TYPE") {
-            fail pg_err("0A000", "ALTER COLUMN ... TYPE is not supported by bloodpg")
         }
         p.skip_stmt()
         return .Ignored { tag: "ALTER TABLE", what: "column storage option" }
@@ -802,7 +825,10 @@ priv fn Parser.parse_alter(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
         if p.at_kw(src, "PRIMARY") || p.at_kw(src, "UNIQUE") {
             let primary = p.eat_kw(src, "PRIMARY")
             if primary { p.expect_kw(src, "KEY")? } else { p.pos += 1 }
-            if p.at_kw(src, "USING") { fail pg_err("0A000", "ADD CONSTRAINT ... USING INDEX is not supported by bloodpg") }
+            if p.eat_kw(src, "USING") {
+                p.expect_kw(src, "INDEX")?
+                return .AlterAddKey { table, key: KeyDef { name: cname, cols: [], primary, index: p.parse_ident_lower(src)? } }
+            }
             return .AlterAddKey { table, key: KeyDef { name: cname, cols: p.parse_key_cols(src)?, primary } }
         }
         if p.at_kw(src, "FOREIGN") || p.at_kw(src, "CHECK") || p.at_kw(src, "EXCLUDE") {
@@ -1006,61 +1032,52 @@ priv fn Parser.parse_assignments(mut p: Parser, src: [u8]) -> Vec<(str, Expr)> f
 priv fn Parser.parse_update(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
     let _ = p.eat_kw(src, "ONLY")
     let table = p.parse_table_name(src)?
-    // Optional alias
+    let alias = table.clone()
     if !p.at_kw(src, "SET") && (p.at(.Ident) || p.at(.QuotedIdent)) {
         let _ = p.eat_kw(src, "AS")
-        let _ = p.parse_ident_lower(src)?
+        alias = p.parse_ident_lower(src)?
     }
     p.expect_kw(src, "SET")?
     let sets = p.parse_assignments(src)?
+    let (from, joins) = p.parse_from(src)?
     let where_expr: Option<Expr> = if p.eat_kw(src, "WHERE") { .Some(p.parse_expr(src)?) } else { .None }
+    if from is .Some(f) {
+        // UPDATE t SET a = f(o) FROM o WHERE c  is  UPDATE t SET a = (SELECT f(o) FROM o WHERE c LIMIT 1) WHERE EXISTS (SELECT FROM o WHERE c).
+        let refs: Vec<TableRef> = [f.clone()]
+        for j in joins { refs.push(j.right.clone()) }
+        for r in refs { if r is .Name { name, alias: a } && ascii_eq_ci(a.clone() ?? name, alias) { fail pg_err_owned("42712", "table name \"$alias\" specified more than once") } }
+        let one = SelectStmt { from: from.clone(), joins: joins.clone(), where_expr: where_expr.clone(), limit: .Some(.Lit(.Int(1))) }
+        for i in 0..sets.len() {
+            if sets[i].1 is .Default || sets[i].1 is .Lit(_) { continue }
+            let q = one.clone()
+            q.items = [.Expr { expr: sets[i].1.clone(), alias: .None }]
+            sets[i].1 = .ScalarSubquery(Box.new(move q))
+        }
+        one.items = [.Expr { expr: .Lit(.Int(1)), alias: .None }]
+        one.limit = .None
+        where_expr = .Some(.Exists { query: Box.new(move one), negated: false })
+    }
     let returning: Vec<SelectItem> = if p.eat_kw(src, "RETURNING") { p.parse_select_items(src)? } else { [] }
-    .Update { table, sets, where_expr, returning }
+    .Update { table, alias, sets, where_expr, returning }
 }
 
 priv fn Parser.parse_delete(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
     p.expect_kw(src, "FROM")?
     let _ = p.eat_kw(src, "ONLY")
     let table = p.parse_table_name(src)?
+    let alias = table.clone()
+    if p.at_kw(src, "USING") { fail pg_err("0A000", "DELETE ... USING is not supported by bloodpg") }
     if !p.at_kw(src, "WHERE") && !p.at_kw(src, "RETURNING") && !p.at(.Semi) && !p.at(.Eof) && (p.at(.Ident) || p.at(.QuotedIdent)) {
         let _ = p.eat_kw(src, "AS")
-        let _ = p.parse_ident_lower(src)?
+        alias = p.parse_ident_lower(src)?
     }
     let where_expr: Option<Expr> = if p.eat_kw(src, "WHERE") { .Some(p.parse_expr(src)?) } else { .None }
     let returning: Vec<SelectItem> = if p.eat_kw(src, "RETURNING") { p.parse_select_items(src)? } else { [] }
-    .Delete { table, where_expr, returning }
+    .Delete { table, alias, where_expr, returning }
 }
 
-priv fn Parser.parse_select(mut p: Parser, src: [u8]) -> SelectStmt fails { PgError } {
-    let ctes: Vec<CteItem> = []
-    if p.eat_kw(src, "WITH") {
-        loop {
-            let cname = p.parse_ident_lower(src)?
-            p.expect_kw(src, "AS")?
-            p.expect(.LParen)?
-            let q = p.parse_select(src)?
-            p.expect(.RParen)?
-            ctes.push(CteItem { name: cname, query: move q })
-            if !p.at(.Comma) { break }
-            p.pos += 1
-        }
-    }
-    p.expect_kw(src, "SELECT")?
-    let distinct = p.eat_kw(src, "DISTINCT")
-    let distinct_on: Vec<Expr> = []
-    if distinct && p.eat_kw(src, "ON") {
-        p.expect(.LParen)?
-        if !p.at(.RParen) {
-            loop {
-                distinct_on.push(p.parse_expr(src)?)
-                if !p.at(.Comma) { break }
-                p.pos += 1
-            }
-        }
-        p.expect(.RParen)?
-    }
-    let _ = p.eat_kw(src, "ALL")
-    let items = p.parse_select_items(src)?
+/// FROM with all its joins; nothing without the keyword.
+priv fn Parser.parse_from(mut p: Parser, src: [u8]) -> (Option<TableRef>, Vec<JoinClause>) fails { PgError } {
     let from: Option<TableRef> = .None
     let joins: Vec<JoinClause> = []
     if p.eat_kw(src, "FROM") {
@@ -1107,6 +1124,40 @@ priv fn Parser.parse_select(mut p: Parser, src: [u8]) -> SelectStmt fails { PgEr
             joins.push(JoinClause { kind, right, on })
         }
     }
+    (from, joins)
+}
+
+priv fn Parser.parse_select(mut p: Parser, src: [u8]) -> SelectStmt fails { PgError } {
+    let ctes: Vec<CteItem> = []
+    if p.eat_kw(src, "WITH") {
+        loop {
+            let cname = p.parse_ident_lower(src)?
+            p.expect_kw(src, "AS")?
+            p.expect(.LParen)?
+            let q = p.parse_select(src)?
+            p.expect(.RParen)?
+            ctes.push(CteItem { name: cname, query: move q })
+            if !p.at(.Comma) { break }
+            p.pos += 1
+        }
+    }
+    p.expect_kw(src, "SELECT")?
+    let distinct = p.eat_kw(src, "DISTINCT")
+    let distinct_on: Vec<Expr> = []
+    if distinct && p.eat_kw(src, "ON") {
+        p.expect(.LParen)?
+        if !p.at(.RParen) {
+            loop {
+                distinct_on.push(p.parse_expr(src)?)
+                if !p.at(.Comma) { break }
+                p.pos += 1
+            }
+        }
+        p.expect(.RParen)?
+    }
+    let _ = p.eat_kw(src, "ALL")
+    let items = p.parse_select_items(src)?
+    let (from, joins) = p.parse_from(src)?
     let where_expr: Option<Expr> = if p.eat_kw(src, "WHERE") { .Some(p.parse_expr(src)?) } else { .None }
     let group_by: Vec<Expr> = []
     if p.eat_kw(src, "GROUP") {
@@ -1169,14 +1220,16 @@ priv fn Parser.parse_select(mut p: Parser, src: [u8]) -> SelectStmt fails { PgEr
         let _ = p.eat_kw(src, "ROW") || p.eat_kw(src, "ROWS")
         let _ = p.eat_kw(src, "ONLY")
     }
+    let for_update = false
     if p.eat_kw(src, "FOR") {
         let _ = p.eat_kw(src, "NO")
         let _ = p.eat_kw(src, "KEY")
-        let _ = p.eat_kw(src, "UPDATE") || p.eat_kw(src, "SHARE")
-        let _ = p.eat_kw(src, "NOWAIT")
-        if p.eat_kw(src, "SKIP") { let _ = p.eat_kw(src, "LOCKED") }
+        if !p.eat_kw(src, "UPDATE") { p.expect_kw(src, "SHARE")? }
+        if p.eat_kw(src, "OF") { let _ = p.parse_ident_lower(src)? }
+        if p.at_kw(src, "NOWAIT") || p.at_kw(src, "SKIP") { fail pg_err("0A000", "NOWAIT and SKIP LOCKED are not supported by bloodpg") }
+        for_update = true
     }
-    let s = SelectStmt { ctes, distinct, distinct_on, items, from, joins, where_expr, group_by, having, order_by, limit, offset, union_next, union_all, set_op }
+    let s = SelectStmt { ctes, distinct, distinct_on, items, from, joins, where_expr, group_by, having, order_by, limit, offset, union_next, union_all, set_op, for_update }
     // What follows the last SELECT of a UNION belongs to the whole statement.
     if s.union_next is .Some(u) && s.order_by.len() == 0 && s.limit.is_none() && s.offset.is_none() {
         let last = u.view().to_owned()
@@ -1248,6 +1301,13 @@ priv fn Parser.is_alias_start(p: Parser, src: [u8]) -> bool {
 }
 
 priv fn Parser.parse_table_ref(mut p: Parser, src: [u8]) -> TableRef fails { PgError } {
+    if p.at_kw(src, "LATERAL") && p.tokens[p.pos + 1].kind == .LParen {
+        p.pos += 2
+        let q = p.parse_select(src)?
+        p.expect(.RParen)?
+        let _ = p.eat_kw(src, "AS")
+        return .Lateral { query: Box.new(move q), alias: p.parse_ident_lower(src)? }
+    }
     if p.at(.LParen) {
         p.pos += 1
         let q = p.parse_select(src)?
@@ -1512,6 +1572,19 @@ priv fn Parser.parse_add(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
             p.pos += 1
             let right = p.parse_mul(src)?
             left = .Bin { op: .Concat, left: Box.new(move left), right: Box.new(move right) }
+        } else if p.at(.Arrow) || p.at(.ArrowText) {
+            let name: str = if p.at(.ArrowText) { "__json_text__" } else { "__json_get__" }
+            p.pos += 1
+            let right = p.parse_mul(src)?
+            left = .Call { name, args: [move left, move right], distinct: false, star_arg: false }
+        } else if p.at(.Contains) {
+            p.pos += 1
+            let right = p.parse_mul(src)?
+            left = .Call { name: "__contains__", args: [move left, move right], distinct: false, star_arg: false }
+        } else if p.at(.ContainedBy) {
+            p.pos += 1
+            let right = p.parse_mul(src)?
+            left = .Call { name: "__contains__", args: [move right, move left], distinct: false, star_arg: false }
         } else {
             break
         }
