@@ -2523,6 +2523,66 @@ priv fn merge_set_op(mut dst: Vec<Vec<Value>>, move src: Vec<Vec<Value>>, op: Se
 }
 
 @inline
+priv fn build_dense_group_row(g: DenseI64Group, idx: u64, is_null: bool, sel: SelectStmt) -> Vec<Value> {
+    let row: Vec<Value> = Vec.with_capacity(sel.items.len())
+    let is_count = g.mode is .CountOnly
+    for item in sel.items {
+        if item is .Expr { expr, alias: _ } {
+            if expr is .Col { .. } {
+                row.push(if is_null { .Null } else { .Int(g.offset + idx.to_i64()) })
+            }
+            if expr is .Call { name, args: _, distinct: _, star_arg: _ } {
+                if name == "count" {
+                    row.push(.Int(if is_count { g.counts[idx].to_i64() } else { g.agg_slots[idx].count.to_i64() }))
+                } else if name == "sum" {
+                    let s = g.agg_slots[idx]
+                    row.push(if s.nonnull == 0 { .Null } else { .Int(s.sum) })
+                }
+            }
+        }
+    }
+    row
+}
+
+priv fn emit_dense_group_rows(
+    g: DenseI64Group,
+    sel: SelectStmt,
+    order_by_group: bool,
+    sort_at: u64,
+    desc: bool,
+    active_snaps: u64,
+) -> Vec<Vec<Value>> needs { std.tasks.Tasks } {
+    let n = g.len
+    let rows: Vec<Vec<Value>> = Vec.with_capacity(if n <= 65_536 { n } else { 64 })
+    if n == 0 { return rows }
+    let null_at = n - 1
+    let is_count = g.mode is .CountOnly
+    if order_by_group && desc {
+        let nc = if is_count { g.counts[null_at] } else { g.agg_slots[null_at].count }
+        if nc > 0 { rows.push(build_dense_group_row(g, null_at, true, sel)) }
+        let i = null_at
+        while i > 0 {
+            i -= 1
+            let c = if is_count { g.counts[i] } else { g.agg_slots[i].count }
+            if c == 0 { continue }
+            rows.push(build_dense_group_row(g, i, false, sel))
+        }
+        return rows
+    }
+    for i in 0..null_at {
+        let c = if is_count { g.counts[i] } else { g.agg_slots[i].count }
+        if c == 0 { continue }
+        rows.push(build_dense_group_row(g, i, false, sel))
+    }
+    let nc = if is_count { g.counts[null_at] } else { g.agg_slots[null_at].count }
+    if nc > 0 { rows.push(build_dense_group_row(g, null_at, true, sel)) }
+    if !order_by_group && sel.order_by.len() > 0 {
+        rows = top_rows(move rows, [SortKey { slot: sort_at, desc, nulls_first: desc }], std.u64.MAX, active_snaps)
+    }
+    rows
+}
+
+@inline
 priv fn build_i64_group_row(s: I64GroupSlot, sel: SelectStmt, force_null: bool) -> Vec<Value> {
     let row: Vec<Value> = Vec.with_capacity(sel.items.len())
     for item in sel.items {
@@ -2661,7 +2721,49 @@ priv fn try_exec_fast_group_agg(
         .None => false,
     }
     let ways = thread_count(group_rows * 25, db.tx_mgr.active_snapshots())
-    let n = pieces(ways, false)
+    let n = pieces(ways, true)
+    let order_by_group = sel.order_by.len() == 1 && match sel.order_by[0].expr {
+        .Col { .. } => true
+        .Lit(.Int(1)) => sel.items[0] is .Expr { expr: .Col { .. }, alias: _ }
+        _ => false
+    }
+    let desc = if sel.order_by.len() > 0 { sel.order_by[0].desc } else { false }
+    if use_dense {
+        let (lo, hi) = dense_range ?? (0, 0)
+        let i32_safe = group_rows < 2_000_000_000 && match schema.cols[vc].ty { .Int2 | .Int4 => true, _ => false }
+        let mode: DenseSumMode = if !want_sum { .CountOnly } else if i32_safe { .SumI32Safe } else { .SumChecked }
+        let dparts = std.tasks.par_map(numbers(n).view_of()) { k =>
+            let local = DenseI64Group.new(lo, hi, mode)
+            let ok = true
+            for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
+                t.shard(i) { mut shard =>
+                    if ok && !shard.scan_dense_i64_group_sum(gcol, vc, mode, my_tx, snap_ts, mut local) { ok = false }
+                }
+            }
+            (local, ok)
+        }
+        let all_ok = true
+        for p in dparts { if !p.1 { all_ok = false } }
+        if all_ok {
+            let merged = DenseI64Group.new(lo, hi, mode)
+            for p in dparts { merged.merge_from(p.0) }
+            if merged.has_overflow {
+                Table.release(move t)
+                return .None
+            }
+            let rows = emit_dense_group_rows(merged, sel, order_by_group, sort_at, desc, db.tx_mgr.active_snapshots())
+            let cols: Vec<(str, u32)> = []
+            for item in sel.items {
+                if item is .Expr { expr, alias } {
+                    let cn = alias.clone() ?? match expr { .Col { table: _, name } => name.clone(), .Call { name, args: _, distinct: _, star_arg: _ } => name.clone(), _ => "?column?" }
+                    let oid = if expr is .Col { schema.cols[gcol].ty.oid() } else { 20 }
+                    cols.push((cn, oid))
+                }
+            }
+            Table.release(move t)
+            return .Some(QueryResult { cols, rows, tag: "SELECT ${rows.len()}", copy_out: std.bytes.Bytes.new() })
+        }
+    }
     let partials = spread(n, ways) { k =>
         let local = if use_dense {
             let (lo, hi) = dense_range ?? (0, 0)
@@ -2684,12 +2786,6 @@ priv fn try_exec_fast_group_agg(
     for i in 0..slots.len() {
         if slots[i].used && slots[i].overflow { return .None }
     }
-    let order_by_group = sel.order_by.len() == 1 && match sel.order_by[0].expr {
-        .Col { .. } => true
-        .Lit(.Int(1)) => sel.items[0] is .Expr { expr: .Col { .. }, alias: _ }
-        _ => false
-    }
-    let desc = if sel.order_by.len() > 0 { sel.order_by[0].desc } else { false }
     let rows = emit_i64_group_rows(slots.view_of(), used_len, sel, kept_dense, order_by_group, sort_at, desc, db.tx_mgr.active_snapshots())
     let cols: Vec<(str, u32)> = []
     for item in sel.items {
@@ -2986,7 +3082,48 @@ priv fn try_exec_fast_join_group_agg(
     let range_limit = if probe_rows >= 16_128 { 65_535 } else { probe_rows * 4 + 1_024 }
     let use_dense = !map.has_group || i64_span(g_lo, g_hi) <= range_limit
     let ways = thread_count(probe_rows * 25, db.tx_mgr.active_snapshots())
-    let n = pieces(ways, false)
+    let n = pieces(ways, true)
+    let order_by_group = sel.order_by.len() == 1 && match sel.order_by[0].expr {
+        .Col { .. } => true
+        .Lit(.Int(1)) => sel.items[0] is .Expr { expr: .Col { .. }, alias: _ }
+        _ => false
+    }
+    let desc = if sel.order_by.len() > 0 { sel.order_by[0].desc } else { false }
+    if use_dense {
+        let i32_safe = probe_rows < 2_000_000_000 && match pschema.cols[vc].ty { .Int2 | .Int4 => true, _ => false }
+        let mode: DenseSumMode = if !want_sum { .CountOnly } else if i32_safe { .SumI32Safe } else { .SumChecked }
+        let dparts = std.tasks.par_map(numbers(n).view_of()) { k =>
+            let local = DenseI64Group.new(g_lo, g_hi, mode)
+            let ok = true
+            for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
+                probe_t.shard(i) { mut shard =>
+                    if ok && !shard.scan_dense_i64_join_group_sum(pcol, vc, mode, map, my_tx, snap_ts, mut local) { ok = false }
+                }
+            }
+            (local, ok)
+        }
+        let all_ok = true
+        for p in dparts { if !p.1 { all_ok = false } }
+        if all_ok {
+            let merged = DenseI64Group.new(g_lo, g_hi, mode)
+            for p in dparts { merged.merge_from(p.0) }
+            if merged.has_overflow {
+                Table.release(move probe_t)
+                return .None
+            }
+            let rows = emit_dense_group_rows(merged, sel, order_by_group, sort_at, desc, db.tx_mgr.active_snapshots())
+            let cols: Vec<(str, u32)> = []
+            for item in sel.items {
+                if item is .Expr { expr, alias } {
+                    let cn = alias.clone() ?? match expr { .Col { table: _, name } => name.clone(), .Call { name, args: _, distinct: _, star_arg: _ } => name.clone(), _ => "?column?" }
+                    let oid = if expr is .Col { bschema.cols[gcol].ty.oid() } else { 20 }
+                    cols.push((cn, oid))
+                }
+            }
+            Table.release(move probe_t)
+            return .Some(QueryResult { cols, rows, tag: "SELECT ${rows.len()}", copy_out: std.bytes.Bytes.new() })
+        }
+    }
     let partials = spread(n, ways) { k =>
         let local = if use_dense { I64HashAgg.dense(g_lo, g_hi) } else { I64HashAgg.new(64) }
         for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
@@ -3004,12 +3141,6 @@ priv fn try_exec_fast_join_group_agg(
     for i in 0..slots.len() {
         if slots[i].used && slots[i].overflow { return .None }
     }
-    let order_by_group = sel.order_by.len() == 1 && match sel.order_by[0].expr {
-        .Col { .. } => true
-        .Lit(.Int(1)) => sel.items[0] is .Expr { expr: .Col { .. }, alias: _ }
-        _ => false
-    }
-    let desc = if sel.order_by.len() > 0 { sel.order_by[0].desc } else { false }
     let rows = emit_i64_group_rows(slots.view_of(), used_len, sel, kept_dense, order_by_group, sort_at, desc, db.tx_mgr.active_snapshots())
     let cols: Vec<(str, u32)> = []
     for item in sel.items {
@@ -3222,10 +3353,8 @@ priv fn try_exec_fast_agg(
     }
 
     // COUNT(*) over an unfiltered table can be answered from the per-shard live
-    // row counters. The counters include rows being changed by transactions,
-    // so only use them when every block is all-visible for this snapshot. That
-    // keeps the shortcut exact while reducing a large-table count to one pass
-    // over the blocks and shard locks instead of one pass over every row.
+    // row counters whenever no row is locked and every committed change (including
+    // deletes, which bump `max_xmin`) is visible to this snapshot.
     if specs.len() == 1 && specs[0].0 == 0 && filter is .None {
         let visible = true
         let count: u64 = 0
@@ -3233,7 +3362,7 @@ priv fn try_exec_fast_agg(
             t.shard(si) { mut shard =>
                 if !visible { return }
                 for block in shard.blocks {
-                    if !block.is_all_visible(snap_ts) {
+                    if block.dirty_count != 0 || snap_ts < block.max_xmin {
                         visible = false
                         return
                     }
