@@ -1618,3 +1618,32 @@ test "transactions: COMMIT of a failed block rolls back and ends it" {
         Database.release(move db)
     }
 }
+
+test "on conflict: only a duplicate in the target index updates or skips" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 73, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE oc (id int primary key, u int, a int, b int, note text)")
+        let _ = must_q(db, mut sess, "CREATE UNIQUE INDEX oc_u ON oc (u)")
+        let _ = must_q(db, mut sess, "CREATE UNIQUE INDEX oc_ab ON oc (a, b)")
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 10, 1, 1, 'one'), (2, 20, 2, 2, 'two'), (3, NULL, 3, 3, 'three')")
+        // The key of another index is taken: an error, and no foreign row is overwritten.
+        assert(q_text(db, mut sess, "INSERT INTO oc VALUES (1, 99, 9, 9, 'x') ON CONFLICT (u) DO UPDATE SET note = 'bad'") == "ERR 23505")
+        assert(q_text(db, mut sess, "INSERT INTO oc VALUES (3, NULL, 9, 9, 'x') ON CONFLICT (u) DO UPDATE SET note = 'bad'") == "ERR 23505")
+        assert(q_text(db, mut sess, "INSERT INTO oc VALUES (9, 10, 9, 9, 'x') ON CONFLICT (id) DO NOTHING") == "ERR 23505")
+        // Both keys are taken by different rows: the target decides.
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 20, 9, 9, 'x') ON CONFLICT (u) DO UPDATE SET note = 'by u'")
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 20, 9, 9, 'x') ON CONFLICT (id) DO UPDATE SET note = 'by id'")
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 20, 3, 3, 'x') ON CONFLICT (b, a) DO UPDATE SET note = 'by ab'")
+        assert(q_text(db, mut sess, "SELECT id, note FROM oc ORDER BY id") == "1|by id/2|by u/3|by ab")
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 20, 9, 9, 'x') ON CONFLICT ON CONSTRAINT oc_pkey DO UPDATE SET note = 'pk'")
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 77, 9, 9, 'x') ON CONFLICT DO NOTHING")
+        assert(q_text(db, mut sess, "SELECT note FROM oc WHERE id = 1") == "pk")
+        assert(q_text(db, mut sess, "INSERT INTO oc VALUES (7, 70, 7, 7, 'x') ON CONFLICT (note) DO NOTHING") == "ERR 42P10")
+        assert(q_text(db, mut sess, "INSERT INTO oc VALUES (7, 70, 7, 7, 'x') ON CONFLICT ON CONSTRAINT nope DO NOTHING") == "ERR 42704")
+        assert(q_text(db, mut sess, "SELECT count(*) FROM oc") == "3")
+        let dup = try find_duplicate_keys(db, mut sess)
+        assert(dup is .Ok(lines) && lines.len() == 0)
+        Database.release(move db)
+    }
+}

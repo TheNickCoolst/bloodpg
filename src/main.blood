@@ -11,6 +11,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --dump FILE|-   Export PostgreSQL 17.2 SQL dump to FILE or stdout ('-')")
     std.sys.Stdio.eprintln("  --load FILE     Import PostgreSQL SQL dump (with COPY FROM stdin) into DIR")
     std.sys.Stdio.eprintln("  --export DIR    Write schema.json and one COPY file per table to DIR")
+    std.sys.Stdio.eprintln("  --check         List values that occur more than once in a unique index, then exit")
     std.sys.Stdio.eprintln("  --version       Print version and exit")
     std.sys.Stdio.eprintln("  --help          Show this help and exit")
 }
@@ -56,6 +57,7 @@ pub fn main() -> u8 {
         let has_exec = false
         let dump_target = ""
         let has_dump = false
+        let check = false
         let load_path = ""
         let has_load = false
         let export_to = ""
@@ -110,6 +112,11 @@ pub fn main() -> u8 {
                 i += 1
                 continue
             }
+            if a == "--check" {
+                check = true
+                i += 1
+                continue
+            }
             if a == "--load" && i + 1 < args.len() {
                 load_path = args[i + 1].clone()
                 has_load = true
@@ -126,9 +133,9 @@ pub fn main() -> u8 {
             return 2
         }
 
-        let o = RunOptions { data_dir, host, port, sync_on, exec_sql_arg, has_exec, dump_target, has_dump, load_path, has_load, export_to }
+        let o = RunOptions { data_dir, host, port, sync_on, exec_sql_arg, has_exec, dump_target, has_dump, load_path, has_load, export_to, check }
         if o.data_dir.len() == 0 { return run_database(o) }
-        if (o.has_dump || o.export_to.len() > 0) && !(std.sys.Fs.exists(o.data_dir) ?? false) {
+        if (o.has_dump || o.export_to.len() > 0 || o.check) && !(std.sys.Fs.exists(o.data_dir) ?? false) {
             std.sys.Stdio.eprintln("bloodpg: data directory '${o.data_dir}' does not exist")
             return 1
         }
@@ -169,6 +176,7 @@ priv struct RunOptions {
     pub load_path: str
     pub has_load: bool
     pub export_to: str
+    pub check: bool
 }
 
 /// Open the database and serve it, or run the one-shot command that was asked for.
@@ -207,6 +215,24 @@ priv fn run_database(o: RunOptions) -> u8 needs { std.sys.Host, std.tasks.Tasks 
             return 1
         }
         return 0
+    }
+
+    if o.check {
+        let sess = SessionState.new(o.sync_on, 1, "postgres")
+        let r = try find_duplicate_keys(db, mut sess)
+        Database.release(move db)
+        match r {
+            .Ok(lines) => {
+                let text: str = if lines.len() == 0 { "no duplicates in unique indexes\n" } else { "" }
+                for l in lines { text.push(l); text.push("\n") }
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())
+                return if lines.len() > 0 { 3 } else { 0 }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodpg: check failed (${e.code}): ${e.message}")
+                return 2
+            }
+        }
     }
 
     if o.has_load {
