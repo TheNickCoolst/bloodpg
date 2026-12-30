@@ -641,7 +641,8 @@ priv fn visit_row(sh: TableShard, p: ScanPlan, si: u64, bi: u64, r: u64, state: 
     if p.ids_only { c.ids.push(pack_global_row(si, pack_local_row(bi, r))); return }
     if !direct && p.preds.len() > 0 { read_cols(sh, p, p.test_cols, bi, r, direct, my_tx, snap, mut row) }
     read_cols(sh, p, p.order_cols, bi, r, direct, my_tx, snap, mut row)
-    if c.cut && !(cmp_rows(row.view_of(), c.rows[p.limit - 1].view_of(), p.order) is .Less) { return }
+    // Rows on their way into a join compete there, under the order of its own plan.
+    if c.cut && p.probe.len() == 0 && !(cmp_rows(row.view_of(), c.rows[p.limit - 1].view_of(), p.order) is .Less) { return }
     read_cols(sh, p, p.late_cols, bi, r, direct, my_tx, snap, mut row)
     if p.probe.len() > 0 {
         let none: Vec<bool> = []
