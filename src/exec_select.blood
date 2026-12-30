@@ -2589,11 +2589,13 @@ priv fn try_exec_fast_group_agg(
             }
         }
     }
+    let group_rows = s_atomic_load_u64(t.row_count, .Relaxed)
+    let range_limit = if group_rows >= 16_128 { 65_535 } else { group_rows * 4 + 1_024 }
     let use_dense = match dense_range {
-        .Some((lo, hi)) => i64_span(lo, hi) <= 65_535,
+        .Some((lo, hi)) => i64_span(lo, hi) <= range_limit,
         .None => false,
     }
-    let ways = thread_count(s_atomic_load_u64(t.row_count, .Relaxed) * 25, db.tx_mgr.active_snapshots())
+    let ways = thread_count(group_rows * 25, db.tx_mgr.active_snapshots())
     let n = pieces(ways, false)
     let partials = spread(n, ways) { k =>
         let local = if use_dense {
