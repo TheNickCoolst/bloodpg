@@ -416,10 +416,10 @@ pub fn exec_sql(
                             else { let dv = dv_opt ?? 0
                             let pk_v = pk_opt ?? 0
                             let delta = if is_add { dv } else if is_sub { -dv } else { dv }
-                            let updated = exec_cached_point_update_add(
+                            let done = exec_cached_point_update_add(
                                 db, mut sess, table_id, target_col, delta, pk_v, is_add || is_sub,
                             )?
-                            return [QueryResult.empty(if updated == 1 { "UPDATE 1" } else { "UPDATE 0" })] }
+                            if done is .Some(updated) { return [QueryResult.empty(if updated == 1 { "UPDATE 1" } else { "UPDATE 0" })] } }
                         }
                     }
                     .FastInsert { table_id, col_count, slot_param, slot_const } => {
@@ -535,6 +535,24 @@ priv fn exec_cached_point_select(
     QueryResult { cols, rows, tag, copy_out: std.bytes.Bytes.new() }
 }
 
+/// The point update writes one column and no index entries, so an indexed column takes the general path.
+priv fn column_is_indexed(t: Table, col: u64) -> bool {
+    if !t.has_indexes() { return false }
+    let found = false
+    Shared.with_mutex(t.indexes) { mut set =>
+        for ix in set.list { if ix.schema.cols.contains(col) { found = true } }
+    }
+    found
+}
+
+priv fn can_point_update(db: Database, table_id: u32, col: u64) -> bool {
+    let .Some(t) = db.get_table_by_id(table_id) else { return false }
+    let ok = !column_is_indexed(t, col)
+    Table.release(move t)
+    ok
+}
+
+/// None: the column is indexed, use the general path.
 priv fn exec_cached_point_update_add(
     db: Database,
     mut sess: SessionState,
@@ -543,7 +561,7 @@ priv fn exec_cached_point_update_add(
     delta: i64,
     pk_val: i64,
     is_delta: bool,
-) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let .Some(t) = db.get_table_by_id(table_id) else {
         fail pg_err("42P01", "relation no longer exists")
     }
@@ -561,9 +579,14 @@ priv fn exec_cached_point_update_add_tbl(
     delta: i64,
     pk_val: i64,
     is_delta: bool,
-) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     if s_atomic_load_u64(db.tx_mgr.halted, .Relaxed) != 0 { fail wal_halted() }
     let own = gate_enter(db, mut sess)
+    // CREATE INDEX holds the gate exclusively, so an index made after planning is seen here.
+    if column_is_indexed(t, target_col) {
+        gate_leave(db, mut sess, own)
+        return .None
+    }
     let commit: (u64, u64) = (0, 0)
     let res = try point_update_locked(db, mut sess, t, table_id, target_col, delta, pk_val, is_delta, mut commit)
     gate_leave(db, mut sess, own)
@@ -574,7 +597,7 @@ priv fn exec_cached_point_update_add_tbl(
         t.shard(si) { mut sh => gc = sh.needs_gc() }
         if gc { gc_shard(db, t, si) }
     }
-    res?
+    .Some(res?)
 }
 
 priv fn gc_shard(db: Database, t: Table, si: u64) {
@@ -870,7 +893,7 @@ priv fn try_build_cached_plan(db: Database, stmt: Stmt, tpl_params: [Value]) -> 
                 .Int2 | .Int4 | .Int8 => true
                 _ => false
             }
-            if !is_int_tc { return .None }
+            if !is_int_tc || !can_point_update(db, tid, tc) { return .None }
             match set_expr {
                 .Bin { op, left: bl, right: br } => {
                     let is_add = op is .Add
@@ -1198,7 +1221,8 @@ priv fn exec_plan_wire(
             let .Some(tidx) = tcache.ensure_table(db, table_id, cur_ver) else {
                 fail pg_err("42P01", "relation no longer exists")
             }
-            let updated = exec_cached_point_update_add_tbl(db, mut sess, tcache.tables.view_linear()[tidx], table_id, target_col, d, pk, is_add || is_sub)?
+            let done = exec_cached_point_update_add_tbl(db, mut sess, tcache.tables.view_linear()[tidx], table_id, target_col, d, pk, is_add || is_sub)?
+            let .Some(updated) = done else { return false }
             write_pg_cmd_complete_fast(mut out, if updated == 1 { "UPDATE 1" } else { "UPDATE 0" })
             true
         }
@@ -1537,6 +1561,8 @@ priv fn exec_stmt_inner(
     if sess.tx.aborted {
         match stmt {
             .Rollback | .RollbackTo(_) => ()
+            // COMMIT ends a failed transaction block as well, by rolling it back.
+            .Commit => { rollback_tx(db, mut sess); return QueryResult.empty("ROLLBACK") }
             _ => fail pg_err("25P02", "current transaction is aborted, commands ignored until end of transaction block")
         }
     }

@@ -1440,3 +1440,40 @@ test "storage: overwritten text does not pile up and shared text stays intact" {
         assert(cb.get_value(i).to_owned_str() == want)
     }
 }
+
+test "index: repeated point updates of an indexed column stay visible through the index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 71, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE pu (id int primary key, k int, u int)")
+        let _ = must_q(db, mut sess, "INSERT INTO pu SELECT g, g % 100, g FROM generate_series(1, 2000) g")
+        // Cached as a point update before the index exists, then used again after it was created.
+        for i in 1..4 { let _ = must_q(db, mut sess, "UPDATE pu SET k = ${300 + i} WHERE id = $i") }
+        let _ = must_q(db, mut sess, "CREATE INDEX pu_k ON pu (k)")
+        let _ = must_q(db, mut sess, "CREATE UNIQUE INDEX pu_u ON pu (u)")
+        for i in 10..15 { let _ = must_q(db, mut sess, "UPDATE pu SET k = ${500 + i} WHERE id = $i") }
+        for i in 20..25 { let _ = must_q(db, mut sess, "UPDATE pu SET k = k + 600 WHERE id = $i") }
+        for i in 10..15 { assert(q_text(db, mut sess, "SELECT id FROM pu WHERE k = ${500 + i}") == "$i") }
+        for i in 20..25 { assert(q_text(db, mut sess, "SELECT id FROM pu WHERE k = ${600 + i}") == "$i") }
+        assert(q_text(db, mut sess, "SELECT count(*) FROM pu WHERE k BETWEEN 500 AND 700") == "10")
+        for i in 30..33 { assert(q_text(db, mut sess, "UPDATE pu SET u = 1 WHERE id = $i") == "ERR 23505") }
+        assert(q_text(db, mut sess, "SELECT count(*) FROM pu WHERE u + 0 = 1") == "1")
+        Database.release(move db)
+    }
+}
+
+test "transactions: COMMIT of a failed block rolls back and ends it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 72, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE cf (id int primary key)")
+        let _ = must_q(db, mut sess, "BEGIN")
+        let _ = must_q(db, mut sess, "INSERT INTO cf VALUES (1)")
+        assert(q_text(db, mut sess, "INSERT INTO cf VALUES (1)") == "ERR 23505")
+        assert(q_text(db, mut sess, "SELECT 1") == "ERR 25P02")
+        assert(must_q(db, mut sess, "COMMIT")[0].tag == "ROLLBACK")
+        assert(!sess.tx.active && !sess.tx.aborted)
+        assert(q_text(db, mut sess, "SELECT count(*) FROM cf") == "0")
+        Database.release(move db)
+    }
+}
