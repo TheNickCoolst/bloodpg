@@ -1345,7 +1345,10 @@ pub fn exec_select(
 ) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let empty_env = RowEnv { col_names: [], col_tables: [], col_oids: [] }
     let empty_row: [Value] = []
-    exec_select_corr(db, mut sess, sel, params, empty_env, empty_row)?
+    let pin = snap_enter(db, mut sess)
+    let res = try exec_select_corr(db, mut sess, sel, params, empty_env, empty_row)
+    snap_leave(db, mut sess, pin)
+    res?
 }
 
 priv fn exec_select_corr(
@@ -1356,9 +1359,7 @@ priv fn exec_select_corr(
     outer_env: RowEnv,
     outer_row: [Value],
 ) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
-    let snap_ts = if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) {
-        sess.tx.snap_ts
-    } else { db.tx_mgr.snapshot_ts() }
+    let snap_ts = sess.snap_ts
     let my_tx = if sess.tx.active { sess.tx.tx_id } else { 0 }
     let has_outer = outer_env.col_names.len() > 0
     // Handle CTEs by materializing into a local map of (RowEnv, rows)

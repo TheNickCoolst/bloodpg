@@ -277,14 +277,20 @@ pub fn Database.get_table_by_id(db: Database, tid: u32) -> Option<Table> {
     }
 }
 
+/// Release old row versions of one table.
+pub fn Database.gc_table(db: Database, t: Table, only_worthwhile: bool) {
+    let schema = t.schema_copy()
+    let safe = db.tx_mgr.safe_ts()
+    let sv = t.shards.view_linear()
+    for si in 0..sv.len() {
+        Shared.with_mutex(sv[si]) { mut sh => if !only_worthwhile || sh.needs_gc() { sh.gc_undo(schema, safe) } }
+    }
+}
+
 pub fn Database.gc_all_undo(db: Database) {
-    let safe_ts = db.tx_mgr.safe_undo_ts()
-    let schemas = db.list_table_schemas()
-    for schema in schemas {
+    for schema in db.list_table_schemas() {
         if db.get_table_by_id(schema.id) is .Some(t) {
-            for si in 0..t.shards.view_linear().len() {
-                Shared.with_mutex(t.shards.view_linear()[si]) { mut sh => sh.gc_undo(safe_ts) }
-            }
+            db.gc_table(t, false)
             Table.release(move t)
         }
     }
@@ -869,7 +875,7 @@ priv fn Database.create_index_on(
     if primary && table_has_null(t, ix.schema.cols) {
         fail pg_err_owned("23502", "column of relation \"$table_name\" contains null values")
     }
-    t.fill_index(mut ix)
+    t.fill_index(mut ix, false)
     if unique && index_has_duplicate(t, ix) {
         fail pg_err_owned("23505", "could not create unique index \"$name\"")
     }
@@ -948,7 +954,7 @@ pub fn Database.checkpoint(db: Database) needs { std.sys.Fs } fails { std.sys.Io
 priv fn Database.write_checkpoint(db: Database) needs { std.sys.Fs } fails { std.sys.IoError } {
     db.wal.flush_all()?
     let ckpt_lsn = s_atomic_load_u64(db.wal.durable_lsn, .Acquire)
-    let commit_ts = db.tx_mgr.snapshot_ts()
+    let commit_ts = db.tx_mgr.latest_ts()
     let out = std.bytes.Bytes.with_capacity(65536)
     // Header: magic + lsn + commit_ts + table_count. Version 3 stores the exact position of every
     // row (later WAL records address rows by position) and multi-column index definitions.
@@ -1075,6 +1081,7 @@ priv fn Database.load_checkpoint(db: Database, raw: [u8]) -> (u64, u32, u32) fai
         }
     }
     s_atomic_store_u64(db.tx_mgr.commit_ts, commit_ts, .Release)
+    s_atomic_store_u64(db.tx_mgr.visible_ts, commit_ts, .Release)
     (ckpt_lsn, max_tid, max_iid)
 }
 
@@ -1109,6 +1116,7 @@ priv fn upgrade_value(v: Value, ty: TypeId) -> Value {
 
 /// Recovery finished: free lists, live counts and index contents follow from the placed rows.
 priv fn Database.finish_recovery(db: Database) {
+    s_atomic_store_u64(db.tx_mgr.visible_ts, db.tx_mgr.latest_ts(), .SeqCst)
     for s in db.list_table_schemas() {
         if db.get_table_by_id(s.id) is .Some(t) {
             let live: u64 = 0
@@ -1258,7 +1266,7 @@ priv fn Database.replay_wal(
                                 for _ in 0..nchanges {
                                     let ci = read_u32_le(slice, mut pos)?.to_u64()
                                     let nv = upgrade_value(decode_value(slice, mut pos)?, sh.blocks[bi].cols[ci].ty)
-                                    let _ = sh.update_col_inplace(local_row, ci, nv, 0, replay_ts)
+                                    sh.update_committed(local_row, ci, nv, replay_ts)
                                 }
                             }
                         }
@@ -1310,7 +1318,7 @@ priv fn Database.replay_wal(
                     Shared.with_mutex(t.meta) { mut m => m.schema = ns.clone() }
                     let rows: Vec<Vec<Value>> = []
                     let rb: Vec<Value> = []
-                    let snap = db.tx_mgr.snapshot_ts()
+                    let snap = db.tx_mgr.latest_ts()
                     for si in 0..t.shards.view_linear().len() {
                         Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
                             for bi in 0..sh.blocks.len() {
@@ -1324,6 +1332,8 @@ priv fn Database.replay_wal(
                             sh.blocks.clear()
                             sh.free_slots.clear()
                             sh.undo_log = []
+                            sh.undo_free = []
+                            sh.dead_rows = []
                             sh.pk_int.clear()
                             sh.pk_text.clear()
                             sh.live_rows = 0

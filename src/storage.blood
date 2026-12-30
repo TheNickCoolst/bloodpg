@@ -1230,6 +1230,12 @@ pub struct TableShard {
     pub blocks: Vec<RowBlock>
     pub free_slots: Vec<u64>
     pub undo_log: Vec<UndoEntry>
+    /// Released positions of `undo_log`, reused before it grows.
+    pub undo_free: Vec<u64>
+    /// Undo entries at which the next clean-up is worth it.
+    pub undo_limit: u64 = 64
+    /// Deleted rows (position, commit time) whose slot and key are free once no snapshot sees them.
+    pub dead_rows: Vec<(u64, u64)>
     pub pk_int: IntHashIndex
     pub pk_text: Map<str, u64>
     pub live_rows: u64 = 0
@@ -1241,6 +1247,8 @@ pub fn TableShard.new() -> TableShard {
         blocks: [],
         free_slots: [],
         undo_log: [],
+        undo_free: [],
+        dead_rows: [],
         pk_int: IntHashIndex.with_capacity_compact(0),
         pk_text: Map.new(),
         live_rows: 0,
@@ -1249,32 +1257,81 @@ pub fn TableShard.new() -> TableShard {
 
 @inline
 pub fn TableShard.push_undo(mut s: TableShard, move entry: UndoEntry) -> u64 {
-    if s.undo_log.len() == 0 {
-        s.undo_log.push(UndoEntry {
-            kind: .Insert,
-            local_row: NO_ROW,
-            prev_xmin: 0,
-            prev_flags: 0,
-            prev_undo: NO_UNDO,
-        })
+    if s.undo_free.len() > 0 {
+        let uid = s.undo_free.pop() ?? 0
+        s.undo_log[uid] = entry
+        return uid
     }
+    if s.undo_log.len() == 0 { s.undo_log.push(UndoEntry.unused()) }
     let uid = s.undo_log.len()
     s.undo_log.push(move entry)
     uid
 }
 
-/// Free all undo log & lazy MVCC metadata arrays when no block has uncommitted rows.
-pub fn TableShard.reset_undo_if_clean(mut s: TableShard) {
-    if s.undo_log.len() <= 1 { return }
-    for bi in 0..s.blocks.len() {
-        if s.blocks[bi].dirty_count != 0 { return }
+priv fn UndoEntry.unused() -> UndoEntry {
+    UndoEntry { kind: .Insert, local_row: NO_ROW, prev_xmin: 0, prev_flags: 0, prev_undo: NO_UNDO }
+}
+
+@inline
+pub fn TableShard.needs_gc(s: TableShard) -> bool {
+    s.undo_log.len() > s.undo_free.len() + s.undo_limit || s.dead_rows.len() > s.undo_limit
+}
+
+/// Release what no snapshot can see any more; `safe_ts`: every current and future snapshot is at
+/// least this new. Positions of entries that stay in use do not change (savepoints refer to them).
+/// Not to be called in the middle of a row change.
+pub fn TableShard.gc_undo(mut s: TableShard, schema: TableSchema, safe_ts: u64) {
+    if s.dead_rows.len() > 0 {
+        let later: Vec<(u64, u64)> = []
+        for (lr, ts) in std.mem.replace(mut s.dead_rows, []) {
+            if ts > safe_ts { later.push((lr, ts)); continue }
+            s.remove_pk_entry(schema, row_block(lr), row_slot(lr))
+            s.blocks[row_block(lr)].set_undo(row_slot(lr), NO_UNDO)
+            s.free_slots.push(lr)
+        }
+        s.dead_rows = later
     }
-    for bi in 0..s.blocks.len() {
-        if s.blocks[bi].undo_head.len() > 0 { s.blocks[bi].undo_head = [] }
-        if s.blocks[bi].owner_tx.len() > 0 { s.blocks[bi].owner_tx = [] }
-        s.blocks[bi].owner_tx_val = 0
+    let n = s.undo_log.len()
+    let live: Vec<bool> = Vec.filled(n, false)
+    let kept: u64 = 0
+    for u in 1..n {
+        let lr = s.undo_log[u].local_row
+        if lr == NO_ROW { continue }
+        let bi = row_block(lr)
+        let si = row_slot(lr)
+        if s.blocks[bi].get_undo(si) != u { continue }
+        // `u` is the newest version of its row; keep older ones only as far as a snapshot can reach.
+        if (s.blocks[bi].flags[si] & ROW_LOCKED) == 0 && s.blocks[bi].get_xmin(si) <= safe_ts {
+            s.blocks[bi].set_undo(si, NO_UNDO)
+            continue
+        }
+        let v = u
+        while v != NO_UNDO {
+            live[v] = true
+            kept += 1
+            if (s.undo_log[v].prev_flags & ROW_COMMITTED) != 0 && s.undo_log[v].prev_xmin <= safe_ts { s.undo_log[v].prev_undo = NO_UNDO }
+            v = s.undo_log[v].prev_undo
+        }
     }
-    let _ = std.mem.replace(mut s.undo_log, [])
+    // A block all snapshots see completely needs no per-row commit times.
+    for bi in 0..s.blocks.len() {
+        if s.blocks[bi].xmin.len() > 0 && s.blocks[bi].dirty_count == 0 && s.blocks[bi].max_xmin <= safe_ts { s.blocks[bi].xmin = [] }
+    }
+    s.undo_limit = if kept > 32 { kept * 2 } else { 64 }
+    s.undo_free.clear()
+    if kept == 0 {
+        s.undo_log = []
+        s.undo_free = []
+        for bi in 0..s.blocks.len() {
+            if s.blocks[bi].undo_head.len() > 0 { s.blocks[bi].undo_head = [] }
+        }
+        return
+    }
+    for u in 1..n {
+        if live[u] { continue }
+        s.undo_log[u] = UndoEntry.unused()
+        s.undo_free.push(u)
+    }
 }
 
 /// Check if a row slot is visible to (tx_id, snap_ts). Fast path avoids undo traversal.
@@ -1377,29 +1434,6 @@ pub fn TableShard.reserve_pk_int(mut s: TableShard, expected: u64) {
     s.pk_int.reserve(expected)
 }
 
-/// Drop undo-chain links older than `safe_ts`, and reclaim the full pool when clean.
-pub fn TableShard.gc_undo(mut s: TableShard, safe_ts: u64) {
-    if s.undo_log.len() <= 1 { return }
-    if safe_ts == std.u64.MAX {
-        s.reset_undo_if_clean()
-        return
-    }
-    for bi in 0..s.blocks.len() {
-        if s.blocks[bi].undo_head.len() == 0 { continue }
-        for sl in 0..s.blocks[bi].row_count {
-            let u = s.blocks[bi].get_undo(sl)
-            while u != NO_UNDO {
-                let prev = s.undo_log[u].prev_undo
-                if s.undo_log[u].prev_xmin < safe_ts && (s.undo_log[u].prev_flags & ROW_COMMITTED) != 0 {
-                    s.undo_log[u].prev_undo = NO_UNDO
-                    break
-                }
-                u = prev
-            }
-        }
-    }
-}
-
 /// Copy one committed row directly from `src` into `dst` (zero Value boxing).
 /// Returns false if `pk_c` is an int PK whose key already exists in `dst.pk_int`.
 pub fn TableShard.copy_row_into_new_int_pk(
@@ -1457,7 +1491,7 @@ pub fn TableShard.insert_row(
             s.blocks[bi].set_owner(si, 0)
             s.blocks[bi].set_undo(si, NO_UNDO)
         } else {
-            s.blocks[bi].set_xmin(si, tx_id)
+            s.blocks[bi].set_xmin(si, 0)
             s.blocks[bi].flags[si] = ROW_LOCKED
             s.blocks[bi].set_owner(si, tx_id)
             let uid = s.push_undo(UndoEntry {
@@ -1492,7 +1526,7 @@ pub fn TableShard.insert_row(
                 prev_undo: NO_UNDO,
                 tx_id,
             })
-            s.blocks[bi].push_meta(tx_id, ROW_LOCKED, tx_id, uid)
+            s.blocks[bi].push_meta(0, ROW_LOCKED, tx_id, uid)
             s.blocks[bi].dirty_count += 1
         }
     }
@@ -1516,97 +1550,41 @@ pub fn TableShard.insert_row(
     local_row
 }
 
-/// Fast in-place column update on a single row slot. Returns old Value (for undo/WAL).
-/// If `commit_ts > 0`, commits immediately (autocommit fast path!).
-pub fn TableShard.update_col_inplace(
-    mut s: TableShard,
-    local_row: u64,
-    col_idx: u64,
-    new_val: Value,
-    tx_id: u64,
-    commit_ts: u64,
-) -> Value {
-    s.update_col_inplace_ex(local_row, col_idx, new_val, tx_id, commit_ts, false)
-}
-
-pub fn TableShard.update_col_inplace_ex(
-    mut s: TableShard,
-    local_row: u64,
-    col_idx: u64,
-    new_val: Value,
-    tx_id: u64,
-    commit_ts: u64,
-    keep_undo: bool,
-) -> Value {
+/// In-place column update that keeps the previous version for older snapshots and for rollback.
+/// With `commit_ts` the change is committed at once, otherwise the row stays locked by `tx_id`.
+pub fn TableShard.update_col(mut s: TableShard, local_row: u64, col_idx: u64, new_val: Value, tx_id: u64, commit_ts: u64) {
     let bi = row_block(local_row)
     let si = row_slot(local_row)
-    let old_val = s.blocks[bi].cols[col_idx].get_value(si)
-    if commit_ts > 0 {
-        if keep_undo {
-            let prev_xmin = s.blocks[bi].get_xmin(si)
-            let prev_flags = s.blocks[bi].flags[si]
-            let prev_undo = s.blocks[bi].get_undo(si)
-            let uid = s.push_undo(UndoEntry {
-                kind: .Update,
-                local_row,
-                prev_xmin,
-                prev_flags,
-                prev_undo,
-                col_idx,
-                old_val: old_val.clone(),
-                tx_id: 0,
-            })
-            s.blocks[bi].set_undo(si, uid)
-        }
-        s.blocks[bi].cols[col_idx].set_value(si, new_val)
-        s.blocks[bi].set_xmin(si, commit_ts)
-        s.blocks[bi].flags[si] = ROW_COMMITTED
-        s.blocks[bi].set_owner(si, 0)
-        return old_val
-    }
-    let prev_xmin = s.blocks[bi].get_xmin(si)
     let prev_flags = s.blocks[bi].flags[si]
-    let prev_undo = s.blocks[bi].get_undo(si)
     let uid = s.push_undo(UndoEntry {
         kind: .Update,
         local_row,
-        prev_xmin,
+        prev_xmin: s.blocks[bi].get_xmin(si),
         prev_flags,
-        prev_undo,
+        prev_undo: s.blocks[bi].get_undo(si),
         col_idx,
-        old_val: old_val.clone(),
+        old_val: s.blocks[bi].cols[col_idx].get_value(si),
         tx_id,
     })
     s.blocks[bi].cols[col_idx].set_value(si, new_val)
-    s.blocks[bi].set_xmin(si, tx_id)
+    s.blocks[bi].set_undo(si, uid)
+    if commit_ts > 0 {
+        s.blocks[bi].set_xmin(si, commit_ts)
+        s.blocks[bi].flags[si] = ROW_COMMITTED
+        s.blocks[bi].set_owner(si, 0)
+        return
+    }
     s.blocks[bi].flags[si] = ROW_LOCKED
     s.blocks[bi].set_owner(si, tx_id)
-    s.blocks[bi].set_undo(si, uid)
-    if (prev_flags & ROW_LOCKED) == 0 {
-        s.blocks[bi].dirty_count += 1
-    }
-    old_val
+    if (prev_flags & ROW_LOCKED) == 0 { s.blocks[bi].dirty_count += 1 }
 }
 
-/// Ultra-fast zero-allocation autocommit integer delta update (`col = col + delta`).
-/// Returns the new i64 value. Used by OLTP UPDATE hot path.
-@inline
-pub fn TableShard.add_i64_autocommit(
-    mut s: TableShard,
-    local_row: u64,
-    col_idx: u64,
-    delta: i64,
-    commit_ts: u64,
-) -> i64 {
+/// Replayed update: the row is committed and no snapshot needs the previous value.
+pub fn TableShard.update_committed(mut s: TableShard, local_row: u64, col_idx: u64, new_val: Value, commit_ts: u64) {
     let bi = row_block(local_row)
     let si = row_slot(local_row)
-    let cur = s.blocks[bi].cols[col_idx].get_i64_fast(si)
-    let next = cur + delta
-    s.blocks[bi].cols[col_idx].set_i64_fast(si, next)
+    s.blocks[bi].cols[col_idx].set_value(si, new_val)
     s.blocks[bi].set_xmin(si, commit_ts)
-    s.blocks[bi].flags[si] = ROW_COMMITTED
-    s.blocks[bi].set_owner(si, 0)
-    next
 }
 
 /// Mark a row deleted.
@@ -1638,7 +1616,6 @@ pub fn TableShard.delete_row(
             tx_id,
         })
         s.blocks[bi].flags[si] = ROW_LOCKED | ROW_DELETED
-        s.blocks[bi].set_xmin(si, tx_id)
         s.blocks[bi].set_owner(si, tx_id)
         s.blocks[bi].set_undo(si, uid)
         s.blocks[bi].deleted_count += 1
@@ -1723,41 +1700,28 @@ pub fn TableShard.rebuild_free_slots(mut s: TableShard) {
     }
 }
 
-/// Commit a single locked row touched by `tx_id` at `commit_ts`.
-/// Returns true if the committed row was a DELETE (so caller should remove its PK entry).
-pub fn TableShard.commit_row_fast(mut s: TableShard, local_row: u64, tx_id: u64, commit_ts: u64, keep_undo: bool) -> bool {
+/// Stamp one row changed by `tx_id` with its commit time. The old version stays for older snapshots;
+/// a deleted row keeps its slot and key entry until `gc_undo` finds that nobody can see it.
+pub fn TableShard.commit_row(mut s: TableShard, local_row: u64, tx_id: u64, commit_ts: u64) -> bool {
     let bi = row_block(local_row)
     let si = row_slot(local_row)
-    if s.blocks[bi].get_owner(si) != tx_id { return false }
+    if (s.blocks[bi].flags[si] & ROW_LOCKED) == 0 || s.blocks[bi].get_owner(si) != tx_id { return false }
     let is_del = (s.blocks[bi].flags[si] & ROW_DELETED) != 0
     s.blocks[bi].set_xmin(si, commit_ts)
     s.blocks[bi].flags[si] = ROW_COMMITTED | (if is_del { ROW_DELETED } else { 0 })
     s.blocks[bi].set_owner(si, 0)
-    if !keep_undo {
-        s.blocks[bi].set_undo(si, NO_UNDO)
-    }
-    if s.blocks[bi].dirty_count > 0 { s.blocks[bi].dirty_count -= 1 }
-    if s.blocks[bi].dirty_count == 0 {
-        s.blocks[bi].owner_tx_val = 0
-        if s.blocks[bi].owner_tx.len() > 0 { s.blocks[bi].owner_tx = [] }
-    }
+    s.settle_dirty(bi)
+    if is_del { s.dead_rows.push((local_row, commit_ts)) }
     is_del
 }
 
 /// Commit a contiguous range of newly COPY-inserted rows in one shot.
 /// Avoids allocating `xmin` or `owner_tx` when the entire block shares `tx_id`.
-pub fn TableShard.commit_range_fast(
-    mut s: TableShard,
-    bi: u64,
-    start_sl: u64,
-    count: u64,
-    tx_id: u64,
-    commit_ts: u64,
-    keep_undo: bool,
-) {
-    if count == 0 || bi >= s.blocks.len() { return }
+/// Returns how many of the rows were deleted again before the commit.
+pub fn TableShard.commit_range(mut s: TableShard, bi: u64, start_sl: u64, count: u64, tx_id: u64, commit_ts: u64) -> u64 {
+    if count == 0 || bi >= s.blocks.len() { return 0 }
     if s.blocks[bi].xmin.len() == 0
-        && s.blocks[bi].max_xmin == tx_id
+        && s.blocks[bi].max_xmin == 0
         && s.blocks[bi].owner_tx.len() == 0
         && s.blocks[bi].owner_tx_val == tx_id
         && start_sl == 0
@@ -1771,25 +1735,11 @@ pub fn TableShard.commit_range_fast(
             s.blocks[bi].flags[sl] = ROW_COMMITTED
         }
         s.blocks[bi].dirty_count = 0
-        if !keep_undo && s.blocks[bi].undo_head.len() > 0 { s.blocks[bi].undo_head = [] }
-        return
+        return 0
     }
-    for off in 0..count {
-        let _ = s.commit_row_fast(pack_local_row(bi, start_sl + off), tx_id, commit_ts, keep_undo)
-    }
-}
-
-pub fn TableShard.commit_deleted_pk(mut s: TableShard, schema: TableSchema, local_row: u64) {
-    let bi = row_block(local_row)
-    let si = row_slot(local_row)
-    s.remove_pk_entry(schema, bi, si)
-    s.free_slots.push(local_row)
-}
-
-pub fn TableShard.commit_row(mut s: TableShard, schema: TableSchema, local_row: u64, tx_id: u64, commit_ts: u64, keep_undo: bool) {
-    if s.commit_row_fast(local_row, tx_id, commit_ts, keep_undo) {
-        s.commit_deleted_pk(schema, local_row)
-    }
+    let gone: u64 = 0
+    for off in 0..count { if s.commit_row(pack_local_row(bi, start_sl + off), tx_id, commit_ts) { gone += 1 } }
+    gone
 }
 
 /// Roll back a row inserted by bulk COPY (no undo entry of its own) including later changes to it.
@@ -2030,6 +1980,8 @@ pub fn Table.clear_all(t: Table) {
             sh.blocks.clear()
             sh.free_slots.clear()
             sh.undo_log = []
+            sh.undo_free = []
+            sh.dead_rows = []
             sh.pk_int.clear()
             sh.pk_text.clear()
             sh.live_rows = 0
@@ -2046,8 +1998,8 @@ pub fn Table.has_indexes(t: Table) -> bool {
     s_atomic_load_u64(t.index_count, .Acquire) > 0
 }
 
-/// Fill an index from every row version that is not finally deleted.
-pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex) {
+/// Fill an index from the current rows; with `history` also from versions older snapshots can still see.
+pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex, history: bool) {
     ix.btree.clear()
     let row: Vec<Value> = []
     let sv = t.shards.view_linear()
@@ -2056,10 +2008,20 @@ pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex) {
             for bi in 0..sh.blocks.len() {
                 for r in 0..sh.blocks[bi].row_count {
                     let f = sh.blocks[bi].flags[r]
-                    if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                    let gone = (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0
+                    let u = if history { sh.blocks[bi].get_undo(r) } else { NO_UNDO }
+                    if gone && u == NO_UNDO { continue }
+                    let gid = pack_global_row(si, pack_local_row(bi, r))
                     sh.read_row_current(bi, r, sh.blocks[bi].cols.len(), mut row)
-                    if ix.key_of(row.view_of()) is .Some(k) {
-                        ix.btree.insert(k, pack_global_row(si, pack_local_row(bi, r)))
+                    let last = ix.key_of(row.view_of())
+                    if last is .Some(k) { ix.btree.insert(k, gid) }
+                    while u != NO_UNDO {
+                        if sh.undo_log[u].kind is .Update { row[sh.undo_log[u].col_idx] = sh.undo_log[u].old_val.clone() }
+                        if (sh.undo_log[u].prev_flags & ROW_COMMITTED) != 0 && ix.key_of(row.view_of()) is .Some(k) {
+                            if !(last is .Some(l) && l == k) { ix.btree.insert(k, gid) }
+                            last = .Some(k)
+                        }
+                        u = sh.undo_log[u].prev_undo
                     }
                 }
             }
@@ -2067,11 +2029,11 @@ pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex) {
     }
 }
 
-/// Add an index entry; once stale entries dominate, rebuild from the live rows.
-pub fn Table.index_add(t: Table, mut ix: SecondaryIndex, key: i64, gid: u64, may_rebuild: bool) {
+/// Add an index entry; once stale entries dominate, rebuild from the rows.
+pub fn Table.index_add(t: Table, mut ix: SecondaryIndex, key: i64, gid: u64) {
     ix.btree.insert(key, gid)
-    if ix.btree.len > ix.limit && may_rebuild {
-        t.fill_index(mut ix)
+    if ix.btree.len > ix.limit {
+        t.fill_index(mut ix, true)
         ix.limit = if ix.btree.len * 2 > 4096 { ix.btree.len * 2 } else { 4096 }
     }
 }
@@ -2105,7 +2067,7 @@ pub fn Table.is_empty(t: Table) -> bool {
 pub fn Table.rebuild_indexes(t: Table) {
     if !t.has_indexes() { return }
     Shared.with_mutex(t.indexes) { mut set =>
-        for i in 0..set.list.len() { t.fill_index(mut set.list[i]) }
+        for i in 0..set.list.len() { t.fill_index(mut set.list[i], true) }
     }
 }
 
@@ -2114,6 +2076,11 @@ pub fn Table.add_index(t: Table, move ix: SecondaryIndex) {
     let _ = s_atomic_add_u64(t.index_count, 1, .AcqRel)
 }
 
+const SNAP_SLOTS: u64 = 256
+const SNAP_STRIDE: u64 = 8
+/// Session without a snapshot slot.
+pub const NO_SLOT: u64 = std.u64.MAX
+
 /// Global transaction coordinator (lock-free atomic timestamps!).
 pub linear struct TxManager {
     pub next_tx_id: Shared<Atomic<u64>>
@@ -2121,8 +2088,15 @@ pub linear struct TxManager {
     pub schema_version: Shared<Atomic<u64>>
     pub next_table_id: Shared<Atomic<u32>>
     pub next_index_id: Shared<Atomic<u32>>
-    pub active_rr_txs: Shared<Atomic<u64>>
-    pub oldest_rr_ts: Shared<Atomic<u64>>
+    /// Newest commit every snapshot includes. Commits become visible one after the other, each only
+    /// after all its rows are stamped and its WAL is as durable as requested.
+    pub visible_ts: Shared<Atomic<u64>>
+    /// One cache line per session: 0 unclaimed, 1 idle, otherwise its snapshot + 1.
+    pub snaps: Shared<Vec<Atomic<u64>>>
+    /// Sessions beyond the slots that hold a snapshot; while there are any, nothing is cleaned up.
+    pub unslotted: Shared<Atomic<u64>>
+    /// The WAL could not be written: no further commit becomes visible, a restart is needed.
+    pub halted: Shared<Atomic<u64>>
     /// Writers inside [memory change .. WAL append] sections; a checkpoint waits until it is zero.
     pub writers: Shared<Atomic<u64>>
     pub ckpt_closed: Shared<Atomic<u64>>
@@ -2138,8 +2112,10 @@ pub fn TxManager.new() -> TxManager {
         schema_version: Shared.new_atomic(1),
         next_table_id: Shared.new_atomic(1),
         next_index_id: Shared.new_atomic(1),
-        active_rr_txs: Shared.new_atomic(0),
-        oldest_rr_ts: Shared.new_atomic(std.u64.MAX),
+        visible_ts: Shared.new_atomic(1),
+        snaps: Shared.new(Vec.zeroed_atomic_u64(SNAP_SLOTS * SNAP_STRIDE)),
+        unslotted: Shared.new_atomic(0),
+        halted: Shared.new_atomic(0),
         writers: Shared.new_atomic(0),
         ckpt_closed: Shared.new_atomic(0),
         streaming: Shared.new_atomic(0),
@@ -2154,8 +2130,10 @@ pub fn TxManager.share(tm: TxManager) -> TxManager {
         schema_version: tm.schema_version.share(),
         next_table_id: tm.next_table_id.share(),
         next_index_id: tm.next_index_id.share(),
-        active_rr_txs: tm.active_rr_txs.share(),
-        oldest_rr_ts: tm.oldest_rr_ts.share(),
+        visible_ts: tm.visible_ts.share(),
+        snaps: tm.snaps.share(),
+        unslotted: tm.unslotted.share(),
+        halted: tm.halted.share(),
         writers: tm.writers.share(),
         ckpt_closed: tm.ckpt_closed.share(),
         streaming: tm.streaming.share(),
@@ -2164,14 +2142,16 @@ pub fn TxManager.share(tm: TxManager) -> TxManager {
 }
 
 pub fn TxManager.release(move tm: TxManager) {
-    let TxManager { next_tx_id, commit_ts, schema_version, next_table_id, next_index_id, active_rr_txs, oldest_rr_ts, writers, ckpt_closed, streaming, ckpt_lock } = tm
+    let TxManager { next_tx_id, commit_ts, schema_version, next_table_id, next_index_id, visible_ts, snaps, unslotted, halted, writers, ckpt_closed, streaming, ckpt_lock } = tm
     Shared.release_atomic(move next_tx_id)
     Shared.release_atomic(move commit_ts)
     Shared.release_atomic(move schema_version)
     Shared.release_atomic(move next_table_id)
     Shared.release_atomic(move next_index_id)
-    Shared.release_atomic(move active_rr_txs)
-    Shared.release_atomic(move oldest_rr_ts)
+    Shared.release_atomic(move visible_ts)
+    Shared.release(move snaps)
+    Shared.release_atomic(move unslotted)
+    Shared.release_atomic(move halted)
     Shared.release_atomic(move writers)
     Shared.release_atomic(move ckpt_closed)
     Shared.release_atomic(move streaming)
@@ -2204,26 +2184,68 @@ pub fn TxManager.wait_writers(tm: TxManager) {
     }
 }
 
-@inline
-pub fn TxManager.has_rr_txs(tm: TxManager) -> bool {
-    s_atomic_load_u64(tm.active_rr_txs, .Acquire) > 0
-}
-
-pub fn TxManager.enter_rr(tm: TxManager) {
-    let old = s_atomic_add_u64(tm.active_rr_txs, 1, .AcqRel)
-    if old == 0 {
-        s_atomic_store_u64(tm.oldest_rr_ts, TxManager.snapshot_ts(tm), .Release)
+/// Take a snapshot slot for a session; NO_SLOT when all are in use.
+pub fn TxManager.claim_slot(tm: TxManager) -> u64 {
+    let got = NO_SLOT
+    Shared.with(tm.snaps) { v =>
+        for i in 0..SNAP_SLOTS {
+            if v[i * SNAP_STRIDE].load(.Relaxed) == 0 && v[i * SNAP_STRIDE].compare_exchange(0, 1, .SeqCst, .Relaxed).1 { got = i; return }
+        }
     }
+    got
 }
 
-pub fn TxManager.leave_rr(tm: TxManager) {
-    let old = s_atomic_add_u64(tm.active_rr_txs, 0u64.wrapping_sub(1), .AcqRel)
-    if old <= 1 { s_atomic_store_u64(tm.oldest_rr_ts, std.u64.MAX, .Release) }
+pub fn TxManager.release_slot(tm: TxManager, slot: u64) {
+    if slot != NO_SLOT { Shared.with(tm.snaps) { v => v[slot * SNAP_STRIDE].store(0, .SeqCst) } }
 }
 
-/// Safe timestamp for undo reclamation. No RR transaction means all history is safe.
-pub fn TxManager.safe_undo_ts(tm: TxManager) -> u64 {
-    if !tm.has_rr_txs() { std.u64.MAX } else { s_atomic_load_u64(tm.oldest_rr_ts, .Acquire) }
+/// Take a snapshot and keep every row version it needs until `unpin`.
+@inline
+pub fn TxManager.pin(tm: TxManager, slot: u64) -> u64 {
+    if slot == NO_SLOT { let _ = s_atomic_add_u64(tm.unslotted, 1, .SeqCst) }
+    else { Shared.with(tm.snaps) { v => v[slot * SNAP_STRIDE].store(s_atomic_load_u64(tm.visible_ts, .SeqCst) + 1, .SeqCst) } }
+    // Read again after announcing: a clean-up that missed the announcement used an older limit.
+    s_atomic_load_u64(tm.visible_ts, .SeqCst)
+}
+
+@inline
+pub fn TxManager.unpin(tm: TxManager, slot: u64) {
+    if slot == NO_SLOT { let _ = s_atomic_add_u64(tm.unslotted, 0u64.wrapping_sub(1), .SeqCst) }
+    else { Shared.with(tm.snaps) { v => v[slot * SNAP_STRIDE].store(1, .Release) } }
+}
+
+/// Every current and future snapshot is at least this new.
+pub fn TxManager.safe_ts(tm: TxManager) -> u64 {
+    let safe = s_atomic_load_u64(tm.visible_ts, .SeqCst)
+    if s_atomic_load_u64(tm.unslotted, .SeqCst) != 0 { return 0 }
+    Shared.with(tm.snaps) { v =>
+        for i in 0..SNAP_SLOTS {
+            let x = v[i * SNAP_STRIDE].load(.SeqCst)
+            if x > 1 && x - 1 < safe { safe = x - 1 }
+        }
+    }
+    safe
+}
+
+/// Wait until every snapshot includes commit `ts`; false when the database was halted instead.
+pub fn TxManager.wait_visible(tm: TxManager, ts: u64) -> bool {
+    let spins: u64 = 0
+    while s_atomic_load_u64(tm.visible_ts, .Acquire) < ts {
+        if s_atomic_load_u64(tm.halted, .Acquire) != 0 { return false }
+        spins += 1
+        if spins < 512 { continue }
+        let f = std.sync.WaitFlag.new()
+        let _ = f.wait_timeout(20_000)
+        std.sync.WaitFlag.close(move f)
+    }
+    true
+}
+
+/// Make commit `ts` part of new snapshots, after all earlier ones.
+pub fn TxManager.publish(tm: TxManager, ts: u64) -> bool {
+    if !tm.wait_visible(ts - 1) { return false }
+    s_atomic_store_u64(tm.visible_ts, ts, .SeqCst)
+    true
 }
 
 @inline
@@ -2231,8 +2253,9 @@ pub fn TxManager.alloc_tx(tm: TxManager) -> u64 {
     s_atomic_add_u64(tm.next_tx_id, 1, .Relaxed)
 }
 
+/// Newest commit time given out. Only a snapshot while the write gate is closed (checkpoint, DDL).
 @inline
-pub fn TxManager.snapshot_ts(tm: TxManager) -> u64 {
+pub fn TxManager.latest_ts(tm: TxManager) -> u64 {
     s_atomic_load_u64(tm.commit_ts, .Acquire)
 }
 

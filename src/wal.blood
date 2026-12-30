@@ -139,8 +139,11 @@ pub struct WalCore {
     pub bytes_written: u64 = 0
     pub enabled: bool = true
     pub flush_generation: u64 = 0
-    pub err_epoch: u64 = 0
+    /// A write or fsync failed. What reached the disk is unknown, so nothing more is written.
+    pub failed: bool = false
 }
+
+priv fn wal_failed() -> std.sys.IoError { std.sys.IoError { kind: .Other { code: 5 }, path: "wal.bpg" } }
 
 /// Thread-safe handle to the WAL group-commit coordinator.
 /// Each thread holds its own append handle OR opens the WAL file descriptor per flush / via WalIo.
@@ -181,7 +184,6 @@ pub fn WalWriter.open(path: str, initial_lsn: u64, sync_on: bool) -> WalWriter n
         bytes_written: 0,
         enabled: true,
         flush_generation: 0,
-        err_epoch: 0,
     }
     WalWriter {
         core: Shared.new_mutex(move core),
@@ -207,7 +209,6 @@ pub fn WalWriter.memory() -> WalWriter {
         bytes_written: 0,
         enabled: false,
         flush_generation: 0,
-        err_epoch: 0,
     }
     WalWriter {
         core: Shared.new_mutex(move core),
@@ -297,7 +298,9 @@ pub fn WalWriter.settle(w: WalWriter, target_lsn: u64, sync_override: Option<boo
     let leader_end: u64 = 0
     let leader_buf = std.bytes.Bytes.new()
     let sync_mode: std.os.SyncMode = .Ordered
+    let failed = false
     Shared.with_mutex(w.core) { mut c =>
+        if c.failed { failed = true; return }
         do_sync = sync_override ?? c.default_sync
         sync_mode = c.sync_mode
         // Flush immediately if sync requested, or if async buffer exceeded 64KB
@@ -309,6 +312,7 @@ pub fn WalWriter.settle(w: WalWriter, target_lsn: u64, sync_override: Option<boo
             leader_buf = std.mem.replace(mut c.pending, std.mem.replace(mut c.spare, std.bytes.Bytes.new()))
         }
     }
+    if failed { fail wal_failed() }
     if become_leader { w.flush_as_leader(mut leader_buf, leader_end, do_sync, sync_mode)? }
     if !do_sync { return }
 
@@ -322,6 +326,7 @@ pub fn WalWriter.settle(w: WalWriter, target_lsn: u64, sync_override: Option<boo
         let sm: std.os.SyncMode = .Ordered
         Shared.with_mutex(w.core) { mut c =>
             if s_atomic_load_u64(w.durable_lsn, .Acquire) >= target_lsn { return }
+            if c.failed { failed = true; return }
             if !c.flushing && c.pending.len() > 0 {
                 take_lead = true
                 c.flushing = true
@@ -333,6 +338,12 @@ pub fn WalWriter.settle(w: WalWriter, target_lsn: u64, sync_override: Option<boo
             } else {
                 my_flags.push_linear(c.wait_flag.share())
             }
+        }
+        if failed {
+            Vec.drain_with(move my_flags) { move wf =>
+                Shared.release_with(move wf) { move f => std.sync.WaitFlag.close(move f) }
+            }
+            fail wal_failed()
         }
         if take_lead {
             Vec.drain_with(move my_flags) { move wf =>
@@ -396,15 +407,8 @@ priv fn WalWriter.flush_as_leader(
                 s_atomic_store_u64(w.durable_lsn, batch_end_lsn, .Release)
             }
         } else {
-            // Preserve the failed bytes ahead of anything appended while the
-            // write was in flight. They must be retried by a later leader.
-            let retry = std.bytes.Bytes.with_capacity(buf.len() + c.pending.len())
-            retry.push_bytes(buf.view_of())
-            retry.push_bytes(c.pending.view_of())
-            buf.clear()
-            let old_pending = std.mem.replace(mut c.pending, move retry)
-            c.spare = std.mem.replace(mut buf, old_pending)
-            c.err_epoch += 1
+            c.failed = true
+            c.pending.clear()
         }
         c.flush_generation += 1
         let fresh = Shared.new(std.sync.WaitFlag.new())
@@ -441,6 +445,7 @@ priv fn WalWriter.sync_only(
 pub fn WalWriter.flush_all(w: WalWriter) needs { std.sys.Fs } fails { std.sys.IoError } {
     loop {
         let enabled = false
+        let failed = false
         let become_leader = false
         let waiting = false
         let buf = std.bytes.Bytes.new()
@@ -450,6 +455,7 @@ pub fn WalWriter.flush_all(w: WalWriter) needs { std.sys.Fs } fails { std.sys.Io
         Shared.with_mutex(w.core) { mut c =>
             enabled = c.enabled
             if !enabled { return }
+            if c.failed { failed = true; return }
             if c.flushing {
                 waiting = true
                 waiters.push_linear(c.wait_flag.share())
@@ -461,10 +467,11 @@ pub fn WalWriter.flush_all(w: WalWriter) needs { std.sys.Fs } fails { std.sys.Io
                 buf = std.mem.replace(mut c.pending, std.mem.replace(mut c.spare, std.bytes.Bytes.new()))
             }
         }
-        if !enabled {
+        if !enabled || failed {
             Vec.drain_with(move waiters) { move flag =>
                 Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) }
             }
+            if failed { fail wal_failed() }
             return
         }
         if become_leader {

@@ -352,6 +352,7 @@ priv fn cleanup_conn_state(
 ) needs { std.sys.Fs } {
     abort_copy_opt(move cs_opt, db, mut sess)
     rollback_tx(db, mut sess)
+    snap_close(db, mut sess)
     flush_local_queries(db, mut sess)
     ConnTableCache.release(move tcache)
     let _ = s_atomic_add_u64(db.active_conns, 0u64.wrapping_sub(1), .Relaxed)

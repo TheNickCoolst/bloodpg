@@ -55,6 +55,57 @@ pub struct SessionState {
     pub gucs: Map<str, str> = Map.new()
     /// This session is inside the write gate (see TxManager.enter_write).
     pub gated: bool = false
+    /// Snapshot of the running statement, or of the whole transaction above READ COMMITTED.
+    pub snap_ts: u64 = 0
+    pub pinned: bool = false
+    pub snap_slot: u64 = NO_SLOT
+    /// Newest commit this session built on that may not be visible to new snapshots yet.
+    pub dep_ts: u64 = 0
+}
+
+/// Fix the snapshot of a statement; nested statements share it. Returns false if one is already fixed.
+@inline
+pub fn snap_enter(db: Database, mut sess: SessionState) -> bool {
+    if sess.pinned { return false }
+    if sess.snap_slot == NO_SLOT { sess.snap_slot = db.tx_mgr.claim_slot() }
+    // A later statement must see everything an earlier one of this session was based on.
+    if sess.dep_ts != 0 { let _ = db.tx_mgr.wait_visible(sess.dep_ts); sess.dep_ts = 0 }
+    sess.snap_ts = db.tx_mgr.pin(sess.snap_slot)
+    sess.pinned = true
+    true
+}
+
+@inline
+pub fn snap_leave(db: Database, mut sess: SessionState, own: bool) {
+    if !own || (sess.tx.active && !(sess.tx.isolation is .ReadCommitted)) { return }
+    snap_drop(db, mut sess)
+}
+
+@inline
+priv fn snap_drop(db: Database, mut sess: SessionState) {
+    if !sess.pinned { return }
+    db.tx_mgr.unpin(sess.snap_slot)
+    sess.pinned = false
+}
+
+/// The session ends: give its snapshot slot back.
+pub fn snap_close(db: Database, mut sess: SessionState) {
+    snap_drop(db, mut sess)
+    db.tx_mgr.release_slot(sess.snap_slot)
+    sess.snap_slot = NO_SLOT
+}
+
+/// Make a stamped commit as durable as requested and then visible. Its row locks are already
+/// released: whoever builds on it comes later in the WAL and becomes visible later.
+priv fn finish_commit(db: Database, sess: SessionState, ts: u64, lsn: u64) needs { std.sys.Fs } fails { PgError } {
+    if lsn != 0 && (try db.wal.settle(lsn, .Some(sess.sync_commit))) is .Err(_) {
+        s_atomic_store_u64(db.tx_mgr.halted, 1, .SeqCst)
+    }
+    if s_atomic_load_u64(db.tx_mgr.halted, .Acquire) != 0 || !db.tx_mgr.publish(ts) { fail wal_halted() }
+}
+
+priv fn wal_halted() -> PgError {
+    pg_err("58030", "could not write WAL; the change is not confirmed and the database accepts no more changes until it is restarted")
 }
 
 pub fn SessionState.new(sync_commit: bool, pid: i32, db_name: str) -> SessionState {
@@ -284,10 +335,9 @@ pub fn begin_tx(db: Database, mut sess: SessionState, isolation: IsolationLevel,
     sess.tx.active = true
     sess.tx.implicit = implicit
     sess.tx.tx_id = db.tx_mgr.alloc_tx()
-    sess.tx.snap_ts = db.tx_mgr.snapshot_ts()
     sess.tx.isolation = isolation
     sess.tx.start_us = std.time.wall_ns() / 1000
-    if !(isolation is .ReadCommitted) { db.tx_mgr.enter_rr() }
+    if !(isolation is .ReadCommitted) { let _ = snap_enter(db, mut sess) }
 }
 
 /// Autocommit statements run in their own transaction, so they apply completely or not at all.
@@ -436,15 +486,13 @@ priv fn exec_cached_point_select(
     for i in 0..out_names.len() {
         cols.push((out_names[i].clone(), out_oids[i]))
     }
-    let snap = if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) {
-        sess.tx.snap_ts
-    } else {
-        db.tx_mgr.snapshot_ts()
-    }
+    let pin = snap_enter(db, mut sess)
+    let snap = sess.snap_ts
     let my_tx = if sess.tx.active { sess.tx.tx_id } else { 0 }
     let rows: Vec<Vec<Value>> = []
     if is_int_pk {
         let .Int(pk_i) = pk_val else {
+            snap_leave(db, mut sess, pin)
             Table.release(move t)
             fail pg_err("42804", "integer primary key requires an integer parameter")
         }
@@ -479,6 +527,7 @@ priv fn exec_cached_point_select(
         }
     }
     let _ = pk_col
+    snap_leave(db, mut sess, pin)
     Table.release(move t)
     let tag = if rows.len() == 1 { "SELECT 1" } else { "SELECT 0" }
     QueryResult { cols, rows, tag, copy_out: std.bytes.Bytes.new() }
@@ -511,15 +560,25 @@ priv fn exec_cached_point_update_add_tbl(
     pk_val: i64,
     is_delta: bool,
 ) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if s_atomic_load_u64(db.tx_mgr.halted, .Relaxed) != 0 { fail wal_halted() }
     let own = gate_enter(db, mut sess)
-    let settle_lsn: u64 = 0
-    let res = try point_update_locked(db, mut sess, t, table_id, target_col, delta, pk_val, is_delta, mut settle_lsn)
+    let commit: (u64, u64) = (0, 0)
+    let res = try point_update_locked(db, mut sess, t, table_id, target_col, delta, pk_val, is_delta, mut commit)
     gate_leave(db, mut sess, own)
-    if settle_lsn != 0 {
-        // The record is already ordered in the WAL; only durability is still outstanding.
-        db.wal.settle(settle_lsn, .Some(sess.sync_commit)) catch { _ => fail pg_err("58030", "could not write WAL; the outcome of this UPDATE is unknown") }
+    if commit.0 != 0 {
+        finish_commit(db, sess, commit.0, commit.1)?
+        let si = pk_shard_for_int(pk_val)
+        let gc = false
+        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh => gc = sh.needs_gc() }
+        if gc { gc_shard(db, t, si) }
     }
     res?
+}
+
+priv fn gc_shard(db: Database, t: Table, si: u64) {
+    let schema = t.schema_copy()
+    let safe = db.tx_mgr.safe_ts()
+    Shared.with_mutex(t.shards.view_linear()[si]) { mut sh => sh.gc_undo(schema, safe) }
 }
 
 priv fn point_update_locked(
@@ -531,7 +590,7 @@ priv fn point_update_locked(
     delta: i64,
     pk_val: i64,
     is_delta: bool,
-    mut settle_lsn: u64,
+    mut commit: (u64, u64),
 ) -> u64 needs { std.tasks.Tasks } fails { PgError } {
     let is_temp = t.is_temp
     let si = pk_shard_for_int(pk_val)
@@ -553,7 +612,7 @@ priv fn point_update_locked(
                     state = if rr { 2 } else { 1 }
                     return
                 }
-                if rr && (f & ROW_COMMITTED) != 0 && sh.blocks[bi].get_xmin(sl) > sess.tx.snap_ts {
+                if rr && (f & ROW_COMMITTED) != 0 && sh.blocks[bi].get_xmin(sl) > sess.snap_ts {
                     state = 2
                     return
                 }
@@ -571,20 +630,23 @@ priv fn point_update_locked(
                     _ => (std.i64.MIN, std.i64.MAX)
                 }
                 if next < lo || next > hi { state = 3; return }
+                let seen = sh.blocks[bi].get_xmin(sl)
+                if seen > sess.dep_ts { sess.dep_ts = seen }
                 if autocommit {
                     let commit_ts = db.tx_mgr.alloc_commit_ts()
-                    let _ = sh.update_col_inplace_ex(lr, target_col, .Int(next), 0, commit_ts, db.tx_mgr.has_rr_txs())
+                    commit.0 = commit_ts
+                    sh.update_col(lr, target_col, .Int(next), 0, commit_ts)
                     if !is_temp {
                         // Append while the row is locked: WAL order must equal update order.
                         let wb = std.bytes.Bytes.with_capacity(160)
                         let wtx = db.tx_mgr.alloc_tx()
                         append_point_update_wal(mut wb, wtx, table_id, si, lr, target_col, next)
                         let _ = frame_wal_record(mut wb, wtx, WAL_COMMIT, b"")
-                        settle_lsn = db.wal.append_buffered(mut wb)
+                        commit.1 = db.wal.append_buffered(mut wb)
                     }
                 } else {
                     let undo_mark = sh.blocks[bi].get_undo(sl)
-                    let _ = sh.update_col_inplace_ex(lr, target_col, .Int(next), my_tx, 0, false)
+                    sh.update_col(lr, target_col, .Int(next), my_tx, 0)
                     if !is_temp { append_point_update_wal(mut sess.tx.wal_buf, my_tx, table_id, si, lr, target_col, next) }
                     sess.tx.touched.push(TxTouchedRow { table_id, shard_idx: si, local_row: lr, undo_mark })
                 }
@@ -1034,18 +1096,15 @@ priv fn write_point_select_wire_tbl(
     mut out: std.bytes.Bytes,
     emit_row_desc: bool,
 ) fails { PgError } {
-    let snap = if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) {
-        sess.tx.snap_ts
-    } else {
-        db.tx_mgr.snapshot_ts()
-    }
+    let pin = snap_enter(db, mut sess)
+    let snap = sess.snap_ts
     let my_tx = if sess.tx.active { sess.tx.tx_id } else { 0 }
     if emit_row_desc {
         write_pg_row_desc_fast(mut out, out_names, out_oids)
     }
     let found = false
     if is_int_pk {
-        let pk_i = match pk_val { .Int(n) => n, _ => fail pg_err("22P02", "invalid input syntax for integer") }
+        let pk_i = match pk_val { .Int(n) => n, _ => { snap_leave(db, mut sess, pin); fail pg_err("22P02", "invalid input syntax for integer") } }
         let si = pk_shard_for_int(pk_i)
         Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
             if sh.pk_int.get(pk_i) is .Some(lr) {
@@ -1124,6 +1183,7 @@ priv fn write_point_select_wire_tbl(
             }
         }
     }
+    snap_leave(db, mut sess, pin)
     if found { write_pg_cmd_complete_fast(mut out, "SELECT 1") }
     else { write_pg_cmd_complete_fast(mut out, "SELECT 0") }
 }
@@ -1284,7 +1344,10 @@ pub fn exec_stmt(
     let full: Vec<Value> = Vec.with_capacity(params.len() + 1)
     for v in params { full.push(v.clone()) }
     full.push(.TsTz(if sess.tx.active { sess.tx.start_us } else { std.time.wall_ns() / 1000 }))
-    exec_stmt_inner(db, mut sess, stmt, full.view_of())?
+    let pin = snap_enter(db, mut sess)
+    let res = try exec_stmt_inner(db, mut sess, stmt, full.view_of())
+    snap_leave(db, mut sess, pin)
+    res?
 }
 
 /// Tables a DDL statement rewrites or removes; it must not run into uncommitted rows there.
@@ -1726,55 +1789,65 @@ pub fn commit_tx_cached(db: Database, mut sess: SessionState, mut tcache: ConnTa
         rollback_tx(db, mut sess)
         return
     }
+    let writes = sess.tx.touched.len() > 0 || sess.tx.touched_ranges.len() > 0 || sess.tx.wal_buf.len() > 0 || sess.tx.has_streamed_wal
+    if !writes {
+        // What this transaction saw must be confirmed before its client learns about it.
+        let ok = sess.dep_ts == 0 || db.tx_mgr.wait_visible(sess.dep_ts)
+        sess.dep_ts = 0
+        sess.tx.reset()
+        snap_drop(db, mut sess)
+        if !ok { fail wal_halted() }
+        return
+    }
+    if s_atomic_load_u64(db.tx_mgr.halted, .Relaxed) != 0 {
+        rollback_tx(db, mut sess)
+        fail wal_halted()
+    }
     let own = gate_enter(db, mut sess)
     let tx_id = sess.tx.tx_id
+    let lsn: u64 = 0
     if sess.tx.wal_buf.len() > 0 || sess.tx.has_streamed_wal {
         let _ = frame_wal_record(mut sess.tx.wal_buf, tx_id, WAL_COMMIT, b"")
-        let _ = db.wal.append(mut sess.tx.wal_buf, .Some(sess.sync_commit)) catch {
-            _ => {
-                rollback_tx(db, mut sess)
-                gate_leave(db, mut sess, own)
-                fail pg_err("58030", "could not write WAL during COMMIT; transaction rolled back")
-            }
-        }
+        lsn = db.wal.append_buffered(mut sess.tx.wal_buf)
     }
+    // From here on the transaction is committed: its place in the WAL is fixed.
     let commit_ts = db.tx_mgr.alloc_commit_ts()
-    let keep_undo = db.tx_mgr.has_rr_txs()
     let cur_ver = s_atomic_load_u64(db.tx_mgr.schema_version, .Acquire)
+    let tables: Vec<u32> = []
     for rg in sess.tx.touched_ranges {
         if tcache.ensure_table(db, rg.table_id, cur_ver) is .Some(tidx) {
             let tv = tcache.tables.view_linear()
+            let gone: u64 = 0
             Shared.with_mutex(tv[tidx].shards.view_linear()[rg.shard_idx]) { mut sh =>
-                sh.commit_range_fast(rg.block_idx, rg.start_slot, rg.count, tx_id, commit_ts, keep_undo)
+                gone = sh.commit_range(rg.block_idx, rg.start_slot, rg.count, tx_id, commit_ts)
             }
+            if gone > 0 { let _ = s_atomic_add_u64(tv[tidx].row_count, 0u64.wrapping_sub(gone), .Relaxed) }
         }
     }
+    let gc = false
     for tr in sess.tx.touched {
         if tcache.ensure_table(db, tr.table_id, cur_ver) is .Some(tidx) {
             let was_del = false
             let tv = tcache.tables.view_linear()
             Shared.with_mutex(tv[tidx].shards.view_linear()[tr.shard_idx]) { mut sh =>
-                was_del = sh.commit_row_fast(tr.local_row, tx_id, commit_ts, keep_undo)
-                if !keep_undo && sh.undo_log.len() > 64 && !db.tx_mgr.has_rr_txs() {
-                    sh.reset_undo_if_clean()
-                }
+                was_del = sh.commit_row(tr.local_row, tx_id, commit_ts)
+                if !gc && sh.needs_gc() { gc = true }
             }
-            if was_del {
-                let s = tv[tidx].schema_copy()
-                Shared.with_mutex(tv[tidx].shards.view_linear()[tr.shard_idx]) { mut sh =>
-                    sh.commit_deleted_pk(s, tr.local_row)
-                }
-                let _ = s_atomic_add_u64(tv[tidx].row_count, 0u64.wrapping_sub(1), .Relaxed)
-            }
+            if was_del { let _ = s_atomic_add_u64(tv[tidx].row_count, 0u64.wrapping_sub(1), .Relaxed) }
+            if !tables.contains(tr.table_id) { tables.push(tr.table_id) }
         }
     }
     end_streaming(db, mut sess)
-    if !(sess.tx.isolation is .ReadCommitted) {
-        db.tx_mgr.leave_rr()
-        db.gc_all_undo()
-    }
     sess.tx.reset()
+    sess.dep_ts = 0
     gate_leave(db, mut sess, own)
+    snap_drop(db, mut sess)
+    finish_commit(db, sess, commit_ts, lsn)?
+    if gc {
+        for tid in tables {
+            if tcache.ensure_table(db, tid, cur_ver) is .Some(tidx) { db.gc_table(tcache.tables.view_linear()[tidx], true) }
+        }
+    }
 }
 
 /// The commit (or abort) decision for bulk rows that went to the WAL early has been made.
@@ -1831,9 +1904,9 @@ pub fn rollback_tx(db: Database, mut sess: SessionState) {
     let own = gate_enter(db, mut sess)
     undo_touched(db, mut sess, 0, 0)
     end_streaming(db, mut sess)
-    if !(sess.tx.isolation is .ReadCommitted) { db.tx_mgr.leave_rr() }
     sess.tx.reset()
     gate_leave(db, mut sess, own)
+    snap_drop(db, mut sess)
 }
 
 /// Insert one row inside the open transaction and the write gate.
@@ -1952,10 +2025,9 @@ priv fn add_index_entries(
                     }
                 }
             }
-            let may_rebuild = !db.tx_mgr.has_rr_txs()
             for i in 0..set.list.len() {
                 if !index_affected(set.list[i].schema, changed) { continue }
-                if set.list[i].key_of(row) is .Some(k) { t.index_add(mut set.list[i], k, gid, may_rebuild) }
+                if set.list[i].key_of(row) is .Some(k) { t.index_add(mut set.list[i], k, gid) }
             }
         }
         if state == 0 { return }
@@ -2026,8 +2098,9 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
             ns.reserve_pk_int(per_shard)
             raw_fresh.push(move ns)
         }
-        let snap = db.tx_mgr.snapshot_ts()
-        let migrate_cts = db.tx_mgr.alloc_commit_ts()
+        // The rows only move: every snapshot keeps seeing them.
+        let snap = db.tx_mgr.latest_ts()
+        let migrate_cts: u64 = 1
         let old_sv = t.shards.view_linear()
         let valid_pk = true
         let count: u64 = 0
@@ -2085,6 +2158,8 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
                 dst.blocks = src.blocks
                 dst.free_slots = src.free_slots
                 dst.undo_log = src.undo_log
+                dst.undo_free = []
+                dst.dead_rows = []
                 dst.pk_int = src.pk_int
                 dst.pk_text = src.pk_text
                 dst.live_rows = src.live_rows
@@ -2142,7 +2217,7 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
     // Build fresh destination shards after validation. Reserve from the row
     // estimate and migrate once. The previous implementation scanned every row
     // once to count shard sizes, then scanned it again to copy it.
-    let snap = db.tx_mgr.snapshot_ts()
+    let snap = db.tx_mgr.latest_ts()
     let ncols = new_schema.cols.len()
     let old_sv = t.shards.view_linear()
     let fresh: Vec<Shared<Mutex<TableShard>>> = Vec.new_linear()
@@ -2150,7 +2225,7 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
         fresh.push_linear(Shared.new_mutex(TableShard.new()))
     }
     let count: u64 = 0
-    let migrate_cts = db.tx_mgr.alloc_commit_ts()
+    let migrate_cts: u64 = 1
     let scan_buf: Vec<Value> = []
     for si in 0..old_sv.len() {
         Shared.with_mutex(old_sv[si]) { mut sh =>
@@ -2174,6 +2249,8 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
                 dst.blocks = std.mem.replace(mut src.blocks, [])
                 dst.free_slots = std.mem.replace(mut src.free_slots, [])
                 dst.undo_log = std.mem.replace(mut src.undo_log, [])
+                dst.undo_free = []
+                dst.dead_rows = []
                 dst.pk_int = std.mem.replace(mut src.pk_int, IntHashIndex.new())
                 dst.pk_text = std.mem.replace(mut src.pk_text, Map.new())
                 dst.live_rows = src.live_rows
@@ -2443,15 +2520,16 @@ priv fn plan_row(
             let foreign = (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != sess.tx.tx_id
             if rr {
                 // Repeatable Read works on its snapshot; a later change of a matching row is a conflict.
-                if !sh.is_row_visible(bi, sl, sess.tx.tx_id, sess.tx.snap_ts) { return }
-                sh.read_row_mvcc(bi, sl, ncols, sess.tx.tx_id, sess.tx.snap_ts, mut plan.old_row)
-                newer = foreign || ((f & ROW_LOCKED) == 0 && sh.blocks[bi].get_xmin(sl) > sess.tx.snap_ts)
+                if !sh.is_row_visible(bi, sl, sess.tx.tx_id, sess.snap_ts) { return }
+                sh.read_row_mvcc(bi, sl, ncols, sess.tx.tx_id, sess.snap_ts, mut plan.old_row)
+                newer = foreign || ((f & ROW_LOCKED) == 0 && sh.blocks[bi].get_xmin(sl) > sess.snap_ts)
             } else {
                 if foreign { state = 2; return }
                 if (f & ROW_DELETED) != 0 { return }
                 sh.read_row_current(bi, sl, ncols, mut plan.old_row)
             }
             plan.xmin = sh.blocks[bi].get_xmin(sl)
+            if plan.xmin > sess.dep_ts { sess.dep_ts = plan.xmin }
             plan.undo = sh.blocks[bi].get_undo(sl)
             plan.flags = f
             state = 1
@@ -2513,7 +2591,7 @@ priv fn apply_row(db: Database, mut sess: SessionState, t: Table, schema: TableS
         if is_delete || moves {
             sh.delete_row(schema, p.lr, my_tx, 0)
         } else {
-            for ci in changed { let _ = sh.update_col_inplace_ex(p.lr, ci, p.new_row[ci], my_tx, 0, false) }
+            for ci in changed { sh.update_col(p.lr, ci, p.new_row[ci], my_tx, 0) }
         }
     }
     if stale { return false }
@@ -2805,7 +2883,7 @@ priv fn copy_fast_line(line: [u8], schema: TableSchema, delimiter: u8, with_wal:
     }
     if with_wal { wal.put_u32_le(wal_start + 21, (wal.len() - wal_start - WAL_HDR_LEN).to_u32()) }
     // Bulk rows need no undo entry: locked, owned by the transaction and without history.
-    sh.blocks[bi].push_meta(tx_id, ROW_LOCKED, tx_id, NO_UNDO)
+    sh.blocks[bi].push_meta(0, ROW_LOCKED, tx_id, NO_UNDO)
     sh.blocks[bi].dirty_count += 1
     sh.live_rows += 1
 }
@@ -3195,9 +3273,11 @@ priv fn exec_copy_to_bytes(
     let cm = try resolve_columns(schema, col_names)
     let out = std.bytes.Bytes.with_capacity(65536)
     if cm is .Ok(col_map) {
-        let snap = if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) { sess.tx.snap_ts } else { db.tx_mgr.snapshot_ts() }
+        let pin = snap_enter(db, mut sess)
+        let snap = sess.snap_ts
         let my_tx = if sess.tx.active { sess.tx.tx_id } else { 0 }
         let _ = scan_copy_rows(t, schema, col_map, delimiter, my_tx, snap, mut out) { mut _b => true }
+        snap_leave(db, mut sess, pin)
     }
     Table.release(move t)
     let _ = cm?

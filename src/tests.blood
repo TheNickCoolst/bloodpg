@@ -1064,3 +1064,42 @@ test "recovery: rows keep their positions, indexes and values across checkpoint 
         recovery_check(dir, want)?
     }
 }
+
+const SNAP_Q: str = "SELECT (SELECT count(*) FROM m), (SELECT sum(v) FROM m), (SELECT count(*) FROM m WHERE v = 10), (SELECT count(*) FROM m WHERE k = 'a')"
+
+test "mvcc: a running statement keeps its snapshot while others commit, then old versions go away" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let rd = SessionState.new(false, 41, "postgres")
+        let wr = SessionState.new(false, 42, "postgres")
+        let _ = must_q(db, mut wr, "CREATE TABLE m (id int PRIMARY KEY, v int, k text)")
+        let _ = must_q(db, mut wr, "INSERT INTO m SELECT g, 10, 'a' FROM generate_series(1, 100) g")
+        let _ = must_q(db, mut wr, "CREATE INDEX m_v ON m (v)")
+        let _ = must_q(db, mut wr, "CREATE INDEX m_k ON m (k)")
+        let pin = snap_enter(db, mut rd)
+        // Point updates, a multi-row transaction, a delete, a moved key and a reused slot.
+        for i in 0..5 { let _ = must_q(db, mut wr, "UPDATE m SET v = v + 1 WHERE id = ${i + 1}") }
+        let _ = must_q(db, mut wr, "BEGIN")
+        let _ = must_q(db, mut wr, "UPDATE m SET v = 0, k = 'b' WHERE id > 50")
+        let _ = must_q(db, mut wr, "DELETE FROM m WHERE id = 7")
+        let _ = must_q(db, mut wr, "UPDATE m SET id = 1000 WHERE id = 8")
+        let _ = must_q(db, mut wr, "COMMIT")
+        let _ = must_q(db, mut wr, "INSERT INTO m SELECT g, 3, 'c' FROM generate_series(2000, 2200) g")
+        let _ = must_q(db, mut wr, "VACUUM")
+        let old = must_q(db, mut rd, SNAP_Q)
+        let want_old: [i64; 4] = [100, 1000, 100, 100]
+        for c in 0..4 { assert(expect_int(old, 0, c) == want_old[c]) }
+        snap_leave(db, mut rd, pin)
+        let new = must_q(db, mut rd, SNAP_Q)
+        let want_new: [i64; 4] = [300, 1098, 44, 49]
+        for c in 0..4 { assert(expect_int(new, 0, c) == want_new[c]) }
+        let _ = must_q(db, mut wr, "VACUUM")
+        if db.get_table("m") is .Some(t) {
+            for si in 0..TABLE_SHARDS {
+                Shared.with_mutex(t.shards.view_linear()[si]) { mut sh => assert(sh.undo_log.len() == 0 && sh.dead_rows.len() == 0) }
+            }
+            Table.release(move t)
+        }
+        Database.release(move db)
+    }
+}
