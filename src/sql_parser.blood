@@ -941,15 +941,28 @@ priv fn Parser.parse_copy(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
 priv fn Parser.parse_on_conflict(mut p: Parser, src: [u8]) -> OnConflict fails { PgError } {
     if !p.eat_kw(src, "ON") { return .None }
     p.expect_kw(src, "CONFLICT")?
-    if p.at(.LParen) { p.skip_parens()? }
-    else if p.eat_kw(src, "ON") { p.expect_kw(src, "CONSTRAINT")?; let _ = p.parse_ident_lower(src)? }
+    let target: ConflictTarget = .Any
+    if p.at(.LParen) {
+        p.pos += 1
+        let cs: Vec<str> = []
+        loop {
+            cs.push(p.parse_ident_lower(src)?)
+            if !p.at(.Comma) { break }
+            p.pos += 1
+        }
+        p.expect(.RParen)?
+        target = .Columns(move cs)
+    } else if p.eat_kw(src, "ON") {
+        p.expect_kw(src, "CONSTRAINT")?
+        target = .Constraint(p.parse_ident_lower(src)?)
+    }
     p.expect_kw(src, "DO")?
-    if p.eat_kw(src, "NOTHING") { return .DoNothing }
+    if p.eat_kw(src, "NOTHING") { return .DoNothing { target } }
     p.expect_kw(src, "UPDATE")?
     p.expect_kw(src, "SET")?
     let sets = p.parse_assignments(src)?
     let where_expr: Option<Expr> = if p.eat_kw(src, "WHERE") { .Some(p.parse_expr(src)?) } else { .None }
-    .DoUpdate { sets, where_expr }
+    .DoUpdate { target, sets, where_expr }
 }
 
 priv fn Parser.parse_insert(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {

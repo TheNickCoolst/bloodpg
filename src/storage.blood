@@ -738,6 +738,7 @@ pub enum I64Filter {
     None
     Op { col: u64, op: u8, value: i64 }
     Range { col: u64, lo: i64, lo_incl: bool, hi: i64, hi_incl: bool }
+    IsNull { col: u64, negated: bool }
 }
 @inline
 priv fn I64AggPartial.add_nonnull(mut a: I64AggPartial, x: i64) {
@@ -795,8 +796,120 @@ priv fn dense_i64_agg(cb: ColumnBlock, count: u64) -> I64AggPartial {
 }
 
 
+/// Aggregate a nullable numeric column directly from typed storage and null bits
+/// without boxing each row in an `Option`. Single-block i32 sums cannot overflow
+/// i64 (`BLOCK_SIZE <= 4096`).
+@inline
+priv fn nullable_i64_agg(cb: ColumnBlock, count: u64) -> I64AggPartial {
+    if !cb.has_nulls || cb.nulls.len() == 0 { return dense_i64_agg(cb, count) }
+    let a = I64AggPartial.empty()
+    a.rows = count
+    if count == 0 { return a }
+    let nulls = cb.nulls.view_of()
+    if cb.kind is .I32 {
+        let xs = cb.i32s.view_of()
+        let sum: i64 = 0
+        let nonnull: u64 = 0
+        let min_v: i64 = 0
+        let max_v: i64 = 0
+        let has = false
+        let full_words = count >> 6
+        for wi in 0..full_words {
+            let nw = nulls[wi]
+            let base = wi << 6
+            if nw == 0 {
+                for j in 0..64 {
+                    let x = xs[base + j].to_i64()
+                    sum += x
+                    if !has { min_v = x; max_v = x; has = true }
+                    else {
+                        if x < min_v { min_v = x }
+                        if x > max_v { max_v = x }
+                    }
+                }
+                nonnull += 64
+            } else if nw != std.u64.MAX {
+                for j in 0..64 {
+                    if ((nw >> j) & 1) == 0 {
+                        let x = xs[base + j].to_i64()
+                        sum += x
+                        nonnull += 1
+                        if !has { min_v = x; max_v = x; has = true }
+                        else {
+                            if x < min_v { min_v = x }
+                            if x > max_v { max_v = x }
+                        }
+                    }
+                }
+            }
+        }
+        let rem = full_words << 6
+        for sl in rem..count {
+            if ((nulls[sl >> 6] >> (sl & 63)) & 1) == 0 {
+                let x = xs[sl].to_i64()
+                sum += x
+                nonnull += 1
+                if !has { min_v = x; max_v = x; has = true }
+                else {
+                    if x < min_v { min_v = x }
+                    if x > max_v { max_v = x }
+                }
+            }
+        }
+        a.nonnull = nonnull
+        a.sum = sum
+        a.min = min_v
+        a.max = max_v
+        a.has_value = has
+        return a
+    }
+    if cb.kind is .I64 {
+        let xs = cb.i64s.view_of()
+        let full_words = count >> 6
+        for wi in 0..full_words {
+            let nw = nulls[wi]
+            let base = wi << 6
+            if nw == 0 {
+                for j in 0..64 { a.add_nonnull(xs[base + j]) }
+            } else if nw != std.u64.MAX {
+                for j in 0..64 {
+                    if ((nw >> j) & 1) == 0 { a.add_nonnull(xs[base + j]) }
+                }
+            }
+        }
+        let rem = full_words << 6
+        for sl in rem..count {
+            if ((nulls[sl >> 6] >> (sl & 63)) & 1) == 0 { a.add_nonnull(xs[sl]) }
+        }
+        return a
+    }
+    for sl in 0..count {
+        if ((nulls[sl >> 6] >> (sl & 63)) & 1) == 0 { a.add_nonnull(cb.get_i64_fast(sl)) }
+    }
+    a
+}
+
+@inline
+priv fn can_cover_range_i64(
+    b: RowBlock,
+    col: u64,
+    lo: i64,
+    lo_incl: bool,
+    hi: i64,
+    hi_incl: bool,
+) -> bool {
+    let c = b.cols[col]
+    if !c.has_stats || c.has_nulls { return false }
+    let ok_lo = if lo_incl { c.min_i64 >= lo } else { c.min_i64 > lo }
+    let ok_hi = if hi_incl { c.max_i64 <= hi } else { c.max_i64 < hi }
+    ok_lo && ok_hi
+}
+
 @inline
 priv fn i64_filter_match(v: Option<i64>, filter: I64Filter) -> bool {
+    if filter is .IsNull { col: _, negated } {
+        return (v is .None) != negated
+    }
     let x = match v { .Some(n) => n, .None => return false }
     match filter {
         .None => true
@@ -814,6 +927,7 @@ priv fn i64_filter_match(v: Option<i64>, filter: I64Filter) -> bool {
             let upper = !hi_incl && x >= hi || hi_incl && x > hi
             !lower && !upper
         }
+        .IsNull { .. } => false
     }
 }
 
@@ -871,6 +985,7 @@ priv fn filter_match_column(cb: ColumnBlock, slot: u64, filter: I64Filter) -> bo
             let upper = !hi_incl && x >= hi || hi_incl && x > hi
             !lower && !upper
         }
+        .IsNull { col: _, negated } => cb.is_null(slot) != negated
     }
 }
 
@@ -881,6 +996,7 @@ priv fn filter_col(filter: I64Filter) -> Option<u64> {
         .None => .None
         .Op { col, op: _, value: _ } => .Some(col)
         .Range { col, lo: _, lo_incl: _, hi: _, hi_incl: _ } => .Some(col)
+        .IsNull { col, negated: _ } => .Some(col)
     }
 }
 
@@ -902,6 +1018,15 @@ pub fn TableShard.scan_i64_agg(
             match filter {
                 .Range { col, lo, lo_incl, hi, hi_incl } => {
                     if can_skip_range_i64(b, col, lo, true, lo_incl, hi, true, hi_incl) { continue }
+                    if can_cover_range_i64(b, col, lo, lo_incl, hi, hi_incl) {
+                        let vcb = b.cols[val_col]
+                        va.merge(if !vcb.has_nulls { dense_i64_agg(vcb, b.row_count) } else { nullable_i64_agg(vcb, b.row_count) })
+                        if min_max_col is .Some(mc) {
+                            let mcb = b.cols[mc]
+                            ma.merge(if !mcb.has_nulls { dense_i64_agg(mcb, b.row_count) } else { nullable_i64_agg(mcb, b.row_count) })
+                        }
+                        continue
+                    }
                 }
                 .Op { col, op, value } => {
                     let skip = match op {
@@ -915,21 +1040,25 @@ pub fn TableShard.scan_i64_agg(
                     }
                     if skip { continue }
                 }
+                .IsNull { col, negated } => {
+                    let cb = b.cols[col]
+                    let nulls = if !cb.has_nulls { 0 } else { cb.null_count }
+                    let hit = if negated {
+                        if b.row_count >= nulls { b.row_count - nulls } else { 0 }
+                    } else { nulls }
+                    va.rows += hit
+                    continue
+                }
                 .None => {
-                    // The common OLAP path is null-free and unfiltered. It now
-                    // reads the typed vectors directly and avoids per-row Option.
+                    // Unfiltered all-visible blocks bypass per-row Option boxing
+                    // for both null-free and nullable numeric columns.
                     let vcb = b.cols[val_col]
-                    if !vcb.has_nulls {
-                        va.merge(dense_i64_agg(vcb, b.row_count))
-                        if min_max_col is .Some(mc) {
-                            let mcb = b.cols[mc]
-                            if !mcb.has_nulls { ma.merge(dense_i64_agg(mcb, b.row_count)) }
-                            else {
-                                for sl in 0..b.row_count { ma.add(column_i64(mcb, sl)) }
-                            }
-                        }
-                        continue
+                    va.merge(if !vcb.has_nulls { dense_i64_agg(vcb, b.row_count) } else { nullable_i64_agg(vcb, b.row_count) })
+                    if min_max_col is .Some(mc) {
+                        let mcb = b.cols[mc]
+                        ma.merge(if !mcb.has_nulls { dense_i64_agg(mcb, b.row_count) } else { nullable_i64_agg(mcb, b.row_count) })
                     }
+                    continue
                 }
             }
             for sl in 0..b.row_count {
@@ -944,6 +1073,12 @@ pub fn TableShard.scan_i64_agg(
         } else {
             for sl in 0..b.row_count {
                 if !s.is_row_visible(bi, sl, tx_id, snap_ts) { continue }
+                if filter is .IsNull { col, negated } {
+                    let is_n = s.read_col_mvcc(bi, sl, col, tx_id, snap_ts) is .Null
+                    if is_n == negated { continue }
+                    va.rows += 1
+                    continue
+                }
                 let fv = match fcol {
                     .Some(fc) => s.read_col_mvcc(bi, sl, fc, tx_id, snap_ts).as_i64()
                     .None => Option.Some(0i64)
@@ -1141,7 +1276,315 @@ pub fn I64HashAgg.merge(mut h: I64HashAgg, other: I64HashAgg) {
     }
 }
 
+/// Merge a worker aggregate directly when both tables cover the same dense key span.
+/// Falls back to hash-based `merge` if either table degraded.
+pub fn I64HashAgg.merge_dense(mut h: I64HashAgg, other: I64HashAgg) {
+    if !h.dense || !other.dense || h.offset != other.offset || h.slots.len() != other.slots.len() {
+        h.merge(other)
+        return
+    }
+    for i in 0..other.slots.len() {
+        if !other.slots[i].used { continue }
+        if !h.slots[i].used {
+            h.slots[i] = other.slots[i]
+            h.len += 1
+            continue
+        }
+        h.slots[i].count += other.slots[i].count
+        h.slots[i].nonnull += other.slots[i].nonnull
+        if !h.slots[i].has_value {
+            h.slots[i].sum = other.slots[i].sum
+            h.slots[i].has_value = other.slots[i].has_value
+            h.slots[i].overflow = other.slots[i].overflow
+        }
+        else if h.slots[i].overflow || other.slots[i].overflow { h.slots[i].overflow = true }
+        else if other.slots[i].sum > 0 && h.slots[i].sum > std.i64.MAX - other.slots[i].sum { h.slots[i].overflow = true }
+        else if other.slots[i].sum < 0 && h.slots[i].sum < std.i64.MIN - other.slots[i].sum { h.slots[i].overflow = true }
+        else { h.slots[i].sum += other.slots[i].sum }
+    }
+}
+
 pub fn I64HashAgg.finish(move h: I64HashAgg) -> Vec<I64GroupSlot> { h.slots }
+
+/// Mode controlling dense integer group accumulation without transposed boolean flags.
+@derive(Copy)
+pub enum DenseSumMode {
+    CountOnly
+    SumI32Safe
+    SumChecked
+}
+
+/// 24-byte packed group accumulator so random group keys touch one cache line per row
+/// instead of three separate arrays (counts, nonnulls, sums).
+@derive(Copy)
+pub struct DenseAggSlot {
+    pub count: u64 = 0
+    pub nonnull: u64 = 0
+    pub sum: i64 = 0
+}
+
+/// Cache-compact accumulator for dense signed integer GROUP BY keys.
+/// Slot `len - 1` is reserved for NULL.
+/// Uses 8 bytes/slot for `CountOnly` and 24 bytes/slot for SUM (vs 48 bytes in
+/// `I64GroupSlot`), allocating `overflows` lazily only if an i64 sum overflows.
+pub struct DenseI64Group {
+    pub counts: Vec<u64>
+    pub agg_slots: Vec<DenseAggSlot>
+    pub overflows: Vec<u8>
+    pub len: u64
+    pub offset: i64
+    pub mode: DenseSumMode
+    pub has_overflow: bool = false
+}
+
+pub fn DenseI64Group.new(min_key: i64, max_key: i64, mode: DenseSumMode) -> DenseI64Group {
+    let cap = i64_span(min_key, max_key) + 2
+    let is_count = mode is .CountOnly
+    DenseI64Group {
+        counts: if is_count { Vec.filled(cap, 0) } else { [] },
+        agg_slots: if is_count { [] } else { Vec.filled(cap, DenseAggSlot {}) },
+        overflows: [],
+        len: cap,
+        offset: min_key,
+        mode,
+    }
+}
+
+@inline
+priv fn DenseI64Group.add_sum_checked(mut g: DenseI64Group, p: u64, val: i64) {
+    g.agg_slots[p].nonnull += 1
+    if g.has_overflow && g.overflows[p] != 0 { return }
+    let s = g.agg_slots[p].sum
+    if (val > 0 && s > std.i64.MAX - val) || (val < 0 && s < std.i64.MIN - val) {
+        if g.overflows.len() == 0 { g.overflows = Vec.filled(g.len, 0) }
+        g.overflows[p] = 1
+        g.has_overflow = true
+    } else {
+        g.agg_slots[p].sum = s + val
+    }
+}
+
+pub fn DenseI64Group.merge_from(mut g: DenseI64Group, other: DenseI64Group) {
+    let n = g.len
+    match g.mode {
+        .CountOnly => {
+            for i in 0..n { g.counts[i] += other.counts[i] }
+        }
+        .SumI32Safe => {
+            for i in 0..n {
+                g.agg_slots[i].count += other.agg_slots[i].count
+                g.agg_slots[i].nonnull += other.agg_slots[i].nonnull
+                g.agg_slots[i].sum += other.agg_slots[i].sum
+            }
+        }
+        .SumChecked => {
+            for i in 0..n {
+                let oc = other.agg_slots[i].count
+                if oc == 0 { continue }
+                g.agg_slots[i].count += oc
+                let on = other.agg_slots[i].nonnull
+                if on == 0 { continue }
+                g.agg_slots[i].nonnull += on
+                let other_ov = other.has_overflow && other.overflows[i] != 0
+                let self_ov = g.has_overflow && g.overflows[i] != 0
+                if other_ov || self_ov {
+                    if !self_ov {
+                        if g.overflows.len() == 0 { g.overflows = Vec.filled(n, 0) }
+                        g.overflows[i] = 1
+                        g.has_overflow = true
+                    }
+                    continue
+                }
+                let ov = other.agg_slots[i].sum
+                let sv = g.agg_slots[i].sum
+                if (ov > 0 && sv > std.i64.MAX - ov) || (ov < 0 && sv < std.i64.MIN - ov) {
+                    if g.overflows.len() == 0 { g.overflows = Vec.filled(n, 0) }
+                    g.overflows[i] = 1
+                    g.has_overflow = true
+                } else {
+                    g.agg_slots[i].sum = sv + ov
+                }
+            }
+        }
+    }
+}
+
+pub fn TableShard.scan_dense_i64_group_sum(
+    s: TableShard,
+    group_col: u64,
+    val_col: u64,
+    mode: DenseSumMode,
+    tx_id: u64,
+    snap_ts: u64,
+    mut g: DenseI64Group,
+) -> bool {
+    let lim = g.len - 1
+    let off = g.offset
+    let is_count = mode is .CountOnly
+    let i32_safe = mode is .SumI32Safe
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let gcb = b.cols[group_col]
+            let g_has_nulls = gcb.has_nulls && gcb.nulls.len() > 0
+            if is_count {
+                if gcb.kind is .I32 {
+                    let gs = gcb.i32s.view_of()
+                    if !g_has_nulls {
+                        for sl in 0..b.row_count {
+                            let p = i64_span(off, gs[sl].to_i64())
+                            if p >= lim { return false }
+                            g.counts[p] += 1
+                        }
+                    } else {
+                        let gn = gcb.nulls.view_of()
+                        for sl in 0..b.row_count {
+                            if ((gn[sl >> 6] >> (sl & 63)) & 1) != 0 { g.counts[lim] += 1 }
+                            else {
+                                let p = i64_span(off, gs[sl].to_i64())
+                                if p >= lim { return false }
+                                g.counts[p] += 1
+                            }
+                        }
+                    }
+                    continue
+                }
+                if !g_has_nulls {
+                    for sl in 0..b.row_count {
+                        let p = i64_span(off, gcb.get_i64_fast(sl))
+                        if p >= lim { return false }
+                        g.counts[p] += 1
+                    }
+                } else {
+                    for sl in 0..b.row_count {
+                        if gcb.is_null(sl) { g.counts[lim] += 1 }
+                        else {
+                            let p = i64_span(off, gcb.get_i64_fast(sl))
+                            if p >= lim { return false }
+                            g.counts[p] += 1
+                        }
+                    }
+                }
+                continue
+            }
+            let vcb = b.cols[val_col]
+            let v_has_nulls = vcb.has_nulls && vcb.nulls.len() > 0
+            if gcb.kind is .I32 && vcb.kind is .I32 && !g_has_nulls {
+                let gs = gcb.i32s.view_of()
+                let vs = vcb.i32s.view_of()
+                if i32_safe {
+                    if !v_has_nulls {
+                        for sl in 0..b.row_count {
+                            let p = i64_span(off, gs[sl].to_i64())
+                            if p >= lim { return false }
+                            g.agg_slots[p].count += 1
+                            g.agg_slots[p].nonnull += 1
+                            g.agg_slots[p].sum += vs[sl].to_i64()
+                        }
+                    } else {
+                        let vn = vcb.nulls.view_of()
+                        for sl in 0..b.row_count {
+                            let p = i64_span(off, gs[sl].to_i64())
+                            if p >= lim { return false }
+                            g.agg_slots[p].count += 1
+                            if ((vn[sl >> 6] >> (sl & 63)) & 1) == 0 {
+                                g.agg_slots[p].nonnull += 1
+                                g.agg_slots[p].sum += vs[sl].to_i64()
+                            }
+                        }
+                    }
+                    continue
+                }
+                if !v_has_nulls {
+                    for sl in 0..b.row_count {
+                        let p = i64_span(off, gs[sl].to_i64())
+                        if p >= lim { return false }
+                        g.agg_slots[p].count += 1
+                        g.add_sum_checked(p, vs[sl].to_i64())
+                    }
+                } else {
+                    let vn = vcb.nulls.view_of()
+                    for sl in 0..b.row_count {
+                        let p = i64_span(off, gs[sl].to_i64())
+                        if p >= lim { return false }
+                        g.agg_slots[p].count += 1
+                        if ((vn[sl >> 6] >> (sl & 63)) & 1) == 0 {
+                            g.add_sum_checked(p, vs[sl].to_i64())
+                        }
+                    }
+                }
+                continue
+            }
+            if gcb.kind is .I32 && vcb.kind is .I64 && !g_has_nulls {
+                let gs = gcb.i32s.view_of()
+                let vs = vcb.i64s.view_of()
+                if !v_has_nulls {
+                    for sl in 0..b.row_count {
+                        let p = i64_span(off, gs[sl].to_i64())
+                        if p >= lim { return false }
+                        g.agg_slots[p].count += 1
+                        g.add_sum_checked(p, vs[sl])
+                    }
+                    continue
+                }
+                let vn = vcb.nulls.view_of()
+                for sl in 0..b.row_count {
+                    let p = i64_span(off, gs[sl].to_i64())
+                    if p >= lim { return false }
+                    g.agg_slots[p].count += 1
+                    if ((vn[sl >> 6] >> (sl & 63)) & 1) == 0 {
+                        g.add_sum_checked(p, vs[sl])
+                    }
+                }
+                continue
+            }
+            for sl in 0..b.row_count {
+                let p = if g_has_nulls && gcb.is_null(sl) { lim } else {
+                    let idx = i64_span(off, gcb.get_i64_fast(sl))
+                    if idx >= lim { return false }
+                    idx
+                }
+                g.agg_slots[p].count += 1
+                if !v_has_nulls || !vcb.is_null(sl) {
+                    if i32_safe {
+                        g.agg_slots[p].nonnull += 1
+                        g.agg_slots[p].sum += vcb.get_i64_fast(sl)
+                    } else {
+                        g.add_sum_checked(p, vcb.get_i64_fast(sl))
+                    }
+                }
+            }
+            continue
+        }
+        for sl in 0..b.row_count {
+            if s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let gv = s.read_col_mvcc(bi, sl, group_col, tx_id, snap_ts).as_i64()
+                let p = match gv {
+                    .Some(k) => {
+                        let idx = i64_span(off, k)
+                        if idx >= lim { return false }
+                        idx
+                    }
+                    .None => lim
+                }
+                if is_count {
+                    g.counts[p] += 1
+                } else {
+                    g.agg_slots[p].count += 1
+                    if s.read_col_mvcc(bi, sl, val_col, tx_id, snap_ts).as_i64() is .Some(v) {
+                        if i32_safe {
+                            g.agg_slots[p].nonnull += 1
+                            g.agg_slots[p].sum += v
+                        } else {
+                            g.add_sum_checked(p, v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
 
 pub fn TableShard.scan_i64_group_sum(
     s: TableShard,
@@ -1323,6 +1766,510 @@ pub fn TableShard.scan_i64_join_count(s: TableShard, key_col: u64, ht: I64JoinHa
         }
     }
     total
+}
+
+/// Compact bitset for unique integer primary-key join counts (1 bit per key).
+/// Fits 1M sequential keys in 125 KB so build/merge/probe stay cache-resident.
+pub struct I64JoinBitset {
+    pub words: Vec<u64>
+    pub len_bits: u64
+    pub offset: i64
+}
+
+pub fn I64JoinBitset.new(min_key: i64, max_key: i64) -> I64JoinBitset {
+    let len_bits = i64_span(min_key, max_key) + 1
+    let nwords = (len_bits + 63) >> 6
+    I64JoinBitset { words: Vec.filled(nwords, 0), len_bits, offset: min_key }
+}
+
+@inline
+pub fn I64JoinBitset.set(mut b: I64JoinBitset, key: i64) -> bool {
+    let p = i64_span(b.offset, key)
+    if p >= b.len_bits { return false }
+    let wi = p >> 6
+    b.words[wi] = b.words[wi] | (1u64 << (p & 63))
+    true
+}
+
+@inline
+pub fn I64JoinBitset.contains(b: I64JoinBitset, key: i64) -> u64 {
+    let p = i64_span(b.offset, key)
+    if p >= b.len_bits { return 0 }
+    (b.words[p >> 6] >> (p & 63)) & 1
+}
+
+pub fn I64JoinBitset.or_with(mut b: I64JoinBitset, other: I64JoinBitset) {
+    for i in 0..b.words.len() { b.words[i] = b.words[i] | other.words[i] }
+}
+
+pub fn TableShard.scan_i64_join_bitset_build(s: TableShard, key_col: u64, tx_id: u64, snap_ts: u64, mut bs: I64JoinBitset) -> bool {
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let cb = b.cols[key_col]
+            let has_nulls = cb.has_nulls && cb.nulls.len() > 0
+            if cb.kind is .I32 {
+                let xs = cb.i32s.view_of()
+                if !has_nulls {
+                    for sl in 0..b.row_count {
+                        if !bs.set(xs[sl].to_i64()) { return false }
+                    }
+                } else {
+                    let nulls = cb.nulls.view_of()
+                    for sl in 0..b.row_count {
+                        if ((nulls[sl >> 6] >> (sl & 63)) & 1) == 0 && !bs.set(xs[sl].to_i64()) { return false }
+                    }
+                }
+                continue
+            }
+            if cb.kind is .I64 {
+                let xs = cb.i64s.view_of()
+                if !has_nulls {
+                    for sl in 0..b.row_count {
+                        if !bs.set(xs[sl]) { return false }
+                    }
+                } else {
+                    let nulls = cb.nulls.view_of()
+                    for sl in 0..b.row_count {
+                        if ((nulls[sl >> 6] >> (sl & 63)) & 1) == 0 && !bs.set(xs[sl]) { return false }
+                    }
+                }
+                continue
+            }
+            if !has_nulls {
+                for sl in 0..b.row_count {
+                    if !bs.set(cb.get_i64_fast(sl)) { return false }
+                }
+            } else {
+                for sl in 0..b.row_count {
+                    if !cb.is_null(sl) && !bs.set(cb.get_i64_fast(sl)) { return false }
+                }
+            }
+            continue
+        }
+        for sl in 0..b.row_count {
+            if s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = s.read_col_mvcc(bi, sl, key_col, tx_id, snap_ts).as_i64()
+                if k is .Some(v) && !bs.set(v) { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn TableShard.scan_i64_join_bitset_count(s: TableShard, key_col: u64, bs: I64JoinBitset, tx_id: u64, snap_ts: u64) -> u64 {
+    let total: u64 = 0
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let cb = b.cols[key_col]
+            let has_nulls = cb.has_nulls && cb.nulls.len() > 0
+            if cb.kind is .I32 {
+                let xs = cb.i32s.view_of()
+                if !has_nulls {
+                    for sl in 0..b.row_count { total += bs.contains(xs[sl].to_i64()) }
+                } else {
+                    let nulls = cb.nulls.view_of()
+                    for sl in 0..b.row_count {
+                        if ((nulls[sl >> 6] >> (sl & 63)) & 1) == 0 { total += bs.contains(xs[sl].to_i64()) }
+                    }
+                }
+                continue
+            }
+            if cb.kind is .I64 {
+                let xs = cb.i64s.view_of()
+                if !has_nulls {
+                    for sl in 0..b.row_count { total += bs.contains(xs[sl]) }
+                } else {
+                    let nulls = cb.nulls.view_of()
+                    for sl in 0..b.row_count {
+                        if ((nulls[sl >> 6] >> (sl & 63)) & 1) == 0 { total += bs.contains(xs[sl]) }
+                    }
+                }
+                continue
+            }
+            if !has_nulls {
+                for sl in 0..b.row_count { total += bs.contains(cb.get_i64_fast(sl)) }
+            } else {
+                for sl in 0..b.row_count {
+                    if !cb.is_null(sl) { total += bs.contains(cb.get_i64_fast(sl)) }
+                }
+            }
+            continue
+        }
+        for sl in 0..b.row_count {
+            if s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = s.read_col_mvcc(bi, sl, key_col, tx_id, snap_ts).as_i64()
+                if k is .Some(v) { total += bs.contains(v) }
+            }
+        }
+    }
+    total
+}
+
+/// Direct-address map from unique integer join key (build PK) to group key.
+/// `states`: 0 = absent, 1 = non-null group key, 2 = NULL group key.
+pub struct I64JoinGroupMap {
+    pub states: Vec<u8>
+    pub groups: Vec<i64>
+    pub offset: i64
+    pub min_group: i64 = 0
+    pub max_group: i64 = 0
+    pub has_group: bool = false
+}
+
+pub fn I64JoinGroupMap.new(min_key: i64, max_key: i64) -> I64JoinGroupMap {
+    let n = i64_span(min_key, max_key) + 1
+    I64JoinGroupMap {
+        states: Vec.filled(n, 0),
+        groups: Vec.filled(n, 0),
+        offset: min_key,
+    }
+}
+
+@inline
+pub fn I64JoinGroupMap.set(mut m: I64JoinGroupMap, key: i64, group: i64, group_null: bool) -> bool {
+    let p = i64_span(m.offset, key)
+    if p >= m.states.len() || m.states[p] != 0 { return false }
+    if group_null {
+        m.states[p] = 2
+    } else {
+        m.states[p] = 1
+        m.groups[p] = group
+        if !m.has_group {
+            m.min_group = group
+            m.max_group = group
+            m.has_group = true
+        } else {
+            if group < m.min_group { m.min_group = group }
+            if group > m.max_group { m.max_group = group }
+        }
+    }
+    true
+}
+
+pub fn I64JoinGroupMap.merge(mut m: I64JoinGroupMap, other: I64JoinGroupMap) -> bool {
+    if m.offset != other.offset || m.states.len() != other.states.len() { return false }
+    for i in 0..other.states.len() {
+        let st = other.states[i]
+        if st == 0 { continue }
+        if m.states[i] != 0 { return false }
+        m.states[i] = st
+        m.groups[i] = other.groups[i]
+    }
+    if other.has_group {
+        if !m.has_group {
+            m.min_group = other.min_group
+            m.max_group = other.max_group
+            m.has_group = true
+        } else {
+            if other.min_group < m.min_group { m.min_group = other.min_group }
+            if other.max_group > m.max_group { m.max_group = other.max_group }
+        }
+    }
+    true
+}
+
+pub fn TableShard.scan_i64_join_group_build(
+    s: TableShard,
+    key_col: u64,
+    group_col: u64,
+    tx_id: u64,
+    snap_ts: u64,
+    mut map: I64JoinGroupMap,
+) -> bool {
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let kcb = b.cols[key_col]
+            let gcb = b.cols[group_col]
+            if !kcb.has_nulls && !gcb.has_nulls {
+                for sl in 0..b.row_count {
+                    if !map.set(kcb.get_i64_fast(sl), gcb.get_i64_fast(sl), false) { return false }
+                }
+            } else {
+                for sl in 0..b.row_count {
+                    if !kcb.is_null(sl) && !map.set(kcb.get_i64_fast(sl), gcb.get_i64_fast(sl), gcb.is_null(sl)) { return false }
+                }
+            }
+            continue
+        }
+        for sl in 0..b.row_count {
+            if s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = s.read_col_mvcc(bi, sl, key_col, tx_id, snap_ts).as_i64()
+                if k is .Some(kv) {
+                    let g = s.read_col_mvcc(bi, sl, group_col, tx_id, snap_ts).as_i64()
+                    let ok = match g {
+                        .Some(gv) => map.set(kv, gv, false)
+                        .None => map.set(kv, 0, true)
+                    }
+                    if !ok { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn TableShard.scan_dense_i64_join_group_sum(
+    s: TableShard,
+    join_col: u64,
+    val_col: u64,
+    mode: DenseSumMode,
+    map: I64JoinGroupMap,
+    tx_id: u64,
+    snap_ts: u64,
+    mut g: DenseI64Group,
+) -> bool {
+    let n = map.states.len()
+    let moff = map.offset
+    let lim = g.len - 1
+    let goff = g.offset
+    let is_count = mode is .CountOnly
+    let i32_safe = mode is .SumI32Safe
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let jcb = b.cols[join_col]
+            let j_has_nulls = jcb.has_nulls && jcb.nulls.len() > 0
+            let vcb = b.cols[val_col]
+            let v_has_nulls = vcb.has_nulls && vcb.nulls.len() > 0
+            if jcb.kind is .I32 && !j_has_nulls {
+                let js = jcb.i32s.view_of()
+                if is_count {
+                    for sl in 0..b.row_count {
+                        let p = i64_span(moff, js[sl].to_i64())
+                        if p < n {
+                            let st = map.states[p]
+                            if st != 0 {
+                                let gp = if st == 2 { lim } else {
+                                    let idx = i64_span(goff, map.groups[p])
+                                    if idx >= lim { return false }
+                                    idx
+                                }
+                                g.counts[gp] += 1
+                            }
+                        }
+                    }
+                    continue
+                }
+                if vcb.kind is .I32 && !v_has_nulls {
+                    let vs = vcb.i32s.view_of()
+                    for sl in 0..b.row_count {
+                        let p = i64_span(moff, js[sl].to_i64())
+                        if p < n {
+                            let st = map.states[p]
+                            if st != 0 {
+                                let gp = if st == 2 { lim } else {
+                                    let idx = i64_span(goff, map.groups[p])
+                                    if idx >= lim { return false }
+                                    idx
+                                }
+                                g.agg_slots[gp].count += 1
+                                if i32_safe {
+                                    g.agg_slots[gp].nonnull += 1
+                                    g.agg_slots[gp].sum += vs[sl].to_i64()
+                                } else {
+                                    g.add_sum_checked(gp, vs[sl].to_i64())
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+                if vcb.kind is .I32 && v_has_nulls {
+                    let vs = vcb.i32s.view_of()
+                    let vn = vcb.nulls.view_of()
+                    for sl in 0..b.row_count {
+                        let p = i64_span(moff, js[sl].to_i64())
+                        if p < n {
+                            let st = map.states[p]
+                            if st != 0 {
+                                let gp = if st == 2 { lim } else {
+                                    let idx = i64_span(goff, map.groups[p])
+                                    if idx >= lim { return false }
+                                    idx
+                                }
+                                g.agg_slots[gp].count += 1
+                                if ((vn[sl >> 6] >> (sl & 63)) & 1) == 0 {
+                                    if i32_safe {
+                                        g.agg_slots[gp].nonnull += 1
+                                        g.agg_slots[gp].sum += vs[sl].to_i64()
+                                    } else {
+                                        g.add_sum_checked(gp, vs[sl].to_i64())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+                if vcb.kind is .I64 && !v_has_nulls {
+                    let vs = vcb.i64s.view_of()
+                    for sl in 0..b.row_count {
+                        let p = i64_span(moff, js[sl].to_i64())
+                        if p < n {
+                            let st = map.states[p]
+                            if st != 0 {
+                                let gp = if st == 2 { lim } else {
+                                    let idx = i64_span(goff, map.groups[p])
+                                    if idx >= lim { return false }
+                                    idx
+                                }
+                                g.agg_slots[gp].count += 1
+                                g.add_sum_checked(gp, vs[sl])
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
+            for sl in 0..b.row_count {
+                if j_has_nulls && jcb.is_null(sl) { continue }
+                let p = i64_span(moff, jcb.get_i64_fast(sl))
+                if p < n {
+                    let st = map.states[p]
+                    if st != 0 {
+                        let gp = if st == 2 { lim } else {
+                            let idx = i64_span(goff, map.groups[p])
+                            if idx >= lim { return false }
+                            idx
+                        }
+                        if is_count {
+                            g.counts[gp] += 1
+                        } else {
+                            g.agg_slots[gp].count += 1
+                            if !v_has_nulls || !vcb.is_null(sl) {
+                                if i32_safe {
+                                    g.agg_slots[gp].nonnull += 1
+                                    g.agg_slots[gp].sum += vcb.get_i64_fast(sl)
+                                } else {
+                                    g.add_sum_checked(gp, vcb.get_i64_fast(sl))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        for sl in 0..b.row_count {
+            if s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = s.read_col_mvcc(bi, sl, join_col, tx_id, snap_ts).as_i64()
+                if k is .Some(kv) {
+                    let p = i64_span(moff, kv)
+                    if p < n {
+                        let st = map.states[p]
+                        if st != 0 {
+                            let gp = if st == 2 { lim } else {
+                                let idx = i64_span(goff, map.groups[p])
+                                if idx >= lim { return false }
+                                idx
+                            }
+                            if is_count {
+                                g.counts[gp] += 1
+                            } else {
+                                g.agg_slots[gp].count += 1
+                                if s.read_col_mvcc(bi, sl, val_col, tx_id, snap_ts).as_i64() is .Some(vv) {
+                                    if i32_safe {
+                                        g.agg_slots[gp].nonnull += 1
+                                        g.agg_slots[gp].sum += vv
+                                    } else {
+                                        g.add_sum_checked(gp, vv)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn TableShard.scan_i64_join_group_sum(
+    s: TableShard,
+    join_col: u64,
+    val_col: u64,
+    want_sum: bool,
+    map: I64JoinGroupMap,
+    tx_id: u64,
+    snap_ts: u64,
+    mut agg: I64HashAgg,
+) {
+    let n = map.states.len()
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let jcb = b.cols[join_col]
+            let vcb = b.cols[val_col]
+            if !want_sum {
+                if !jcb.has_nulls {
+                    for sl in 0..b.row_count {
+                        let p = i64_span(map.offset, jcb.get_i64_fast(sl))
+                        if p < n {
+                            let st = map.states[p]
+                            if st != 0 { agg.add_raw(map.groups[p], st == 2, 0, true) }
+                        }
+                    }
+                } else {
+                    for sl in 0..b.row_count {
+                        if !jcb.is_null(sl) {
+                            let p = i64_span(map.offset, jcb.get_i64_fast(sl))
+                            if p < n {
+                                let st = map.states[p]
+                                if st != 0 { agg.add_raw(map.groups[p], st == 2, 0, true) }
+                            }
+                        }
+                    }
+                }
+                continue
+            }
+            if !jcb.has_nulls && !vcb.has_nulls {
+                for sl in 0..b.row_count {
+                    let p = i64_span(map.offset, jcb.get_i64_fast(sl))
+                    if p < n {
+                        let st = map.states[p]
+                        if st != 0 { agg.add_raw(map.groups[p], st == 2, vcb.get_i64_fast(sl), false) }
+                    }
+                }
+            } else {
+                for sl in 0..b.row_count {
+                    if !jcb.is_null(sl) {
+                        let p = i64_span(map.offset, jcb.get_i64_fast(sl))
+                        if p < n {
+                            let st = map.states[p]
+                            if st != 0 { agg.add_raw(map.groups[p], st == 2, vcb.get_i64_fast(sl), vcb.is_null(sl)) }
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        for sl in 0..b.row_count {
+            if s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = s.read_col_mvcc(bi, sl, join_col, tx_id, snap_ts).as_i64()
+                if k is .Some(kv) {
+                    let p = i64_span(map.offset, kv)
+                    if p < n {
+                        let st = map.states[p]
+                        if st != 0 {
+                            if want_sum {
+                                let v = s.read_col_mvcc(bi, sl, val_col, tx_id, snap_ts).as_i64()
+                                match v {
+                                    .Some(vv) => agg.add_raw(map.groups[p], st == 2, vv, false)
+                                    .None => agg.add_raw(map.groups[p], st == 2, 0, true)
+                                }
+                            } else {
+                                agg.add_raw(map.groups[p], st == 2, 0, true)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Compact undo log entry for MVCC snapshot reads AND transaction rollback / savepoint undo.
@@ -2223,10 +3170,147 @@ pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex, history: bool) {
     ix.limit = std.num.max(ix.btree.len * 2, 4096)
 }
 
+/// 8-bit LSD radix sort for signed `(i64, u32)` index entries.
+/// Skips every byte whose bits are identical across all keys (`diff_bits`).
+priv fn radix_sort_i64_u32(mut src: Vec<(i64, u32)>, diff_bits: u64) {
+    let n = src.len()
+    if n < 2 || diff_bits == 0 { return }
+    let dst: Vec<(i64, u32)> = Vec.filled(n, (0, 0))
+    let counts: Vec<u64> = Vec.filled(256, 0)
+    let shift: u64 = 0
+    while shift < 64 {
+        if ((diff_bits >> shift) & 0xff) != 0 {
+            for b in 0..256 { counts[b] = 0 }
+            for i in 0..n {
+                let uk = src[i].0.to_u64() ^ 0x8000_0000_0000_0000u64
+                counts[(uk >> shift) & 0xff] += 1
+            }
+            let sum: u64 = 0
+            for b in 0..256 {
+                let c = counts[b]
+                counts[b] = sum
+                sum += c
+            }
+            for i in 0..n {
+                let e = src[i]
+                let uk = e.0.to_u64() ^ 0x8000_0000_0000_0000u64
+                let bucket = (uk >> shift) & 0xff
+                let pos = counts[bucket]
+                dst[pos] = e
+                counts[bucket] = pos + 1
+            }
+            let tmp = std.mem.replace(mut src, std.mem.replace(mut dst, []))
+            dst = move tmp
+        }
+        shift += 8
+    }
+}
+
 priv fn Table.fill_tree(t: Table, mut ix: SecondaryIndex, history: bool) {
     // Entries sorted by their first word; `keys` keeps whole keys if there is more than one word.
     let words = ix.btree.words
     let found: Vec<(i64, u32)> = Vec.with_capacity(s_atomic_load_u64(t.row_count, .Relaxed))
+    if words == 1 && !history && ix.schema.cols.len() == 1 && (ix.kinds[0].0 is .Int2 | .Int4 | .Int8) {
+        let col = ix.schema.cols[0]
+        let null_ids: Vec<u32> = []
+        let first_u: u64 = 0
+        let has_first = false
+        let diff_bits: u64 = 0
+        for si in 0..TABLE_SHARDS {
+            t.shard(si) { mut sh =>
+                for bi in 0..sh.blocks.len() {
+                    let b = sh.blocks[bi]
+                    let cb = b.cols[col]
+                    let has_nulls = cb.has_nulls && cb.nulls.len() > 0
+                    if cb.kind is .I32 {
+                        let xs = cb.i32s.view_of()
+                        if !has_nulls {
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let w = xs[r].to_i64()
+                                let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
+                                if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
+                                found.push((w, short_row(pack_global_row(si, pack_local_row(bi, r)))))
+                            }
+                        } else {
+                            let nulls = cb.nulls.view_of()
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let id = short_row(pack_global_row(si, pack_local_row(bi, r)))
+                                if ((nulls[r >> 6] >> (r & 63)) & 1) != 0 {
+                                    null_ids.push(id)
+                                } else {
+                                    let w = xs[r].to_i64()
+                                    let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
+                                    if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
+                                    found.push((w, id))
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    if cb.kind is .I64 {
+                        let xs = cb.i64s.view_of()
+                        if !has_nulls {
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let v = xs[r]
+                                let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
+                                let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
+                                if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
+                                found.push((w, short_row(pack_global_row(si, pack_local_row(bi, r)))))
+                            }
+                        } else {
+                            let nulls = cb.nulls.view_of()
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let id = short_row(pack_global_row(si, pack_local_row(bi, r)))
+                                if ((nulls[r >> 6] >> (r & 63)) & 1) != 0 {
+                                    null_ids.push(id)
+                                } else {
+                                    let v = xs[r]
+                                    let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
+                                    let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
+                                    if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
+                                    found.push((w, id))
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    for r in 0..b.row_count {
+                        let f = b.flags[r]
+                        if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                        let id = short_row(pack_global_row(si, pack_local_row(bi, r)))
+                        if has_nulls && cb.is_null(r) {
+                            null_ids.push(id)
+                        } else {
+                            let v = cb.get_i64_fast(r)
+                            let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
+                            let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
+                            if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
+                            found.push((w, id))
+                        }
+                    }
+                }
+            }
+        }
+        if found.len() >= 1024 {
+            radix_sort_i64_u32(mut found, diff_bits)
+        } else {
+            found.sort()
+        }
+        if null_ids.len() > 0 {
+            found.reserve(null_ids.len())
+            for id in null_ids { found.push((NULL_WORD, id)) }
+        }
+        ix.btree = BPlusTree.build(1, found.len()) { i => ([found[i].0, 0, 0, 0], found[i].1) }
+        return
+    }
     let keys: Vec<([i64; 4], u32)> = []
     let row: Vec<Value> = []
     for si in 0..TABLE_SHARDS {

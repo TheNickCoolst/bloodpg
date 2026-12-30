@@ -420,10 +420,10 @@ pub fn exec_sql(
                             else { let dv = dv_opt ?? 0
                             let pk_v = pk_opt ?? 0
                             let delta = if is_add { dv } else if is_sub { -dv } else { dv }
-                            let updated = exec_cached_point_update_add(
+                            let done = exec_cached_point_update_add(
                                 db, mut sess, table_id, target_col, delta, pk_v, is_add || is_sub,
                             )?
-                            return [QueryResult.empty(if updated == 1 { "UPDATE 1" } else { "UPDATE 0" })] }
+                            if done is .Some(updated) { return [QueryResult.empty(if updated == 1 { "UPDATE 1" } else { "UPDATE 0" })] } }
                         }
                     }
                     .FastInsert { table_id, col_count, slot_param, slot_const } => {
@@ -539,6 +539,25 @@ priv fn exec_cached_point_select(
     QueryResult { cols, rows, tag, copy_out: std.bytes.Bytes.new() }
 }
 
+/// The point update writes one column and no index entries, so an indexed column takes the general path.
+/// So does a column in the condition of a partial index: it decides whether the row has to be unique.
+priv fn column_is_indexed(t: Table, col: u64) -> bool {
+    if !t.has_indexes() { return false }
+    let found = false
+    Shared.with_mutex(t.indexes) { mut set =>
+        for ix in set.list { if ix.schema.cols.contains(col) || ix.pred_cols.contains(col) { found = true } }
+    }
+    found
+}
+
+priv fn can_point_update(db: Database, table_id: u32, col: u64) -> bool {
+    let .Some(t) = db.get_table_by_id(table_id) else { return false }
+    let ok = !column_is_indexed(t, col)
+    Table.release(move t)
+    ok
+}
+
+/// None: the column is indexed, use the general path.
 priv fn exec_cached_point_update_add(
     db: Database,
     mut sess: SessionState,
@@ -547,7 +566,7 @@ priv fn exec_cached_point_update_add(
     delta: i64,
     pk_val: i64,
     is_delta: bool,
-) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let .Some(t) = db.get_table_by_id(table_id) else {
         fail pg_err("42P01", "relation no longer exists")
     }
@@ -565,9 +584,14 @@ priv fn exec_cached_point_update_add_tbl(
     delta: i64,
     pk_val: i64,
     is_delta: bool,
-) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     if s_atomic_load_u64(db.tx_mgr.halted, .Relaxed) != 0 { fail wal_halted() }
     let own = gate_enter(db, mut sess)
+    // CREATE INDEX holds the gate exclusively, so an index made after planning is seen here.
+    if column_is_indexed(t, target_col) {
+        gate_leave(db, mut sess, own)
+        return .None
+    }
     let commit: (u64, u64) = (0, 0)
     let res = try point_update_locked(db, mut sess, t, table_id, target_col, delta, pk_val, is_delta, mut commit)
     gate_leave(db, mut sess, own)
@@ -578,7 +602,7 @@ priv fn exec_cached_point_update_add_tbl(
         t.shard(si) { mut sh => gc = sh.needs_gc() }
         if gc { gc_shard(db, t, si) }
     }
-    res?
+    .Some(res?)
 }
 
 priv fn gc_shard(db: Database, t: Table, si: u64) {
@@ -874,7 +898,7 @@ priv fn try_build_cached_plan(db: Database, stmt: Stmt, tpl_params: [Value]) -> 
                 .Int2 | .Int4 | .Int8 => true
                 _ => false
             }
-            if !is_int_tc { return .None }
+            if !is_int_tc || !can_point_update(db, tid, tc) { return .None }
             match set_expr {
                 .Bin { op, left: bl, right: br } => {
                     let is_add = op is .Add
@@ -1202,7 +1226,8 @@ priv fn exec_plan_wire(
             let .Some(tidx) = tcache.ensure_table(db, table_id, cur_ver) else {
                 fail pg_err("42P01", "relation no longer exists")
             }
-            let updated = exec_cached_point_update_add_tbl(db, mut sess, tcache.tables.view_linear()[tidx], table_id, target_col, d, pk, is_add || is_sub)?
+            let done = exec_cached_point_update_add_tbl(db, mut sess, tcache.tables.view_linear()[tidx], table_id, target_col, d, pk, is_add || is_sub)?
+            let .Some(updated) = done else { return false }
             write_pg_cmd_complete_fast(mut out, if updated == 1 { "UPDATE 1" } else { "UPDATE 0" })
             true
         }
@@ -1541,6 +1566,8 @@ priv fn exec_stmt_inner(
     if sess.tx.aborted {
         match stmt {
             .Rollback | .RollbackTo(_) => ()
+            // COMMIT ends a failed transaction block as well, by rolling it back.
+            .Commit => { rollback_tx(db, mut sess); return QueryResult.empty("ROLLBACK") }
             _ => fail pg_err("25P02", "current transaction is aborted, commands ignored until end of transaction block")
         }
     }
@@ -2006,6 +2033,115 @@ priv fn index_affected(ix: IndexSchema, changed: Vec<u64>) -> bool {
     false
 }
 
+/// Does a row other than `gid` hold the key of `row` in the unique index `ix`? 0 no, 1 yes (`conflict`
+/// names it), 2 that depends on another transaction.
+priv fn unique_conflict(t: Table, ix: SecondaryIndex, gid: u64, row: [Value], my_tx: u64, mut conflict: u64) -> u8 {
+    let k = ix.key_of(row)
+    let cands: Vec<u64> = []
+    let _ = ix.btree.scan(k, ix.btree.words, k, ix.btree.words, false, std.u64.MAX, mut cands)
+    let other: Vec<Value> = []
+    let before: Vec<Value> = []
+    for g in cands {
+        if g == gid { continue }
+        let lr = global_local(g)
+        let bi = row_block(lr)
+        let sl = row_slot(lr)
+        // 1 the row as it is now; 2 also its committed version, which may still hold the key if
+        // the transaction that changed it rolls back.
+        let versions: u8 = 0
+        t.shard(global_shard(g)) { mut sh =>
+            if bi >= sh.blocks.len() || sl >= sh.blocks[bi].row_count { return }
+            let f = sh.blocks[bi].flags[sl]
+            let foreign = (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != my_tx
+            if !foreign && (f & ROW_DELETED) != 0 { return }
+            sh.read_row_current(bi, sl, row.len(), mut other)
+            if foreign { sh.read_row_mvcc(bi, sl, row.len(), 0, std.u64.MAX - 1, mut before) }
+            versions = if foreign { 2 } else { 1 }
+        }
+        if versions == 0 { continue }
+        if (ix.same_key(row, other.view_of()) && ix.covers(other.view_of()))
+            || (versions == 2 && ix.same_key(row, before.view_of()) && ix.covers(before.view_of())) {
+            conflict = g
+            return versions
+        }
+    }
+    0
+}
+
+/// The unique index an ON CONFLICT target means.
+enum Arbiter {
+    /// Any of them.
+    Any
+    /// The key column rows are distributed by.
+    Key(u64)
+    Index(u32)
+}
+
+priv fn find_arbiter(t: Table, schema: TableSchema, target: ConflictTarget) -> Arbiter fails { PgError } {
+    let found: Option<u32> = .None
+    match target {
+        .Any => return .Any
+        .Constraint(name) => {
+            if schema.pk_col is .Some(pk) && name == "${schema.name}_pkey" { return .Key(pk) }
+            Shared.with_mutex(t.indexes) { mut set =>
+                for ix in set.list { if ix.schema.unique && ix.schema.pred.len() == 0 && ix.schema.name == name { found = .Some(ix.schema.id) } }
+            }
+            if found is .None { fail pg_err_owned("42704", "constraint \"$name\" for table \"${schema.name}\" does not exist") }
+        }
+        .Columns(names) => {
+            let cols: Vec<u64> = []
+            for n in names {
+                let .Some(ci) = schema.find_col(n) else { fail pg_err_owned("42703", "column \"$n\" does not exist") }
+                if !cols.contains(ci) { cols.push(ci) }
+            }
+            if schema.pk_col is .Some(pk) && cols.len() == 1 && cols[0] == pk { return .Key(pk) }
+            Shared.with_mutex(t.indexes) { mut set =>
+                for ix in set.list {
+                    // A partial index would need its condition in the target, which the parser refuses.
+                    if !ix.schema.unique || ix.schema.pred.len() > 0 || ix.schema.cols.len() != cols.len() { continue }
+                    let same = true
+                    for c in ix.schema.cols { if !cols.contains(c) { same = false } }
+                    if same { found = .Some(ix.schema.id) }
+                }
+            }
+            if found is .None { fail pg_err("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification") }
+        }
+    }
+    .Index(found ?? 0)
+}
+
+/// The row that holds the arbiter's key of `row`. None: the duplicate is in another index, or gone by now.
+priv fn arbiter_row(db: Database, mut sess: SessionState, t: Table, schema: TableSchema, arbiter: Arbiter, row: [Value]) -> Option<u64> needs { std.tasks.Tasks } fails { PgError } {
+    let my_tx = sess.tx.tx_id
+    let spins: u64 = 0
+    loop {
+        let state: u8 = 0
+        let holder: u64 = NO_ROW
+        match arbiter {
+            .Any => return .None
+            .Key(pk) => {
+                let si = choose_insert_shard(schema, row, 0)
+                t.shard(si) { mut sh =>
+                    let .Some(lr) = pk_lookup_in_shard(sh, row[pk]) else { return }
+                    let f = sh.blocks[row_block(lr)].flags[row_slot(lr)]
+                    if (f & ROW_LOCKED) != 0 && sh.blocks[row_block(lr)].get_owner(row_slot(lr)) != my_tx { state = 2; return }
+                    if (f & ROW_DELETED) == 0 { state = 1; holder = pack_global_row(si, lr) }
+                }
+            }
+            .Index(id) => {
+                Shared.with_mutex(t.indexes) { mut set =>
+                    for ix in set.list {
+                        if ix.schema.id == id && !ix.has_null(row) { state = unique_conflict(t, ix, NO_ROW, row, my_tx, mut holder) }
+                    }
+                }
+            }
+        }
+        if state == 0 { return .None }
+        if state == 1 { return .Some(holder) }
+        wait_for_row(db, mut sess, mut spins)?
+    }
+}
+
 /// Enforce uniqueness for the new version of a row and index it. `changed` empty means every column is new.
 priv fn add_index_entries(
     db: Database,
@@ -2019,8 +2155,6 @@ priv fn add_index_entries(
     let my_tx = sess.tx.tx_id
     let spins: u64 = 0
     if global_local(gid) >= INDEX_ROWS && t.has_indexes() { fail pg_err("54000", "too many rows for an index") }
-    let other: Vec<Value> = []
-    let before: Vec<Value> = []
     loop {
         // 0 done, 1 duplicate, 2 a candidate row is still undecided
         let state: u8 = 0
@@ -2031,34 +2165,10 @@ priv fn add_index_entries(
                 let affected = index_affected(set.list[i].schema, changed)
                 for c in set.list[i].pred_cols { if changed.contains(c) { affected = true } }
                 if !affected || set.list[i].has_null(row) || !set.list[i].covers(row) { continue }
-                let k = set.list[i].key_of(row)
-                let cands: Vec<u64> = []
-                let _ = set.list[i].btree.scan(k, set.list[i].btree.words, k, set.list[i].btree.words, false, std.u64.MAX, mut cands)
-                for g in cands {
-                    if g == gid { continue }
-                    let lr = global_local(g)
-                    let bi = row_block(lr)
-                    let sl = row_slot(lr)
-                    // 1 the row as it is now; 2 also its committed version, which may still hold the key if
-                    // the transaction that changed it rolls back.
-                    let versions: u64 = 0
-                    t.shard(global_shard(g)) { mut sh =>
-                        if bi >= sh.blocks.len() || sl >= sh.blocks[bi].row_count { return }
-                        let f = sh.blocks[bi].flags[sl]
-                        let foreign = (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != my_tx
-                        if !foreign && (f & ROW_DELETED) != 0 { return }
-                        sh.read_row_current(bi, sl, row.len(), mut other)
-                        if foreign { sh.read_row_mvcc(bi, sl, row.len(), 0, std.u64.MAX - 1, mut before) }
-                        versions = if foreign { 2 } else { 1 }
-                    }
-                    if versions == 0 { continue }
-                    if (set.list[i].same_key(row, other.view_of()) && set.list[i].covers(other.view_of()))
-                        || (versions == 2 && set.list[i].same_key(row, before.view_of()) && set.list[i].covers(before.view_of())) { state = versions.to_u8() }
-                    if state != 0 {
-                        conflict = g
-                        cname = set.list[i].schema.name.clone()
-                        return
-                    }
+                state = unique_conflict(t, set.list[i], gid, row, my_tx, mut conflict)
+                if state != 0 {
+                    cname = set.list[i].schema.name.clone()
+                    return
                 }
             }
             for i in 0..set.list.len() {
@@ -2438,6 +2548,11 @@ priv fn insert_rows_into(
     let defaults = default_exprs(schema)?
     let slot_of: Vec<i64> = Vec.filled(ncols, -1)
     for i in 0..col_map.len() { slot_of[col_map[i]] = i.to_i64() }
+    let arbiter: Arbiter = match on_conflict {
+        .None => .Any
+        .DoNothing { target } => find_arbiter(t, schema, target)?
+        .DoUpdate { target, sets: _, where_expr: _ } => find_arbiter(t, schema, target)?
+    }
     let inserted: u64 = 0
     let ret_rows: Vec<Vec<Value>> = []
     for srow in src {
@@ -2466,11 +2581,22 @@ priv fn insert_rows_into(
                     break
                 }
                 .Err(e) => {
-                    if e.code != "23505" { fail e }
+                    if e.code != "23505" || on_conflict is .None { fail e }
+                    if !(arbiter is .Any) {
+                        // The insert reports the first duplicate it meets; only one in the target counts.
+                        let held = arbiter_row(db, mut sess, t, schema, arbiter, row.view_of())?
+                        if held is .None {
+                            // Another index, unless the row in the target's vanished meanwhile.
+                            tries += 1
+                            if tries > 3 { fail e }
+                            continue
+                        }
+                        conflict = held ?? NO_ROW
+                    }
                     match on_conflict {
                         .None => fail e
-                        .DoNothing => break
-                        .DoUpdate { sets, where_expr } => {
+                        .DoNothing { target: _ } => break
+                        .DoUpdate { target: _, sets, where_expr } => {
                             let changed: Vec<Value> = []
                             let done = upsert_row(db, mut sess, t, schema, conflict, sets, where_expr, row, defaults, params, mut changed)?
                             if done == 1 {

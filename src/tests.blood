@@ -539,6 +539,147 @@ test "dense hash structures: out-of-range writes degrade safely and merge preser
     assert(jh.count(2) == 0)
 }
 
+test "fast paths: IS NULL count, indexed equality count, dense ORDER BY, and PK bitset join" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let s1 = SessionState.new(false, 19, "postgres")
+        let s2 = SessionState.new(false, 20, "postgres")
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_p (id INT PRIMARY KEY, name TEXT)")
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_e (id INT PRIMARY KEY, pid INT, lat INT, tag TEXT)")
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_fp_e_pid ON fp_e (pid)")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_p VALUES (-2, 'a'), (1, 'b'), (5, 'c')")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_e VALUES (1, 1, 10, NULL), (2, 1, NULL, 'x'), (3, 5, 20, 'y'), (4, NULL, NULL, 'z'), (5, -2, 30, NULL), (6, 99, 40, 'w')")
+
+        // IS NULL / IS NOT NULL on int and text columns (with uncommitted visibility check).
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE lat IS NULL"), 0, 0) == 2)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE lat IS NOT NULL"), 0, 0) == 4)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE tag IS NULL"), 0, 0) == 2)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE tag IS NOT NULL"), 0, 0) == 4)
+        let _ = must_q(db, mut s1, "BEGIN")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_e VALUES (7, 1, NULL, NULL)")
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE lat IS NULL"), 0, 0) == 3)
+        assert(expect_int(must_q(db, mut s2, "SELECT COUNT(*) FROM fp_e WHERE lat IS NULL"), 0, 0) == 2)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE pid = 1"), 0, 0) == 3)
+        assert(expect_int(must_q(db, mut s2, "SELECT COUNT(*) FROM fp_e WHERE pid = 1"), 0, 0) == 2)
+        let _ = must_q(db, mut s1, "ROLLBACK")
+
+        // PK equality COUNT(*) and secondary-index equality COUNT(*).
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE id = 3"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE id = 999"), 0, 0) == 0)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE pid = 1"), 0, 0) == 2)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e WHERE pid = 999"), 0, 0) == 0)
+
+        // Dense GROUP BY ORDER BY ASC / DESC (NULLS LAST on ASC, NULLS FIRST on DESC).
+        let asc = must_q(db, mut s1, "SELECT pid, COUNT(*), SUM(lat) FROM fp_e GROUP BY pid ORDER BY pid")
+        assert(asc[0].rows.len() == 5)
+        assert(expect_int(asc, 0, 0) == -2)
+        assert(expect_int(asc, 1, 0) == 1)
+        assert(expect_int(asc, 1, 1) == 2)
+        assert(expect_int(asc, 1, 2) == 10)
+        assert(asc[0].rows[4][0] is .Null)
+        let desc = must_q(db, mut s1, "SELECT pid, COUNT(*) FROM fp_e GROUP BY pid ORDER BY pid DESC")
+        assert(desc[0].rows[0][0] is .Null)
+        assert(expect_int(desc, 1, 0) == 99)
+        assert(expect_int(desc, 4, 0) == -2)
+        // ORDER BY 1 when column 1 is COUNT(*) must still sort by COUNT(*), not group key.
+        let by_cnt = must_q(db, mut s1, "SELECT COUNT(*), pid FROM fp_e GROUP BY pid ORDER BY 1 DESC")
+        assert(expect_int(by_cnt, 0, 0) == 2)
+
+        // PK bitset join handles negative keys, NULLs, and unmatched out-of-range keys.
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e INNER JOIN fp_p ON fp_e.pid = fp_p.id"), 0, 0) == 4)
+
+        // Fused FK->PK join + GROUP BY (NULL group key, NULL sum value, negative PK, swapped FROM/JOIN, MVCC).
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_reg (id INT PRIMARY KEY, reg INT)")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_reg VALUES (-2, 10), (1, NULL), (5, 20), (8, 20)")
+        let jg = must_q(db, mut s1, "SELECT r.reg, COUNT(*), SUM(e.lat) FROM fp_e e INNER JOIN fp_reg r ON e.pid = r.id GROUP BY r.reg ORDER BY r.reg")
+        assert(jg[0].rows.len() == 3)
+        assert(expect_int(jg, 0, 0) == 10)
+        assert(expect_int(jg, 0, 1) == 1)
+        assert(expect_int(jg, 0, 2) == 30)
+        assert(expect_int(jg, 1, 0) == 20)
+        assert(expect_int(jg, 1, 1) == 1)
+        assert(expect_int(jg, 1, 2) == 20)
+        assert(jg[0].rows[2][0] is .Null)
+        assert(expect_int(jg, 2, 1) == 2)
+        assert(expect_int(jg, 2, 2) == 10)
+        let jgd = must_q(db, mut s1, "SELECT r.reg, COUNT(*) FROM fp_reg r INNER JOIN fp_e e ON r.id = e.pid GROUP BY r.reg ORDER BY r.reg DESC")
+        assert(jgd[0].rows.len() == 3)
+        assert(jgd[0].rows[0][0] is .Null)
+        assert(expect_int(jgd, 1, 0) == 20)
+        assert(expect_int(jgd, 2, 0) == 10)
+        let _ = must_q(db, mut s1, "BEGIN")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_e VALUES (7, 8, 50, 'm')")
+        let jg1 = must_q(db, mut s1, "SELECT r.reg, COUNT(*), SUM(e.lat) FROM fp_e e INNER JOIN fp_reg r ON e.pid = r.id GROUP BY r.reg ORDER BY r.reg")
+        let jg2 = must_q(db, mut s2, "SELECT r.reg, COUNT(*), SUM(e.lat) FROM fp_e e INNER JOIN fp_reg r ON e.pid = r.id GROUP BY r.reg ORDER BY r.reg")
+        assert(expect_int(jg1, 1, 1) == 2)
+        assert(expect_int(jg1, 1, 2) == 70)
+        assert(expect_int(jg2, 1, 1) == 1)
+        assert(expect_int(jg2, 1, 2) == 20)
+        let _ = must_q(db, mut s1, "ROLLBACK")
+
+        // Multi-column index with a nullable trailing column must not omit rows where trailing col is NULL.
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_mc (id INT PRIMARY KEY, a INT, b INT)")
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_fp_mc_ab ON fp_mc (a, b)")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_mc VALUES (1, 7, 1), (2, 7, NULL), (3, 8, 1)")
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_mc WHERE a = 7"), 0, 0) == 2)
+
+        // Nullable aggregates, covered BETWEEN range, and COUNT(*) after committed DELETE with older snapshot.
+        let na = must_q(db, mut s1, "SELECT COUNT(*), SUM(lat), MIN(lat), MAX(lat) FROM fp_e")
+        assert(expect_int(na, 0, 0) == 6)
+        assert(expect_int(na, 0, 1) == 100)
+        assert(expect_int(na, 0, 2) == 10)
+        assert(expect_int(na, 0, 3) == 40)
+        let rng = must_q(db, mut s1, "SELECT COUNT(*), SUM(lat) FROM fp_e WHERE id BETWEEN 1 AND 6")
+        assert(expect_int(rng, 0, 0) == 6)
+        assert(expect_int(rng, 0, 1) == 100)
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_null_only (id INT PRIMARY KEY, v INT)")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_null_only VALUES (1, NULL), (2, NULL)")
+        let no = must_q(db, mut s1, "SELECT COUNT(*), SUM(v), MIN(v), MAX(v) FROM fp_null_only")
+        assert(expect_int(no, 0, 0) == 2)
+        assert(no[0].rows[0][1] is .Null)
+        assert(no[0].rows[0][2] is .Null)
+        assert(no[0].rows[0][3] is .Null)
+
+        // Dense GROUP BY i64 overflow must still produce exact result via fallback.
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_ov (g INT, v BIGINT)")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_ov VALUES (1, 9000000000000000000), (1, 9000000000000000000), (2, NULL)")
+        let ov_cnt = must_q(db, mut s1, "SELECT g, COUNT(*) FROM fp_ov GROUP BY g ORDER BY g")
+        assert(expect_int(ov_cnt, 0, 1) == 2)
+        assert(expect_int(ov_cnt, 1, 1) == 1)
+
+        // Single-col BIGINT index containing NULL, i64.MIN, and i64.MAX (NULL_WORD boundary),
+        // plus >1024 rows exercising LSD radix sort across negative/positive/duplicate/NULL keys.
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_ix64 (id INT PRIMARY KEY, k BIGINT)")
+        let _ = must_q(db, mut s1, "INSERT INTO fp_ix64 VALUES (1, NULL), (2, -9223372036854775808), (3, 9223372036854775807), (4, 42)")
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_fp_ix64_k ON fp_ix64 (k)")
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_ix64 WHERE k = 42"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_ix64 WHERE k = -9223372036854775808"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_ix64 WHERE k = 9223372036854775807"), 0, 0) == 1)
+        let _ = must_q(db, mut s1, "CREATE TABLE fp_radix (id INT PRIMARY KEY, k BIGINT)")
+        let sql_r = "INSERT INTO fp_radix VALUES "
+        for i in 0..1100 {
+            if i > 0 { sql_r.push(", ") }
+            let v = if i % 11 == 0 { "NULL" } else if i == 5 { "-5000000000" } else if i == 7 { "9223372036854775807" } else { "${((i * 37) % 100).to_i64() - 50}" }
+            sql_r.push("($i, $v)")
+        }
+        let _ = must_q(db, mut s1, sql_r)
+        let _ = must_q(db, mut s1, "CREATE INDEX idx_fp_radix_k ON fp_radix (k)")
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_radix WHERE k = -5000000000"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_radix WHERE k = 9223372036854775807"), 0, 0) == 1)
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_radix WHERE k = 0"), 0, 0) == 10)
+
+        // COUNT(*) after committed DELETE preserves older snapshot visibility and stays exact for new ones.
+        let _ = must_q(db, mut s2, "BEGIN ISOLATION LEVEL REPEATABLE READ")
+        let _ = must_q(db, mut s2, "SELECT COUNT(*) FROM fp_e")
+        let _ = must_q(db, mut s1, "DELETE FROM fp_e WHERE id = 6")
+        assert(expect_int(must_q(db, mut s1, "SELECT COUNT(*) FROM fp_e"), 0, 0) == 5)
+        assert(expect_int(must_q(db, mut s2, "SELECT COUNT(*) FROM fp_e"), 0, 0) == 6)
+        let _ = must_q(db, mut s2, "COMMIT")
+        assert(expect_int(must_q(db, mut s2, "SELECT COUNT(*) FROM fp_e"), 0, 0) == 5)
+        Database.release(move db)
+    }
+}
+
 test "plan_cache: typed templates negative minimum and statement boundaries" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let db = Database.memory("postgres")?
@@ -1525,6 +1666,84 @@ test "sql: lateral joins, arrays, UPDATE FROM and hashes match PostgreSQL" {
         assert(q_text(db, mut other, "SELECT pg_try_advisory_xact_lock(1, 2)") == "t")
         let _ = must_q(db, mut other, "COMMIT")
         assert(Shared.with_mutex(db.advisory) { held => held.len() } == 0)
+        Database.release(move db)
+    }
+}
+
+test "index: repeated point updates of an indexed column stay visible through the index" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 71, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE pu (id int primary key, k int, u int)")
+        let _ = must_q(db, mut sess, "INSERT INTO pu SELECT g, g % 100, g FROM generate_series(1, 2000) g")
+        // Cached as a point update before the index exists, then used again after it was created.
+        for i in 1..4 { let _ = must_q(db, mut sess, "UPDATE pu SET k = ${300 + i} WHERE id = $i") }
+        let _ = must_q(db, mut sess, "CREATE INDEX pu_k ON pu (k)")
+        let _ = must_q(db, mut sess, "CREATE UNIQUE INDEX pu_u ON pu (u)")
+        for i in 10..15 { let _ = must_q(db, mut sess, "UPDATE pu SET k = ${500 + i} WHERE id = $i") }
+        for i in 20..25 { let _ = must_q(db, mut sess, "UPDATE pu SET k = k + 600 WHERE id = $i") }
+        for i in 10..15 { assert(q_text(db, mut sess, "SELECT id FROM pu WHERE k = ${500 + i}") == "$i") }
+        for i in 20..25 { assert(q_text(db, mut sess, "SELECT id FROM pu WHERE k = ${600 + i}") == "$i") }
+        assert(q_text(db, mut sess, "SELECT count(*) FROM pu WHERE k BETWEEN 500 AND 700") == "10")
+        for i in 30..33 { assert(q_text(db, mut sess, "UPDATE pu SET u = 1 WHERE id = $i") == "ERR 23505") }
+        assert(q_text(db, mut sess, "SELECT count(*) FROM pu WHERE u + 0 = 1") == "1")
+        Database.release(move db)
+    }
+}
+
+test "transactions: COMMIT of a failed block rolls back and ends it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 72, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE cf (id int primary key)")
+        let _ = must_q(db, mut sess, "BEGIN")
+        let _ = must_q(db, mut sess, "INSERT INTO cf VALUES (1)")
+        assert(q_text(db, mut sess, "INSERT INTO cf VALUES (1)") == "ERR 23505")
+        assert(q_text(db, mut sess, "SELECT 1") == "ERR 25P02")
+        assert(must_q(db, mut sess, "COMMIT")[0].tag == "ROLLBACK")
+        assert(!sess.tx.active && !sess.tx.aborted)
+        assert(q_text(db, mut sess, "SELECT count(*) FROM cf") == "0")
+        Database.release(move db)
+    }
+}
+
+test "on conflict: only a duplicate in the target index updates or skips" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 73, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE oc (id int primary key, u int, a int, b int, note text)")
+        let _ = must_q(db, mut sess, "CREATE UNIQUE INDEX oc_u ON oc (u)")
+        let _ = must_q(db, mut sess, "CREATE UNIQUE INDEX oc_ab ON oc (a, b)")
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 10, 1, 1, 'one'), (2, 20, 2, 2, 'two'), (3, NULL, 3, 3, 'three')")
+        // The key of another index is taken: an error, and no foreign row is overwritten.
+        assert(q_text(db, mut sess, "INSERT INTO oc VALUES (1, 99, 9, 9, 'x') ON CONFLICT (u) DO UPDATE SET note = 'bad'") == "ERR 23505")
+        assert(q_text(db, mut sess, "INSERT INTO oc VALUES (3, NULL, 9, 9, 'x') ON CONFLICT (u) DO UPDATE SET note = 'bad'") == "ERR 23505")
+        assert(q_text(db, mut sess, "INSERT INTO oc VALUES (9, 10, 9, 9, 'x') ON CONFLICT (id) DO NOTHING") == "ERR 23505")
+        // Both keys are taken by different rows: the target decides.
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 20, 9, 9, 'x') ON CONFLICT (u) DO UPDATE SET note = 'by u'")
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 20, 9, 9, 'x') ON CONFLICT (id) DO UPDATE SET note = 'by id'")
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 20, 3, 3, 'x') ON CONFLICT (b, a) DO UPDATE SET note = 'by ab'")
+        assert(q_text(db, mut sess, "SELECT id, note FROM oc ORDER BY id") == "1|by id/2|by u/3|by ab")
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 20, 9, 9, 'x') ON CONFLICT ON CONSTRAINT oc_pkey DO UPDATE SET note = 'pk'")
+        let _ = must_q(db, mut sess, "INSERT INTO oc VALUES (1, 77, 9, 9, 'x') ON CONFLICT DO NOTHING")
+        assert(q_text(db, mut sess, "SELECT note FROM oc WHERE id = 1") == "pk")
+        assert(q_text(db, mut sess, "INSERT INTO oc VALUES (7, 70, 7, 7, 'x') ON CONFLICT (note) DO NOTHING") == "ERR 42P10")
+        assert(q_text(db, mut sess, "INSERT INTO oc VALUES (7, 70, 7, 7, 'x') ON CONFLICT ON CONSTRAINT nope DO NOTHING") == "ERR 42704")
+        assert(q_text(db, mut sess, "SELECT count(*) FROM oc") == "3")
+        let dup = try find_duplicate_keys(db, mut sess)
+        assert(dup is .Ok(lines) && lines.len() == 0)
+        // A partial index is no target, and its duplicates are reported as errors.
+        let _ = must_q(db, mut sess, "CREATE TABLE op (id int primary key, e int, open int)")
+        let _ = must_q(db, mut sess, "CREATE UNIQUE INDEX op_open ON op (e) WHERE open = 1")
+        let _ = must_q(db, mut sess, "INSERT INTO op VALUES (1, 5, 1), (2, 5, 0), (3, 5, 0), (4, 6, 0)")
+        assert(q_text(db, mut sess, "INSERT INTO op VALUES (9, 5, 1) ON CONFLICT (e) DO NOTHING") == "ERR 42P10")
+        assert(q_text(db, mut sess, "INSERT INTO op VALUES (9, 5, 1) ON CONFLICT (id) DO UPDATE SET e = 0") == "ERR 23505")
+        let _ = must_q(db, mut sess, "INSERT INTO op VALUES (9, 5, 1) ON CONFLICT DO NOTHING")
+        for i in 2..4 { assert(q_text(db, mut sess, "UPDATE op SET open = 1 WHERE id = $i") == "ERR 23505") }
+        assert(q_text(db, mut sess, "UPDATE op SET open = 1 WHERE id = 4") == "")
+        assert(q_text(db, mut sess, "SELECT id FROM op WHERE open = 1 ORDER BY id") == "1/4")
+        let partial = try find_duplicate_keys(db, mut sess)
+        assert(partial is .Ok(found) && found.len() == 0)
         Database.release(move db)
     }
 }
