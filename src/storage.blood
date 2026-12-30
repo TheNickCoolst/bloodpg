@@ -758,24 +758,36 @@ priv fn I64AggPartial.add_nonnull(mut a: I64AggPartial, x: i64) {
     }
 }
 
+/// Selects which aggregate components `dense_i64_agg` / `nullable_i64_agg` / `scan_i64_agg` must compute.
+@derive(Copy)
+pub enum AggNeed {
+    CountOnly
+    SumOnly
+    MinMaxOnly
+    SumAndMinMax
+}
+
 /// Aggregate a null-free numeric column without constructing one Option per row.
-/// i32 blocks use the SIMD reduction. i64 blocks use four independent accumulators
-/// through the same overflow-aware scalar update, which keeps the hot loop tight.
+/// i32 blocks use the SIMD reduction and skip the scalar min/max loop when `need_minmax` is false.
+/// i64 blocks use four independent accumulators through the overflow-aware scalar update.
 @inline
-priv fn dense_i64_agg(cb: ColumnBlock, count: u64) -> I64AggPartial {
+priv fn dense_i64_agg(cb: ColumnBlock, count: u64, need_minmax: bool) -> I64AggPartial {
     let a = I64AggPartial.empty()
     a.rows = count
     if cb.kind is .I32 {
         a.nonnull = count
         a.sum = simd_sum_i32(cb.i32s.view_of(), count)
-        if count > 0 {
-            a.min = cb.i32s[0].to_i64()
-            a.max = a.min
+        if need_minmax && count > 0 {
+            let xs = cb.i32s.view_of()
+            let mn = xs[0].to_i64()
+            let mx = mn
             for i in 1..count {
-                let x = cb.i32s[i].to_i64()
-                if x < a.min { a.min = x }
-                if x > a.max { a.max = x }
+                let x = xs[i].to_i64()
+                if x < mn { mn = x }
+                if x > mx { mx = x }
             }
+            a.min = mn
+            a.max = mx
             a.has_value = true
         }
         return a
@@ -796,12 +808,34 @@ priv fn dense_i64_agg(cb: ColumnBlock, count: u64) -> I64AggPartial {
 }
 
 
+@overflow(wrap)
+@inline
+priv fn popcount64(x: u64) -> u64 {
+    let v = x - ((x >> 1) & 0x5555_5555_5555_5555u64)
+    let w = (v & 0x3333_3333_3333_3333u64) + ((v >> 2) & 0x3333_3333_3333_3333u64)
+    let z = (w + (w >> 4)) & 0x0f0f_0f0f_0f0f_0f0fu64
+    (z * 0x0101_0101_0101_0101u64) >> 56
+}
+
+@inline
+priv fn msb_index64(x: u64) -> u64 {
+    let r: u64 = 0
+    let v = x
+    if (v >> 32) != 0 { v = v >> 32; r += 32 }
+    if (v >> 16) != 0 { v = v >> 16; r += 16 }
+    if (v >> 8) != 0 { v = v >> 8; r += 8 }
+    if (v >> 4) != 0 { v = v >> 4; r += 4 }
+    if (v >> 2) != 0 { v = v >> 2; r += 2 }
+    if (v >> 1) != 0 { r += 1 }
+    r
+}
+
 /// Aggregate a nullable numeric column directly from typed storage and null bits
 /// without boxing each row in an `Option`. Single-block i32 sums cannot overflow
 /// i64 (`BLOCK_SIZE <= 4096`).
 @inline
-priv fn nullable_i64_agg(cb: ColumnBlock, count: u64) -> I64AggPartial {
-    if !cb.has_nulls || cb.nulls.len() == 0 { return dense_i64_agg(cb, count) }
+priv fn nullable_i64_agg(cb: ColumnBlock, count: u64, need_minmax: bool) -> I64AggPartial {
+    if !cb.has_nulls || cb.nulls.len() == 0 { return dense_i64_agg(cb, count, need_minmax) }
     let a = I64AggPartial.empty()
     a.rows = count
     if count == 0 { return a }
@@ -810,10 +844,58 @@ priv fn nullable_i64_agg(cb: ColumnBlock, count: u64) -> I64AggPartial {
         let xs = cb.i32s.view_of()
         let sum: i64 = 0
         let nonnull: u64 = 0
+        let full_words = count >> 6
+        if !need_minmax {
+            for wi in 0..full_words {
+                let nw = nulls[wi]
+                let base = wi << 6
+                if nw == 0 {
+                    let s0: i64 = 0
+                    let s1: i64 = 0
+                    let s2: i64 = 0
+                    let s3: i64 = 0
+                    let j: u64 = 0
+                    while j < 64 {
+                        s0 += xs[base + j].to_i64()
+                        s1 += xs[base + j + 1].to_i64()
+                        s2 += xs[base + j + 2].to_i64()
+                        s3 += xs[base + j + 3].to_i64()
+                        j += 4
+                    }
+                    sum += s0 + s1 + s2 + s3
+                    nonnull += 64
+                } else if nw != std.u64.MAX {
+                    let inv = nw ^ std.u64.MAX
+                    let s0: i64 = 0
+                    let s1: i64 = 0
+                    let s2: i64 = 0
+                    let s3: i64 = 0
+                    let j: u64 = 0
+                    while j < 64 {
+                        s0 += xs[base + j].to_i64() * ((inv >> j) & 1).to_i64()
+                        s1 += xs[base + j + 1].to_i64() * ((inv >> (j + 1)) & 1).to_i64()
+                        s2 += xs[base + j + 2].to_i64() * ((inv >> (j + 2)) & 1).to_i64()
+                        s3 += xs[base + j + 3].to_i64() * ((inv >> (j + 3)) & 1).to_i64()
+                        j += 4
+                    }
+                    sum += s0 + s1 + s2 + s3
+                    nonnull += popcount64(inv)
+                }
+            }
+            let rem = full_words << 6
+            for sl in rem..count {
+                if ((nulls[sl >> 6] >> (sl & 63)) & 1) == 0 {
+                    sum += xs[sl].to_i64()
+                    nonnull += 1
+                }
+            }
+            a.nonnull = nonnull
+            a.sum = sum
+            return a
+        }
         let min_v: i64 = 0
         let max_v: i64 = 0
         let has = false
-        let full_words = count >> 6
         for wi in 0..full_words {
             let nw = nulls[wi]
             let base = wi << 6
@@ -1005,12 +1087,16 @@ pub fn TableShard.scan_i64_agg(
     val_col: u64,
     min_max_col: Option<u64>,
     filter: I64Filter,
+    need: AggNeed,
     tx_id: u64,
     snap_ts: u64,
 ) -> (I64AggPartial, I64AggPartial) {
     let va = I64AggPartial.empty()
     let ma = I64AggPartial.empty()
     let fcol = filter_col(filter)
+    let count_only = need is .CountOnly
+    let val_minmax = (need is .SumAndMinMax || need is .MinMaxOnly) && match min_max_col { .Some(mc) => mc == val_col, .None => false }
+    let need_sum_val = !(need is .CountOnly)
     for bi in 0..s.blocks.len() {
         let b = s.blocks[bi]
         let all_visible = b.is_all_visible(snap_ts)
@@ -1019,13 +1105,44 @@ pub fn TableShard.scan_i64_agg(
                 .Range { col, lo, lo_incl, hi, hi_incl } => {
                     if can_skip_range_i64(b, col, lo, true, lo_incl, hi, true, hi_incl) { continue }
                     if can_cover_range_i64(b, col, lo, lo_incl, hi, hi_incl) {
+                        if count_only {
+                            va.rows += b.row_count
+                            continue
+                        }
                         let vcb = b.cols[val_col]
-                        va.merge(if !vcb.has_nulls { dense_i64_agg(vcb, b.row_count) } else { nullable_i64_agg(vcb, b.row_count) })
+                        if need_sum_val {
+                            va.merge(if !vcb.has_nulls { dense_i64_agg(vcb, b.row_count, val_minmax) } else { nullable_i64_agg(vcb, b.row_count, val_minmax) })
+                        } else {
+                            va.rows += b.row_count
+                        }
                         if min_max_col is .Some(mc) {
                             let mcb = b.cols[mc]
-                            ma.merge(if !mcb.has_nulls { dense_i64_agg(mcb, b.row_count) } else { nullable_i64_agg(mcb, b.row_count) })
+                            ma.merge(if !mcb.has_nulls { dense_i64_agg(mcb, b.row_count, true) } else { nullable_i64_agg(mcb, b.row_count, true) })
                         }
                         continue
+                    }
+                    if count_only && lo_incl && hi_incl {
+                        let fcb = b.cols[col]
+                        if !fcb.has_nulls && fcb.kind is .I32 {
+                            let xs = fcb.i32s.view_of()
+                            let span = i64_span(lo, hi)
+                            let hit: u64 = 0
+                            for sl in 0..b.row_count {
+                                if i64_span(lo, xs[sl].to_i64()) <= span { hit += 1 }
+                            }
+                            va.rows += hit
+                            continue
+                        }
+                        if !fcb.has_nulls && fcb.kind is .I64 {
+                            let xs = fcb.i64s.view_of()
+                            let span = i64_span(lo, hi)
+                            let hit: u64 = 0
+                            for sl in 0..b.row_count {
+                                if i64_span(lo, xs[sl]) <= span { hit += 1 }
+                            }
+                            va.rows += hit
+                            continue
+                        }
                     }
                 }
                 .Op { col, op, value } => {
@@ -1050,13 +1167,21 @@ pub fn TableShard.scan_i64_agg(
                     continue
                 }
                 .None => {
+                    if count_only {
+                        va.rows += b.row_count
+                        continue
+                    }
                     // Unfiltered all-visible blocks bypass per-row Option boxing
                     // for both null-free and nullable numeric columns.
                     let vcb = b.cols[val_col]
-                    va.merge(if !vcb.has_nulls { dense_i64_agg(vcb, b.row_count) } else { nullable_i64_agg(vcb, b.row_count) })
+                    if need_sum_val {
+                        va.merge(if !vcb.has_nulls { dense_i64_agg(vcb, b.row_count, val_minmax) } else { nullable_i64_agg(vcb, b.row_count, val_minmax) })
+                    } else {
+                        va.rows += b.row_count
+                    }
                     if min_max_col is .Some(mc) {
                         let mcb = b.cols[mc]
-                        ma.merge(if !mcb.has_nulls { dense_i64_agg(mcb, b.row_count) } else { nullable_i64_agg(mcb, b.row_count) })
+                        ma.merge(if !mcb.has_nulls { dense_i64_agg(mcb, b.row_count, true) } else { nullable_i64_agg(mcb, b.row_count, true) })
                     }
                     continue
                 }
@@ -1067,6 +1192,7 @@ pub fn TableShard.scan_i64_agg(
                     .None => true
                 }
                 if !matches { continue }
+                if count_only { va.rows += 1; continue }
                 va.add(column_i64(b.cols[val_col], sl))
                 if min_max_col is .Some(mc) { ma.add(column_i64(b.cols[mc], sl)) }
             }
@@ -1310,12 +1436,21 @@ pub fn I64HashAgg.finish(move h: I64HashAgg) -> Vec<I64GroupSlot> { h.slots }
 @derive(Copy)
 pub enum DenseSumMode {
     CountOnly
+    CountOnly32
     SumI32Safe
     SumChecked
 }
 
-/// 24-byte packed group accumulator so random group keys touch one cache line per row
-/// instead of three separate arrays (counts, nonnulls, sums).
+/// 16-byte packed group accumulator (4 slots per cache line) for i2/i4 SUM
+/// when total row count is guaranteed < 2^31.
+@derive(Copy)
+pub struct DenseAggSlot32 {
+    pub count: u32 = 0
+    pub nonnull: u32 = 0
+    pub sum: i64 = 0
+}
+
+/// 24-byte packed group accumulator for checked i64 SUM / large row counts.
 @derive(Copy)
 pub struct DenseAggSlot {
     pub count: u64 = 0
@@ -1325,10 +1460,12 @@ pub struct DenseAggSlot {
 
 /// Cache-compact accumulator for dense signed integer GROUP BY keys.
 /// Slot `len - 1` is reserved for NULL.
-/// Uses 8 bytes/slot for `CountOnly` and 24 bytes/slot for SUM (vs 48 bytes in
-/// `I64GroupSlot`), allocating `overflows` lazily only if an i64 sum overflows.
+/// Uses 4 B/slot (`CountOnly32`), 8 B/slot (`CountOnly`), 16 B/slot (`SumI32Safe`),
+/// or 24 B/slot (`SumChecked`), allocating `overflows` lazily only on i64 overflow.
 pub struct DenseI64Group {
     pub counts: Vec<u64>
+    pub counts32: Vec<u32>
+    pub agg_slots32: Vec<DenseAggSlot32>
     pub agg_slots: Vec<DenseAggSlot>
     pub overflows: Vec<u8>
     pub len: u64
@@ -1339,15 +1476,21 @@ pub struct DenseI64Group {
 
 pub fn DenseI64Group.new(min_key: i64, max_key: i64, mode: DenseSumMode) -> DenseI64Group {
     let cap = i64_span(min_key, max_key) + 2
-    let is_count = mode is .CountOnly
     DenseI64Group {
-        counts: if is_count { Vec.filled(cap, 0) } else { [] },
-        agg_slots: if is_count { [] } else { Vec.filled(cap, DenseAggSlot {}) },
+        counts: if mode is .CountOnly { Vec.filled(cap, 0) } else { [] },
+        counts32: if mode is .CountOnly32 { Vec.filled(cap, 0) } else { [] },
+        agg_slots32: if mode is .SumI32Safe { Vec.filled(cap, DenseAggSlot32 {}) } else { [] },
+        agg_slots: if mode is .SumChecked { Vec.filled(cap, DenseAggSlot {}) } else { [] },
         overflows: [],
         len: cap,
         offset: min_key,
         mode,
     }
+}
+
+@inline
+priv fn cb_covered_by_range(cb: ColumnBlock, off: i64, lim: u64) -> bool {
+    cb.has_stats && cb.min_i64 >= off && cb.max_i64 >= cb.min_i64 && i64_span(off, cb.max_i64) < lim
 }
 
 @inline
@@ -1370,11 +1513,14 @@ pub fn DenseI64Group.merge_from(mut g: DenseI64Group, other: DenseI64Group) {
         .CountOnly => {
             for i in 0..n { g.counts[i] += other.counts[i] }
         }
+        .CountOnly32 => {
+            for i in 0..n { g.counts32[i] += other.counts32[i] }
+        }
         .SumI32Safe => {
             for i in 0..n {
-                g.agg_slots[i].count += other.agg_slots[i].count
-                g.agg_slots[i].nonnull += other.agg_slots[i].nonnull
-                g.agg_slots[i].sum += other.agg_slots[i].sum
+                g.agg_slots32[i].count += other.agg_slots32[i].count
+                g.agg_slots32[i].nonnull += other.agg_slots32[i].nonnull
+                g.agg_slots32[i].sum += other.agg_slots32[i].sum
             }
         }
         .SumChecked => {
@@ -1420,21 +1566,71 @@ pub fn TableShard.scan_dense_i64_group_sum(
 ) -> bool {
     let lim = g.len - 1
     let off = g.offset
-    let is_count = mode is .CountOnly
+    let is_count64 = mode is .CountOnly
+    let is_count32 = mode is .CountOnly32
     let i32_safe = mode is .SumI32Safe
     for bi in 0..s.blocks.len() {
         let b = s.blocks[bi]
         if b.is_all_visible(snap_ts) {
             let gcb = b.cols[group_col]
             let g_has_nulls = gcb.has_nulls && gcb.nulls.len() > 0
-            if is_count {
+            let g_cov = cb_covered_by_range(gcb, off, lim)
+            if is_count32 {
                 if gcb.kind is .I32 {
                     let gs = gcb.i32s.view_of()
                     if !g_has_nulls {
+                        if g_cov {
+                            for sl in 0..b.row_count { g.counts32[i64_span(off, gs[sl].to_i64())] += 1 }
+                        } else {
+                            for sl in 0..b.row_count {
+                                let p = i64_span(off, gs[sl].to_i64())
+                                if p >= lim { return false }
+                                g.counts32[p] += 1
+                            }
+                        }
+                    } else {
+                        let gn = gcb.nulls.view_of()
                         for sl in 0..b.row_count {
-                            let p = i64_span(off, gs[sl].to_i64())
+                            if ((gn[sl >> 6] >> (sl & 63)) & 1) != 0 { g.counts32[lim] += 1 }
+                            else {
+                                let p = i64_span(off, gs[sl].to_i64())
+                                if p >= lim { return false }
+                                g.counts32[p] += 1
+                            }
+                        }
+                    }
+                    continue
+                }
+                if !g_has_nulls {
+                    for sl in 0..b.row_count {
+                        let p = i64_span(off, gcb.get_i64_fast(sl))
+                        if p >= lim { return false }
+                        g.counts32[p] += 1
+                    }
+                } else {
+                    for sl in 0..b.row_count {
+                        if gcb.is_null(sl) { g.counts32[lim] += 1 }
+                        else {
+                            let p = i64_span(off, gcb.get_i64_fast(sl))
                             if p >= lim { return false }
-                            g.counts[p] += 1
+                            g.counts32[p] += 1
+                        }
+                    }
+                }
+                continue
+            }
+            if is_count64 {
+                if gcb.kind is .I32 {
+                    let gs = gcb.i32s.view_of()
+                    if !g_has_nulls {
+                        if g_cov {
+                            for sl in 0..b.row_count { g.counts[i64_span(off, gs[sl].to_i64())] += 1 }
+                        } else {
+                            for sl in 0..b.row_count {
+                                let p = i64_span(off, gs[sl].to_i64())
+                                if p >= lim { return false }
+                                g.counts[p] += 1
+                            }
                         }
                     } else {
                         let gn = gcb.nulls.view_of()
@@ -1474,22 +1670,40 @@ pub fn TableShard.scan_dense_i64_group_sum(
                 let vs = vcb.i32s.view_of()
                 if i32_safe {
                     if !v_has_nulls {
-                        for sl in 0..b.row_count {
-                            let p = i64_span(off, gs[sl].to_i64())
-                            if p >= lim { return false }
-                            g.agg_slots[p].count += 1
-                            g.agg_slots[p].nonnull += 1
-                            g.agg_slots[p].sum += vs[sl].to_i64()
+                        if g_cov {
+                            for sl in 0..b.row_count {
+                                let p = i64_span(off, gs[sl].to_i64())
+                                g.agg_slots32[p].count += 1
+                                g.agg_slots32[p].nonnull += 1
+                                g.agg_slots32[p].sum += vs[sl].to_i64()
+                            }
+                        } else {
+                            for sl in 0..b.row_count {
+                                let p = i64_span(off, gs[sl].to_i64())
+                                if p >= lim { return false }
+                                g.agg_slots32[p].count += 1
+                                g.agg_slots32[p].nonnull += 1
+                                g.agg_slots32[p].sum += vs[sl].to_i64()
+                            }
                         }
                     } else {
                         let vn = vcb.nulls.view_of()
-                        for sl in 0..b.row_count {
-                            let p = i64_span(off, gs[sl].to_i64())
-                            if p >= lim { return false }
-                            g.agg_slots[p].count += 1
-                            if ((vn[sl >> 6] >> (sl & 63)) & 1) == 0 {
-                                g.agg_slots[p].nonnull += 1
-                                g.agg_slots[p].sum += vs[sl].to_i64()
+                        if g_cov {
+                            for sl in 0..b.row_count {
+                                let p = i64_span(off, gs[sl].to_i64())
+                                let nn = ((vn[sl >> 6] >> (sl & 63)) & 1) ^ 1
+                                g.agg_slots32[p].count += 1
+                                g.agg_slots32[p].nonnull += nn.to_u32()
+                                g.agg_slots32[p].sum += vs[sl].to_i64() * nn.to_i64()
+                            }
+                        } else {
+                            for sl in 0..b.row_count {
+                                let p = i64_span(off, gs[sl].to_i64())
+                                if p >= lim { return false }
+                                let nn = ((vn[sl >> 6] >> (sl & 63)) & 1) ^ 1
+                                g.agg_slots32[p].count += 1
+                                g.agg_slots32[p].nonnull += nn.to_u32()
+                                g.agg_slots32[p].sum += vs[sl].to_i64() * nn.to_i64()
                             }
                         }
                     }
@@ -1544,12 +1758,15 @@ pub fn TableShard.scan_dense_i64_group_sum(
                     if idx >= lim { return false }
                     idx
                 }
-                g.agg_slots[p].count += 1
-                if !v_has_nulls || !vcb.is_null(sl) {
-                    if i32_safe {
-                        g.agg_slots[p].nonnull += 1
-                        g.agg_slots[p].sum += vcb.get_i64_fast(sl)
-                    } else {
+                if i32_safe {
+                    g.agg_slots32[p].count += 1
+                    if !v_has_nulls || !vcb.is_null(sl) {
+                        g.agg_slots32[p].nonnull += 1
+                        g.agg_slots32[p].sum += vcb.get_i64_fast(sl)
+                    }
+                } else {
+                    g.agg_slots[p].count += 1
+                    if !v_has_nulls || !vcb.is_null(sl) {
                         g.add_sum_checked(p, vcb.get_i64_fast(sl))
                     }
                 }
@@ -1567,17 +1784,20 @@ pub fn TableShard.scan_dense_i64_group_sum(
                     }
                     .None => lim
                 }
-                if is_count {
+                if is_count32 {
+                    g.counts32[p] += 1
+                } else if is_count64 {
                     g.counts[p] += 1
+                } else if i32_safe {
+                    g.agg_slots32[p].count += 1
+                    if s.read_col_mvcc(bi, sl, val_col, tx_id, snap_ts).as_i64() is .Some(v) {
+                        g.agg_slots32[p].nonnull += 1
+                        g.agg_slots32[p].sum += v
+                    }
                 } else {
                     g.agg_slots[p].count += 1
                     if s.read_col_mvcc(bi, sl, val_col, tx_id, snap_ts).as_i64() is .Some(v) {
-                        if i32_safe {
-                            g.agg_slots[p].nonnull += 1
-                            g.agg_slots[p].sum += v
-                        } else {
-                            g.add_sum_checked(p, v)
-                        }
+                        g.add_sum_checked(p, v)
                     }
                 }
             }
@@ -1802,17 +2022,110 @@ pub fn I64JoinBitset.or_with(mut b: I64JoinBitset, other: I64JoinBitset) {
     for i in 0..b.words.len() { b.words[i] = b.words[i] | other.words[i] }
 }
 
-pub fn TableShard.scan_i64_join_bitset_build(s: TableShard, key_col: u64, tx_id: u64, snap_ts: u64, mut bs: I64JoinBitset) -> bool {
+/// True iff every single bit in `[0, len_bits)` is set — proving every integer
+/// key in `[offset, offset + len_bits - 1]` exists and is visible in the build PK.
+pub fn I64JoinBitset.is_full(b: I64JoinBitset) -> bool {
+    if b.len_bits == 0 { return false }
+    let full_words = b.len_bits >> 6
+    for i in 0..full_words {
+        if b.words[i] != std.u64.MAX { return false }
+    }
+    let rem = b.len_bits & 63
+    if rem != 0 {
+        let mask = (1u64 << rem) - 1
+        if (b.words[full_words] & mask) != mask { return false }
+    }
+    true
+}
+
+/// Exact count of rows whose integer join key lies in `[lo, hi]` (used when a
+/// PK bitset is proven 100% dense so every key in `[lo, hi]` matches).
+pub fn TableShard.scan_i64_range_count(s: TableShard, key_col: u64, lo: i64, hi: i64, tx_id: u64, snap_ts: u64) -> u64 {
+    let span = i64_span(lo, hi)
+    let total: u64 = 0
     for bi in 0..s.blocks.len() {
         let b = s.blocks[bi]
         if b.is_all_visible(snap_ts) {
             let cb = b.cols[key_col]
             let has_nulls = cb.has_nulls && cb.nulls.len() > 0
+            if cb.has_stats {
+                if cb.max_i64 < lo || cb.min_i64 > hi { continue }
+                if cb.min_i64 >= lo && cb.max_i64 <= hi {
+                    total += if !has_nulls { b.row_count } else if b.row_count >= cb.null_count { b.row_count - cb.null_count } else { 0 }
+                    continue
+                }
+            }
             if cb.kind is .I32 {
                 let xs = cb.i32s.view_of()
                 if !has_nulls {
                     for sl in 0..b.row_count {
-                        if !bs.set(xs[sl].to_i64()) { return false }
+                        if i64_span(lo, xs[sl].to_i64()) <= span { total += 1 }
+                    }
+                } else {
+                    let nulls = cb.nulls.view_of()
+                    for sl in 0..b.row_count {
+                        if ((nulls[sl >> 6] >> (sl & 63)) & 1) == 0 && i64_span(lo, xs[sl].to_i64()) <= span { total += 1 }
+                    }
+                }
+                continue
+            }
+            if cb.kind is .I64 {
+                let xs = cb.i64s.view_of()
+                if !has_nulls {
+                    for sl in 0..b.row_count {
+                        if i64_span(lo, xs[sl]) <= span { total += 1 }
+                    }
+                } else {
+                    let nulls = cb.nulls.view_of()
+                    for sl in 0..b.row_count {
+                        if ((nulls[sl >> 6] >> (sl & 63)) & 1) == 0 && i64_span(lo, xs[sl]) <= span { total += 1 }
+                    }
+                }
+                continue
+            }
+            if !has_nulls {
+                for sl in 0..b.row_count {
+                    if i64_span(lo, cb.get_i64_fast(sl)) <= span { total += 1 }
+                }
+            } else {
+                for sl in 0..b.row_count {
+                    if !cb.is_null(sl) && i64_span(lo, cb.get_i64_fast(sl)) <= span { total += 1 }
+                }
+            }
+            continue
+        }
+        for sl in 0..b.row_count {
+            if s.is_row_visible(bi, sl, tx_id, snap_ts) {
+                let k = s.read_col_mvcc(bi, sl, key_col, tx_id, snap_ts).as_i64()
+                if k is .Some(v) && i64_span(lo, v) <= span { total += 1 }
+            }
+        }
+    }
+    total
+}
+
+pub fn TableShard.scan_i64_join_bitset_build(s: TableShard, key_col: u64, tx_id: u64, snap_ts: u64, mut bs: I64JoinBitset) -> bool {
+    let off = bs.offset
+    let lim = bs.len_bits
+    for bi in 0..s.blocks.len() {
+        let b = s.blocks[bi]
+        if b.is_all_visible(snap_ts) {
+            let cb = b.cols[key_col]
+            let has_nulls = cb.has_nulls && cb.nulls.len() > 0
+            let covered = cb_covered_by_range(cb, off, lim)
+            if cb.kind is .I32 {
+                let xs = cb.i32s.view_of()
+                if !has_nulls {
+                    if covered {
+                        for sl in 0..b.row_count {
+                            let p = i64_span(off, xs[sl].to_i64())
+                            let wi = p >> 6
+                            bs.words[wi] = bs.words[wi] | (1u64 << (p & 63))
+                        }
+                    } else {
+                        for sl in 0..b.row_count {
+                            if !bs.set(xs[sl].to_i64()) { return false }
+                        }
                     }
                 } else {
                     let nulls = cb.nulls.view_of()
@@ -1825,8 +2138,16 @@ pub fn TableShard.scan_i64_join_bitset_build(s: TableShard, key_col: u64, tx_id:
             if cb.kind is .I64 {
                 let xs = cb.i64s.view_of()
                 if !has_nulls {
-                    for sl in 0..b.row_count {
-                        if !bs.set(xs[sl]) { return false }
+                    if covered {
+                        for sl in 0..b.row_count {
+                            let p = i64_span(off, xs[sl])
+                            let wi = p >> 6
+                            bs.words[wi] = bs.words[wi] | (1u64 << (p & 63))
+                        }
+                    } else {
+                        for sl in 0..b.row_count {
+                            if !bs.set(xs[sl]) { return false }
+                        }
                     }
                 } else {
                     let nulls = cb.nulls.view_of()
@@ -1859,15 +2180,25 @@ pub fn TableShard.scan_i64_join_bitset_build(s: TableShard, key_col: u64, tx_id:
 
 pub fn TableShard.scan_i64_join_bitset_count(s: TableShard, key_col: u64, bs: I64JoinBitset, tx_id: u64, snap_ts: u64) -> u64 {
     let total: u64 = 0
+    let off = bs.offset
+    let lim = bs.len_bits
     for bi in 0..s.blocks.len() {
         let b = s.blocks[bi]
         if b.is_all_visible(snap_ts) {
             let cb = b.cols[key_col]
             let has_nulls = cb.has_nulls && cb.nulls.len() > 0
+            let covered = cb_covered_by_range(cb, off, lim)
             if cb.kind is .I32 {
                 let xs = cb.i32s.view_of()
                 if !has_nulls {
-                    for sl in 0..b.row_count { total += bs.contains(xs[sl].to_i64()) }
+                    if covered {
+                        for sl in 0..b.row_count {
+                            let p = i64_span(off, xs[sl].to_i64())
+                            total += (bs.words[p >> 6] >> (p & 63)) & 1
+                        }
+                    } else {
+                        for sl in 0..b.row_count { total += bs.contains(xs[sl].to_i64()) }
+                    }
                 } else {
                     let nulls = cb.nulls.view_of()
                     for sl in 0..b.row_count {
@@ -1879,7 +2210,14 @@ pub fn TableShard.scan_i64_join_bitset_count(s: TableShard, key_col: u64, bs: I6
             if cb.kind is .I64 {
                 let xs = cb.i64s.view_of()
                 if !has_nulls {
-                    for sl in 0..b.row_count { total += bs.contains(xs[sl]) }
+                    if covered {
+                        for sl in 0..b.row_count {
+                            let p = i64_span(off, xs[sl])
+                            total += (bs.words[p >> 6] >> (p & 63)) & 1
+                        }
+                    } else {
+                        for sl in 0..b.row_count { total += bs.contains(xs[sl]) }
+                    }
                 } else {
                     let nulls = cb.nulls.view_of()
                     for sl in 0..b.row_count {
@@ -2025,18 +2363,52 @@ pub fn TableShard.scan_dense_i64_join_group_sum(
     let moff = map.offset
     let lim = g.len - 1
     let goff = g.offset
-    let is_count = mode is .CountOnly
+    let is_count64 = mode is .CountOnly
+    let is_count32 = mode is .CountOnly32
     let i32_safe = mode is .SumI32Safe
     for bi in 0..s.blocks.len() {
         let b = s.blocks[bi]
         if b.is_all_visible(snap_ts) {
             let jcb = b.cols[join_col]
             let j_has_nulls = jcb.has_nulls && jcb.nulls.len() > 0
+            let j_cov = cb_covered_by_range(jcb, moff, n)
             let vcb = b.cols[val_col]
             let v_has_nulls = vcb.has_nulls && vcb.nulls.len() > 0
             if jcb.kind is .I32 && !j_has_nulls {
                 let js = jcb.i32s.view_of()
-                if is_count {
+                if is_count32 {
+                    if j_cov {
+                        for sl in 0..b.row_count {
+                            let p = i64_span(moff, js[sl].to_i64())
+                            let st = map.states[p]
+                            if st != 0 {
+                                let gp = if st == 2 { lim } else {
+                                    let idx = i64_span(goff, map.groups[p])
+                                    if idx >= lim { return false }
+                                    idx
+                                }
+                                g.counts32[gp] += 1
+                            }
+                        }
+                    } else {
+                        for sl in 0..b.row_count {
+                            let p = i64_span(moff, js[sl].to_i64())
+                            if p < n {
+                                let st = map.states[p]
+                                if st != 0 {
+                                    let gp = if st == 2 { lim } else {
+                                        let idx = i64_span(goff, map.groups[p])
+                                        if idx >= lim { return false }
+                                        idx
+                                    }
+                                    g.counts32[gp] += 1
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+                if is_count64 {
                     for sl in 0..b.row_count {
                         let p = i64_span(moff, js[sl].to_i64())
                         if p < n {
@@ -2055,6 +2427,23 @@ pub fn TableShard.scan_dense_i64_join_group_sum(
                 }
                 if vcb.kind is .I32 && !v_has_nulls {
                     let vs = vcb.i32s.view_of()
+                    if i32_safe && j_cov {
+                        for sl in 0..b.row_count {
+                            let p = i64_span(moff, js[sl].to_i64())
+                            let st = map.states[p]
+                            if st != 0 {
+                                let gp = if st == 2 { lim } else {
+                                    let idx = i64_span(goff, map.groups[p])
+                                    if idx >= lim { return false }
+                                    idx
+                                }
+                                g.agg_slots32[gp].count += 1
+                                g.agg_slots32[gp].nonnull += 1
+                                g.agg_slots32[gp].sum += vs[sl].to_i64()
+                            }
+                        }
+                        continue
+                    }
                     for sl in 0..b.row_count {
                         let p = i64_span(moff, js[sl].to_i64())
                         if p < n {
@@ -2065,11 +2454,12 @@ pub fn TableShard.scan_dense_i64_join_group_sum(
                                     if idx >= lim { return false }
                                     idx
                                 }
-                                g.agg_slots[gp].count += 1
                                 if i32_safe {
-                                    g.agg_slots[gp].nonnull += 1
-                                    g.agg_slots[gp].sum += vs[sl].to_i64()
+                                    g.agg_slots32[gp].count += 1
+                                    g.agg_slots32[gp].nonnull += 1
+                                    g.agg_slots32[gp].sum += vs[sl].to_i64()
                                 } else {
+                                    g.agg_slots[gp].count += 1
                                     g.add_sum_checked(gp, vs[sl].to_i64())
                                 }
                             }
@@ -2090,12 +2480,14 @@ pub fn TableShard.scan_dense_i64_join_group_sum(
                                     if idx >= lim { return false }
                                     idx
                                 }
-                                g.agg_slots[gp].count += 1
-                                if ((vn[sl >> 6] >> (sl & 63)) & 1) == 0 {
-                                    if i32_safe {
-                                        g.agg_slots[gp].nonnull += 1
-                                        g.agg_slots[gp].sum += vs[sl].to_i64()
-                                    } else {
+                                if i32_safe {
+                                    let nn = ((vn[sl >> 6] >> (sl & 63)) & 1) ^ 1
+                                    g.agg_slots32[gp].count += 1
+                                    g.agg_slots32[gp].nonnull += nn.to_u32()
+                                    g.agg_slots32[gp].sum += vs[sl].to_i64() * nn.to_i64()
+                                } else {
+                                    g.agg_slots[gp].count += 1
+                                    if ((vn[sl >> 6] >> (sl & 63)) & 1) == 0 {
                                         g.add_sum_checked(gp, vs[sl].to_i64())
                                     }
                                 }
@@ -2135,17 +2527,20 @@ pub fn TableShard.scan_dense_i64_join_group_sum(
                             if idx >= lim { return false }
                             idx
                         }
-                        if is_count {
+                        if is_count32 {
+                            g.counts32[gp] += 1
+                        } else if is_count64 {
                             g.counts[gp] += 1
+                        } else if i32_safe {
+                            g.agg_slots32[gp].count += 1
+                            if !v_has_nulls || !vcb.is_null(sl) {
+                                g.agg_slots32[gp].nonnull += 1
+                                g.agg_slots32[gp].sum += vcb.get_i64_fast(sl)
+                            }
                         } else {
                             g.agg_slots[gp].count += 1
                             if !v_has_nulls || !vcb.is_null(sl) {
-                                if i32_safe {
-                                    g.agg_slots[gp].nonnull += 1
-                                    g.agg_slots[gp].sum += vcb.get_i64_fast(sl)
-                                } else {
-                                    g.add_sum_checked(gp, vcb.get_i64_fast(sl))
-                                }
+                                g.add_sum_checked(gp, vcb.get_i64_fast(sl))
                             }
                         }
                     }
@@ -2166,17 +2561,20 @@ pub fn TableShard.scan_dense_i64_join_group_sum(
                                 if idx >= lim { return false }
                                 idx
                             }
-                            if is_count {
+                            if is_count32 {
+                                g.counts32[gp] += 1
+                            } else if is_count64 {
                                 g.counts[gp] += 1
+                            } else if i32_safe {
+                                g.agg_slots32[gp].count += 1
+                                if s.read_col_mvcc(bi, sl, val_col, tx_id, snap_ts).as_i64() is .Some(vv) {
+                                    g.agg_slots32[gp].nonnull += 1
+                                    g.agg_slots32[gp].sum += vv
+                                }
                             } else {
                                 g.agg_slots[gp].count += 1
                                 if s.read_col_mvcc(bi, sl, val_col, tx_id, snap_ts).as_i64() is .Some(vv) {
-                                    if i32_safe {
-                                        g.agg_slots[gp].nonnull += 1
-                                        g.agg_slots[gp].sum += vv
-                                    } else {
-                                        g.add_sum_checked(gp, vv)
-                                    }
+                                    g.add_sum_checked(gp, vv)
                                 }
                             }
                         }
@@ -3146,13 +3544,619 @@ pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex, history: bool) {
     ix.limit = std.num.max(ix.btree.len * 2, 4096)
 }
 
-/// 8-bit LSD radix sort for signed `(i64, u32)` index entries.
+/// Parallelized index fill for CREATE INDEX. Uses per-worker L2 counting sort and
+/// parallel 1-word B+Tree leaf packing when a single-column integer key fits in 16 bits,
+/// and parallel shard extraction + radix sort + parallel leaf packing for wider integers.
+pub fn Table.fill_index_par(t: Table, mut ix: SecondaryIndex, history: bool) needs { std.tasks.Tasks } {
+    if !history && ix.btree.words == 1 && ix.schema.cols.len() == 1 && (ix.kinds[0].0 is .Int2 | .Int4 | .Int8) {
+        let total_rows = s_atomic_load_u64(t.row_count, .Relaxed)
+        if total_rows >= 2048 {
+            let col = ix.schema.cols[0]
+            let range: Option<(i64, i64)> = .None
+            let all_stats = true
+            for si in 0..TABLE_SHARDS {
+                t.shard(si) { mut sh =>
+                    for b in sh.blocks {
+                        if b.row_count == 0 { continue }
+                        let cb = b.cols[col]
+                        if cb.has_stats {
+                            match range {
+                                .Some((lo, hi)) => {
+                                    range = .Some((if cb.min_i64 < lo { cb.min_i64 } else { lo }, if cb.max_i64 > hi { cb.max_i64 } else { hi }))
+                                }
+                                .None => range = .Some((cb.min_i64, cb.max_i64))
+                            }
+                        } else if cb.null_count < b.row_count {
+                            all_stats = false
+                        }
+                    }
+                }
+            }
+            if all_stats && range is .Some((raw_lo, raw_hi)) {
+                let lo = if raw_lo == NULL_WORD { NULL_WORD - 1 } else { raw_lo }
+                let hi = if raw_hi == NULL_WORD { NULL_WORD - 1 } else { raw_hi }
+                if hi >= lo && i64_span(lo, hi) <= 65_535 {
+                    let span = i64_span(lo, hi)
+                    if t.fill_tree_counting_par(mut ix, col, lo, hi, span) {
+                        ix.limit = std.num.max(ix.btree.len * 2, 4096)
+                        return
+                    }
+                }
+            }
+            if t.fill_tree_radix_par(mut ix, col) {
+                ix.limit = std.num.max(ix.btree.len * 2, 4096)
+                return
+            }
+        }
+    }
+    t.fill_tree(mut ix, history)
+    ix.limit = std.num.max(ix.btree.len * 2, 4096)
+}
+
+priv struct CountingShardRun {
+    pub offs: Vec<u32>
+    pub hist: Vec<u32>
+    pub sorted_ids: Vec<u32>
+    pub null_ids: Vec<u32>
+    pub ok: bool
+}
+
+priv fn Table.fill_tree_counting_par(
+    t: Table,
+    mut ix: SecondaryIndex,
+    col: u64,
+    lo: i64,
+    hi: i64,
+    span: u64,
+) -> bool needs { std.tasks.Tasks } {
+    let buckets = span + 1
+    let max_w: u64 = if buckets <= 8192 { 16 } else if buckets <= 32_768 { 8 } else { 4 }
+    let width = std.tasks.Tasks.width()
+    let workers: u64 = if width >= 16 && max_w >= 16 { 16 } else if width >= 8 && max_w >= 8 { 8 } else if width >= 4 { 4 } else { 1 }
+    if workers <= 1 { return false }
+    let runs = std.tasks.par_map(numbers(workers).view_of()) { wk =>
+        let raw_keys: Vec<u16> = []
+        let raw_ids: Vec<u32> = []
+        let null_ids: Vec<u32> = []
+        let hist: Vec<u32> = Vec.filled(buckets, 0)
+        let ok = true
+        for si in share_start(TABLE_SHARDS, workers, wk)..share_start(TABLE_SHARDS, workers, wk + 1) {
+            t.shard(si) { mut sh =>
+                if !ok { return }
+                for bi in 0..sh.blocks.len() {
+                    let b = sh.blocks[bi]
+                    let cb = b.cols[col]
+                    let has_nulls = cb.has_nulls && cb.nulls.len() > 0
+                    if cb.kind is .I32 {
+                        let xs = cb.i32s.view_of()
+                        if !has_nulls {
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let w = xs[r].to_i64()
+                                if w < lo || w > hi { ok = false; return }
+                                let k = i64_span(lo, w)
+                                hist[k] += 1
+                                raw_keys.push(k.to_u16())
+                                raw_ids.push(short_row(pack_global_row(si, pack_local_row(bi, r))))
+                            }
+                        } else {
+                            let nulls = cb.nulls.view_of()
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let id = short_row(pack_global_row(si, pack_local_row(bi, r)))
+                                if ((nulls[r >> 6] >> (r & 63)) & 1) != 0 {
+                                    null_ids.push(id)
+                                } else {
+                                    let w = xs[r].to_i64()
+                                    if w < lo || w > hi { ok = false; return }
+                                    let k = i64_span(lo, w)
+                                    hist[k] += 1
+                                    raw_keys.push(k.to_u16())
+                                    raw_ids.push(id)
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    if cb.kind is .I64 {
+                        let xs = cb.i64s.view_of()
+                        if !has_nulls {
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let v = xs[r]
+                                let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
+                                if w < lo || w > hi { ok = false; return }
+                                let k = i64_span(lo, w)
+                                hist[k] += 1
+                                raw_keys.push(k.to_u16())
+                                raw_ids.push(short_row(pack_global_row(si, pack_local_row(bi, r))))
+                            }
+                        } else {
+                            let nulls = cb.nulls.view_of()
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let id = short_row(pack_global_row(si, pack_local_row(bi, r)))
+                                if ((nulls[r >> 6] >> (r & 63)) & 1) != 0 {
+                                    null_ids.push(id)
+                                } else {
+                                    let v = xs[r]
+                                    let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
+                                    if w < lo || w > hi { ok = false; return }
+                                    let k = i64_span(lo, w)
+                                    hist[k] += 1
+                                    raw_keys.push(k.to_u16())
+                                    raw_ids.push(id)
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    for r in 0..b.row_count {
+                        let f = b.flags[r]
+                        if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                        let id = short_row(pack_global_row(si, pack_local_row(bi, r)))
+                        if has_nulls && cb.is_null(r) {
+                            null_ids.push(id)
+                        } else {
+                            let v = cb.get_i64_fast(r)
+                            let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
+                            if w < lo || w > hi { ok = false; return }
+                            let k = i64_span(lo, w)
+                            hist[k] += 1
+                            raw_keys.push(k.to_u16())
+                            raw_ids.push(id)
+                        }
+                    }
+                }
+            }
+        }
+        if !ok { return CountingShardRun { offs: [], hist: [], sorted_ids: [], null_ids: [], ok: false } }
+        let offs: Vec<u32> = Vec.with_capacity(buckets)
+        let cursor: Vec<u32> = Vec.with_capacity(buckets)
+        let sum: u32 = 0
+        for b in 0..buckets {
+            offs.push(sum)
+            cursor.push(sum)
+            sum += hist[b]
+        }
+        let sorted_ids: Vec<u32> = Vec.filled(raw_ids.len(), 0)
+        for i in 0..raw_ids.len() {
+            let k = raw_keys[i].to_u64()
+            let pos = cursor[k]
+            sorted_ids[pos.to_u64()] = raw_ids[i]
+            cursor[k] = pos + 1
+        }
+        CountingShardRun { offs, hist, sorted_ids, null_ids, ok: true }
+    }
+    for r in runs { if !r.ok { return false } }
+    let key_prefix: Vec<u64> = Vec.with_capacity(buckets + 1)
+    let total_nonnull: u64 = 0
+    for b in 0..buckets {
+        key_prefix.push(total_nonnull)
+        for w in 0..workers { total_nonnull += runs[w].hist[b].to_u64() }
+    }
+    key_prefix.push(total_nonnull)
+    let total_nulls: u64 = 0
+    for w in 0..workers { total_nulls += runs[w].null_ids.len() }
+    let total_len = total_nonnull + total_nulls
+    if total_len == 0 {
+        ix.btree = BPlusTree.new(1)
+        return true
+    }
+    let total_leaves = (total_len + LEAF_CAP - 1) / LEAF_CAP
+    let p_workers = std.num.min(workers, total_leaves)
+    let leaf_chunks = std.tasks.par_map(numbers(p_workers).view_of()) { pw =>
+        let l_start = share_start(total_leaves, p_workers, pw)
+        let l_end = share_start(total_leaves, p_workers, pw + 1)
+        let out: Vec<BTreeLeaf> = Vec.with_capacity(l_end - l_start)
+        let gpos = l_start * LEAF_CAP
+        let cur_b: u64 = 0
+        let cur_w: u64 = 0
+        let cur_off: u64 = 0
+        let null_w: u64 = 0
+        let null_off: u64 = 0
+        if gpos < total_nonnull {
+            let blo: u64 = 0
+            let bhi = buckets
+            while blo + 1 < bhi {
+                let mid = (blo + bhi) >> 1
+                if key_prefix[mid] <= gpos { blo = mid } else { bhi = mid }
+            }
+            cur_b = blo
+            let rem = gpos - key_prefix[cur_b]
+            while cur_w < workers {
+                let c = runs[cur_w].hist[cur_b].to_u64()
+                if rem < c { cur_off = rem; break }
+                rem -= c
+                cur_w += 1
+            }
+        } else {
+            let nrem = gpos - total_nonnull
+            while null_w < workers {
+                let c = runs[null_w].null_ids.len()
+                if nrem < c { null_off = nrem; break }
+                nrem -= c
+                null_w += 1
+            }
+        }
+        for li in l_start..l_end {
+            let e_start = li * LEAF_CAP
+            let e_end = std.num.min(e_start + LEAF_CAP, total_len)
+            let cnt = e_end - e_start
+            if e_start < total_nonnull && e_end <= total_nonnull {
+                let data: Vec<u32> = Vec.with_capacity(cnt * 2)
+                let first_k: i64 = 0
+                let last_k: i64 = 0
+                let first_set = false
+                let left = cnt
+                while left > 0 {
+                    while cur_b < buckets && (cur_w >= workers || cur_off >= runs[cur_w].hist[cur_b].to_u64()) {
+                        cur_off = 0
+                        cur_w += 1
+                        if cur_w >= workers {
+                            cur_w = 0
+                            cur_b += 1
+                        }
+                    }
+                    let avail = runs[cur_w].hist[cur_b].to_u64() - cur_off
+                    let take = if avail < left { avail } else { left }
+                    let base_idx = runs[cur_w].offs[cur_b].to_u64() + cur_off
+                    let kv = lo + cur_b.to_i64()
+                    let ku = cur_b.to_u32()
+                    if !first_set { first_k = kv; first_set = true }
+                    last_k = kv
+                    let ids_v = runs[cur_w].sorted_ids.view_of()
+                    for j in 0..take {
+                        data.push(ku)
+                        data.push(ids_v[base_idx + j])
+                    }
+                    cur_off += take
+                    left -= take
+                }
+                out.push(pack_leaf_1w_narrow(lo, first_k, last_k, cnt, move data))
+            } else {
+                let pairs: Vec<(i64, u32)> = Vec.with_capacity(cnt)
+                let left = cnt
+                while left > 0 && gpos < total_nonnull {
+                    while cur_b < buckets && (cur_w >= workers || cur_off >= runs[cur_w].hist[cur_b].to_u64()) {
+                        cur_off = 0
+                        cur_w += 1
+                        if cur_w >= workers {
+                            cur_w = 0
+                            cur_b += 1
+                        }
+                    }
+                    let avail = runs[cur_w].hist[cur_b].to_u64() - cur_off
+                    let take = if avail < left { avail } else { left }
+                    let base_idx = runs[cur_w].offs[cur_b].to_u64() + cur_off
+                    let kv = lo + cur_b.to_i64()
+                    let ids_v = runs[cur_w].sorted_ids.view_of()
+                    for j in 0..take { pairs.push((kv, ids_v[base_idx + j])) }
+                    cur_off += take
+                    gpos += take
+                    left -= take
+                }
+                while left > 0 {
+                    while null_w < workers && null_off >= runs[null_w].null_ids.len() {
+                        null_w += 1
+                        null_off = 0
+                    }
+                    let avail = runs[null_w].null_ids.len() - null_off
+                    let take = if avail < left { avail } else { left }
+                    let nids_v = runs[null_w].null_ids.view_of()
+                    for j in 0..take { pairs.push((NULL_WORD, nids_v[null_off + j])) }
+                    null_off += take
+                    gpos += take
+                    left -= take
+                }
+                out.push(pack_leaf_1w_i64(pairs.view_of(), 0, cnt))
+                continue
+            }
+            gpos = e_end
+        }
+        out
+    }
+    let all_leaves: Vec<BTreeLeaf> = Vec.with_capacity(total_leaves)
+    for ci in 0..leaf_chunks.len() {
+        all_leaves.append_move(std.mem.replace(mut leaf_chunks[ci], []))
+    }
+    ix.btree = BPlusTree.from_leaves_1w(move all_leaves, total_len)
+    true
+}
+
+priv fn Table.fill_tree_radix_par(t: Table, mut ix: SecondaryIndex, col: u64) -> bool needs { std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    let workers: u64 = if width >= 16 { 16 } else if width >= 8 { 8 } else if width >= 4 { 4 } else { 1 }
+    if workers <= 1 { return false }
+    let parts = std.tasks.par_map(numbers(workers).view_of()) { wk =>
+        let found: Vec<(i64, u32)> = []
+        let null_ids: Vec<u32> = []
+        let first_u: u64 = 0
+        let has_first = false
+        let diff_bits: u64 = 0
+        for si in share_start(TABLE_SHARDS, workers, wk)..share_start(TABLE_SHARDS, workers, wk + 1) {
+            t.shard(si) { mut sh =>
+                for bi in 0..sh.blocks.len() {
+                    let b = sh.blocks[bi]
+                    let cb = b.cols[col]
+                    let has_nulls = cb.has_nulls && cb.nulls.len() > 0
+                    if cb.kind is .I32 {
+                        let xs = cb.i32s.view_of()
+                        if !has_nulls {
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let w = xs[r].to_i64()
+                                let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
+                                if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
+                                found.push((w, short_row(pack_global_row(si, pack_local_row(bi, r)))))
+                            }
+                        } else {
+                            let nulls = cb.nulls.view_of()
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let id = short_row(pack_global_row(si, pack_local_row(bi, r)))
+                                if ((nulls[r >> 6] >> (r & 63)) & 1) != 0 {
+                                    null_ids.push(id)
+                                } else {
+                                    let w = xs[r].to_i64()
+                                    let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
+                                    if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
+                                    found.push((w, id))
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    if cb.kind is .I64 {
+                        let xs = cb.i64s.view_of()
+                        if !has_nulls {
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let v = xs[r]
+                                let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
+                                let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
+                                if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
+                                found.push((w, short_row(pack_global_row(si, pack_local_row(bi, r)))))
+                            }
+                        } else {
+                            let nulls = cb.nulls.view_of()
+                            for r in 0..b.row_count {
+                                let f = b.flags[r]
+                                if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                                let id = short_row(pack_global_row(si, pack_local_row(bi, r)))
+                                if ((nulls[r >> 6] >> (r & 63)) & 1) != 0 {
+                                    null_ids.push(id)
+                                } else {
+                                    let v = xs[r]
+                                    let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
+                                    let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
+                                    if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
+                                    found.push((w, id))
+                                }
+                            }
+                        }
+                        continue
+                    }
+                    for r in 0..b.row_count {
+                        let f = b.flags[r]
+                        if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                        let id = short_row(pack_global_row(si, pack_local_row(bi, r)))
+                        if has_nulls && cb.is_null(r) {
+                            null_ids.push(id)
+                        } else {
+                            let v = cb.get_i64_fast(r)
+                            let w = if v == NULL_WORD { NULL_WORD - 1 } else { v }
+                            let uk = w.to_u64() ^ 0x8000_0000_0000_0000u64
+                            if !has_first { first_u = uk; has_first = true } else { diff_bits = diff_bits | (uk ^ first_u) }
+                            found.push((w, id))
+                        }
+                    }
+                }
+            }
+        }
+        (found, null_ids, first_u, has_first, diff_bits)
+    }
+    let total_nn: u64 = 0
+    let total_null: u64 = 0
+    let global_first: u64 = 0
+    let has_global = false
+    let diff_bits: u64 = 0
+    for p in parts {
+        total_nn += p.0.len()
+        total_null += p.1.len()
+        if p.3 {
+            if !has_global { global_first = p.2; has_global = true }
+            else { diff_bits = diff_bits | (p.2 ^ global_first) }
+            diff_bits = diff_bits | p.4
+        }
+    }
+    let total_len = total_nn + total_null
+    if total_len == 0 {
+        ix.btree = BPlusTree.new(1)
+        return true
+    }
+    // Partition non-null entries in parallel into 256 order-preserving buckets
+    // using the top 8 differing bits, sort each bucket in L2 cache reusing one
+    // scratch buffer per worker, and pack B+Tree leaves directly from the buckets.
+    let msb: u64 = if diff_bits == 0 { 0 } else { msb_index64(diff_bits) }
+    let msb_shift: u64 = if msb >= 7 { msb - 7 } else { 0 }
+    let bucket_runs = std.tasks.par_map(numbers(workers).view_of()) { wk =>
+        let raw = parts[wk].0.view_of()
+        let rn = raw.len()
+        let hist: Vec<u32> = Vec.filled(256, 0)
+        for i in 0..rn {
+            let uk = raw[i].0.to_u64() ^ 0x8000_0000_0000_0000u64
+            hist[(uk >> msb_shift) & 0xff] += 1
+        }
+        let offs: Vec<u32> = Vec.filled(256, 0)
+        let acc: u32 = 0
+        for b in 0..256 {
+            offs[b] = acc
+            acc += hist[b]
+        }
+        let cur = offs.clone()
+        let scattered: Vec<(i64, u32)> = Vec.filled(rn, (0, 0))
+        for i in 0..rn {
+            let e = raw[i]
+            let uk = e.0.to_u64() ^ 0x8000_0000_0000_0000u64
+            let bk = (uk >> msb_shift) & 0xff
+            let pos = cur[bk].to_u64()
+            scattered[pos] = e
+            cur[bk] = cur[bk] + 1
+        }
+        (offs, hist, scattered)
+    }
+    let global_hist: Vec<u64> = Vec.filled(256, 0)
+    for wk in 0..workers {
+        for b in 0..256 { global_hist[b] += bucket_runs[wk].1[b].to_u64() }
+    }
+    let sort_chunks = std.tasks.par_map(numbers(workers).view_of()) { pw =>
+        let b_start = share_start(256, workers, pw)
+        let b_end = share_start(256, workers, pw + 1)
+        let out: Vec<Vec<(i64, u32)>> = Vec.with_capacity(b_end - b_start)
+        let scratch: Vec<(i64, u32)> = []
+        let counts: Vec<u64> = Vec.filled(256, 0)
+        for b in b_start..b_end {
+            let bn = global_hist[b]
+            if bn == 0 { out.push([]); continue }
+            let bvec: Vec<(i64, u32)> = Vec.with_capacity(bn)
+            let b_first: u64 = 0
+            let b_has = false
+            let b_diff: u64 = 0
+            for wk in 0..workers {
+                let cnt = bucket_runs[wk].1[b].to_u64()
+                if cnt == 0 { continue }
+                let st = bucket_runs[wk].0[b].to_u64()
+                let src_v = bucket_runs[wk].2.view_of()
+                for j in 0..cnt {
+                    let e = src_v[st + j]
+                    let uk = e.0.to_u64() ^ 0x8000_0000_0000_0000u64
+                    if !b_has { b_first = uk; b_has = true } else { b_diff = b_diff | (uk ^ b_first) }
+                    bvec.push(e)
+                }
+            }
+            if bn >= 2 && b_diff != 0 {
+                if bn < 64 {
+                    bvec.sort()
+                } else {
+                    if scratch.len() < bn { scratch = Vec.filled(bn, (0, 0)) }
+                    radix_sort_i64_u32_buf(mut bvec, mut scratch, mut counts, b_diff)
+                }
+            }
+            out.push(move bvec)
+        }
+        out
+    }
+    let buckets: Vec<Vec<(i64, u32)>> = Vec.with_capacity(256)
+    for ci in 0..sort_chunks.len() {
+        for bj in 0..sort_chunks[ci].len() {
+            buckets.push(std.mem.replace(mut sort_chunks[ci][bj], []))
+        }
+    }
+    let b_prefix: Vec<u64> = Vec.filled(257, 0)
+    for b in 0..256 { b_prefix[b + 1] = b_prefix[b] + buckets[b].len() }
+    let null_prefix: Vec<u64> = Vec.filled(workers + 1, 0)
+    for wk in 0..workers { null_prefix[wk + 1] = null_prefix[wk] + parts[wk].1.len() }
+    let total_leaves = (total_len + LEAF_CAP - 1) / LEAF_CAP
+    let p_workers = std.num.min(workers, total_leaves)
+    let leaf_chunks = std.tasks.par_map(numbers(p_workers).view_of()) { pw =>
+        let l_start = share_start(total_leaves, p_workers, pw)
+        let l_end = share_start(total_leaves, p_workers, pw + 1)
+        let out: Vec<BTreeLeaf> = Vec.with_capacity(l_end - l_start)
+        let gpos = l_start * LEAF_CAP
+        // Binary-search starting bucket for non-null entries and starting worker for NULLs.
+        let cur_b: u64 = 0
+        let cur_off: u64 = 0
+        if gpos < total_nn {
+            let lo_i: u64 = 0
+            let hi_i: u64 = 256
+            while lo_i + 1 < hi_i {
+                let mid = (lo_i + hi_i) / 2
+                if b_prefix[mid] <= gpos { lo_i = mid } else { hi_i = mid }
+            }
+            cur_b = lo_i
+            cur_off = gpos - b_prefix[cur_b]
+        } else {
+            cur_b = 256
+        }
+        let null_w: u64 = 0
+        let null_off: u64 = 0
+        if gpos >= total_nn {
+            let ng = gpos - total_nn
+            let lo_i: u64 = 0
+            let hi_i = workers
+            while lo_i + 1 < hi_i {
+                let mid = (lo_i + hi_i) / 2
+                if null_prefix[mid] <= ng { lo_i = mid } else { hi_i = mid }
+            }
+            null_w = lo_i
+            null_off = ng - null_prefix[null_w]
+        }
+        for li in l_start..l_end {
+            let e_start = li * LEAF_CAP
+            let e_end = std.num.min(e_start + LEAF_CAP, total_len)
+            let cnt = e_end - e_start
+            // Fast path: entire leaf lives inside one contiguous sorted bucket.
+            if cur_b < 256 {
+                let bv = buckets[cur_b].view_of()
+                if cur_off + cnt <= bv.len() {
+                    out.push(pack_leaf_1w_i64(bv, cur_off, cur_off + cnt))
+                    cur_off += cnt
+                    gpos += cnt
+                    if cur_off >= bv.len() { cur_b += 1; cur_off = 0 }
+                    continue
+                }
+            }
+            let pairs: Vec<(i64, u32)> = Vec.with_capacity(cnt)
+            let left = cnt
+            while left > 0 && gpos < total_nn {
+                while cur_b < 256 && cur_off >= buckets[cur_b].len() {
+                    cur_b += 1
+                    cur_off = 0
+                }
+                let bv = buckets[cur_b].view_of()
+                let avail = bv.len() - cur_off
+                let take = if avail < left { avail } else { left }
+                for j in 0..take { pairs.push(bv[cur_off + j]) }
+                cur_off += take
+                gpos += take
+                left -= take
+            }
+            while left > 0 {
+                while null_w < workers && null_off >= parts[null_w].1.len() {
+                    null_w += 1
+                    null_off = 0
+                }
+                let nids_v = parts[null_w].1.view_of()
+                let avail = nids_v.len() - null_off
+                let take = if avail < left { avail } else { left }
+                for j in 0..take { pairs.push((NULL_WORD, nids_v[null_off + j])) }
+                null_off += take
+                gpos += take
+                left -= take
+            }
+            out.push(pack_leaf_1w_i64(pairs.view_of(), 0, cnt))
+        }
+        out
+    }
+    let all_leaves: Vec<BTreeLeaf> = Vec.with_capacity(total_leaves)
+    for ci in 0..leaf_chunks.len() { all_leaves.append_move(std.mem.replace(mut leaf_chunks[ci], [])) }
+    ix.btree = BPlusTree.from_leaves_1w(move all_leaves, total_len)
+    true
+}
+
+/// 8-bit LSD radix sort for signed `(i64, u32)` index entries using caller-owned scratch buffers.
 /// Skips every byte whose bits are identical across all keys (`diff_bits`).
-priv fn radix_sort_i64_u32(mut src: Vec<(i64, u32)>, diff_bits: u64) {
+priv fn radix_sort_i64_u32_buf(mut src: Vec<(i64, u32)>, mut dst: Vec<(i64, u32)>, mut counts: Vec<u64>, diff_bits: u64) {
     let n = src.len()
     if n < 2 || diff_bits == 0 { return }
-    let dst: Vec<(i64, u32)> = Vec.filled(n, (0, 0))
-    let counts: Vec<u64> = Vec.filled(256, 0)
     let shift: u64 = 0
     while shift < 64 {
         if ((diff_bits >> shift) & 0xff) != 0 {
@@ -3180,6 +4184,16 @@ priv fn radix_sort_i64_u32(mut src: Vec<(i64, u32)>, diff_bits: u64) {
         }
         shift += 8
     }
+}
+
+/// 8-bit LSD radix sort for signed `(i64, u32)` index entries.
+/// Skips every byte whose bits are identical across all keys (`diff_bits`).
+priv fn radix_sort_i64_u32(mut src: Vec<(i64, u32)>, diff_bits: u64) {
+    let n = src.len()
+    if n < 2 || diff_bits == 0 { return }
+    let dst: Vec<(i64, u32)> = Vec.filled(n, (0, 0))
+    let counts: Vec<u64> = Vec.filled(256, 0)
+    radix_sort_i64_u32_buf(mut src, mut dst, mut counts, diff_bits)
 }
 
 priv fn Table.fill_tree(t: Table, mut ix: SecondaryIndex, history: bool) {

@@ -810,7 +810,7 @@ pub fn Database.create_index(
     kind: IndexKind,
     if_not_exists: bool,
     primary: bool,
-) needs { std.sys.Fs } fails { PgError } {
+) needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
     let .Some(t) = db.get_table(table_name) else {
         fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
     }
@@ -830,7 +830,7 @@ priv fn Database.create_index_on(
     kind: IndexKind,
     if_not_exists: bool,
     primary: bool,
-) needs { std.sys.Fs } fails { PgError } {
+) needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
     let schema = t.schema_copy()
     let cols: Vec<u64> = []
     for cn in col_names {
@@ -862,7 +862,7 @@ priv fn Database.create_index_on(
         t.shard(si) { mut sh => rows = sh.blocks.len() * BLOCK_SIZE }
         if rows > INDEX_ROWS { fail pg_err("54000", "too many rows for an index") }
     }
-    t.fill_index(mut ix, false)
+    t.fill_index_par(mut ix, false)
     if unique && index_has_duplicate(t, ix) {
         fail pg_err_owned("23505", "could not create unique index \"$name\"")
     }
