@@ -126,7 +126,7 @@ priv fn encode_shard(t: Table, ncols: u64, si: u64, snap: u64) -> std.bytes.Byte
     loop {
         let more = false
         // One block per lock: writers never wait for a whole shard.
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        t.shard(si) { mut sh =>
             if bi >= sh.blocks.len() { return }
             more = true
             for r in 0..sh.blocks[bi].row_count {
@@ -245,7 +245,8 @@ priv fn load_shard(t: Table, schema: TableSchema, raw: [u8], ts: u64) fails { Pg
     let n = read_u64_le(raw, mut p)?
     if si >= TABLE_SHARDS { fail damaged() }
     let row: Vec<Value> = Vec.with_capacity(schema.cols.len())
-    Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+    let done: Result<(), PgError> = .Ok(())
+    t.shard(si) { mut sh => done = try {
         if schema.pk_col is .Some(c) { if !(schema.cols[c].ty is .Text) { sh.reserve_pk_int(n) } }
         for _ in 0..n {
             let lr = read_u32_le(raw, mut p)?.to_u64()
@@ -253,7 +254,8 @@ priv fn load_shard(t: Table, schema: TableSchema, raw: [u8], ts: u64) fails { Pg
             for _ in schema.cols { row.push(decode_value(raw, mut p)?) }
             sh.place_row(schema, row.view_of(), lr, ts)
         }
-    }
+    } }
+    done?
 }
 
 // ---------------------------------------------------------------- WAL replay
@@ -262,9 +264,12 @@ priv fn load_shard(t: Table, schema: TableSchema, raw: [u8], ts: u64) fails { Pg
 priv fn read_wal(fd: std.os.Fd, mut at: u64, mut buf: std.bytes.Bytes, mut recs: Vec<WalRecord>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let want = WAL_PIECE
     loop {
+        let head: u64 = 0
         buf.clear()
         let n = std.sys.Fs.read_at(fd, at, want, mut buf)?
         let (r, end) = scan_wal_records_offset(buf.view_of())
+        // Zeros written ahead of the records.
+        if end == 0 && (n < 4 || (read_u32_le(buf.view_of(), mut head) ?? 0) != WAL_MAGIC) { return false }
         // A single record can be longer than a piece.
         if end == 0 && n == want { want *= 4; continue }
         recs = r
@@ -354,7 +359,9 @@ priv fn Database.replay_rows(db: Database, raw: [u8], recs: Vec<WalRecord>, ts: 
                 if si % n != k { continue }
                 for ti in 0..schemas.len() {
                     if schemas[ti].id != id { continue }
-                    Shared.with_mutex(tv[ti].shards.view_linear()[si]) { mut sh => replay_row(mut sh, schemas[ti], r.op, key, raw[p..r.payload_start + r.payload_len], ts, mut vals, mut serials[ti])? }
+                    let done: Result<(), PgError> = .Ok(())
+                    tv[ti].shard(si) { mut sh => done = try { replay_row(mut sh, schemas[ti], r.op, key, raw[p..r.payload_start + r.payload_len], ts, mut vals, mut serials[ti])? } }
+                    done?
                     break
                 }
             }

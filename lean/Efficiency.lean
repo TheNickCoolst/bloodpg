@@ -106,7 +106,7 @@ the one that was expected. After a pause nobody waits either, `d` counts from th
 namespace GroupCommit
 
 /-- measured: one fdatasync, in µs. -/
-def F : Nat := 3500
+def F : Nat := 3500 -- before section 11 made it 1200; the server measures it while running
 
 /-- Waiting for `d` beats flushing at once exactly if the share of sessions that are back, `q / n`,
 exceeds the share `d / F` of a flush that it costs. (Both rates multiplied by 2F(F+d).) -/
@@ -479,3 +479,208 @@ theorem moving_helps (S W p x : Nat) (hx : x ≤ S) (hp : 1 ≤ p) :
     (name, 100 * (total - scan) / total, time 0 (scan * 16 + (total - scan)) 16)
 
 end Serial
+
+/-! ## 8. What does an index have to store? (`src/storage.blood`, `key_word`; `src/index.blood`, `BTreeLeaf`)
+
+An index keeps one 64-bit word per column instead of the value. The word may lose information, but it
+never decreases when the value grows. That is enough: a range of values lies within the range of its
+words, and rows that do not belong there are dropped when the row itself is read. -/
+namespace Keys
+
+/-- Reading the entries from `f lo` to `f hi` misses no value between `lo` and `hi`, whatever `f` loses. -/
+theorem range_complete (f : Int → Int) (mono : ∀ a b, a ≤ b → f a ≤ f b) (lo hi v : Int)
+    (h1 : lo ≤ v) (h2 : v ≤ hi) : f lo ≤ f v ∧ f v ≤ f hi := ⟨mono _ _ h1, mono _ _ h2⟩
+
+/-- numeric(p, s) becomes a whole number of units of 10^-s, rounded down: this never decreases. -/
+theorem round_down_mono (a b n : Int) (hn : 0 < n) (h : a ≤ b) : a / n ≤ b / n := Int.ediv_le_ediv hn h
+
+/-- A text becomes its first four bytes `p`, followed by 32 bits `x` of its hash. -/
+def text (p x : Nat) : Nat := p * 2 ^ 32 + x
+
+/-- Entries are in the order of the first four bytes … -/
+theorem text_order (p q x y : Nat) (hx : x < 2 ^ 32) (h : text p x ≤ text q y) (hy : y < 2 ^ 32) : p ≤ q := by
+  unfold text at h; omega
+
+/-- … and equal words mean the same start and the same hash, so equality finds hardly anything else. -/
+theorem text_equal (p q x y : Nat) (hx : x < 2 ^ 32) (hy : y < 2 ^ 32) (h : text p x = text q y) : p = q ∧ x = y := by
+  unfold text at h; omega
+
+/-- A leaf stores 32-bit distances from `lo - room` when its words span at most 2^32 - 1. With half of
+what is left as `room` all of them fit, and later keys up to `room` further out on both sides as well. -/
+theorem leaf_fits (lo hi k room : Int) (_span : hi - lo ≤ 2 ^ 32 - 1) (hr : room = (2 ^ 32 - 1 - (hi - lo)) / 2)
+    (h1 : lo - room ≤ k) (h2 : k ≤ hi + room) : 0 ≤ k - (lo - room) ∧ k - (lo - room) ≤ 2 ^ 32 - 1 := by
+  omega
+
+/-- A row id takes 32 bits: 64 shards with up to 2^26 rows each. -/
+theorem row_fits (shard row : Nat) (hs : shard < 64) (hr : row < 2 ^ 26) :
+    shard * 2 ^ 26 + row < 2 ^ 32 ∧ (shard * 2 ^ 26 + row) / 2 ^ 26 = shard ∧ (shard * 2 ^ 26 + row) % 2 ^ 26 = row := by
+  omega
+
+/-- Bytes per entry of a full leaf with `cap` entries, times 100: before 8 per word and 8 per row id, now
+4 and 4, plus the leaf itself. -/
+def bytes (word cap leaf : Nat) (words : Nat) : Nat := 100 * ((words + 1) * word * cap + leaf) / cap
+
+-- one and two columns, before (64 entries) and now (128 entries)
+#eval [1, 2].map fun w => (w, bytes 8 64 56 w, bytes 4 128 72 w)
+
+end Keys
+
+/-! ## 9. Reading the best rows in order (`src/query.blood`, `ordered_rows`, `first_window`)
+
+ORDER BY … LIMIT k through an index: read the first `m` entries, drop what the other conditions reject,
+and start again with four times as many if fewer than k rows are left. -/
+namespace Ordered
+
+/-- Nothing better is missing: unread entries come at the last read word `e` or behind it, so every row
+that was found before `e` beats all of them. -/
+theorem nothing_missing (found unread : List Int) (e : Int) (hf : ∀ r ∈ found, r < e) (hu : ∀ u ∈ unread, e ≤ u) :
+    ∀ r ∈ found, ∀ u ∈ unread, r < u := by
+  intro r hr u hu'
+  have := hf r hr
+  have := hu u hu'
+  omega
+
+/-- Entries read in all rounds together when the last one reads m · 4^n. -/
+def total (m : Nat) : Nat → Nat
+  | 0 => m
+  | n + 1 => total m n + m * 4 ^ (n + 1)
+
+/-- Starting again costs at most a third more than having known the right number at once. -/
+theorem restarts_cheap (m n : Nat) : 3 * total m n ≤ 4 * (m * 4 ^ n) := by
+  induction n with
+  | zero => simp [total]; omega
+  | succ n ih =>
+    have e : m * 4 ^ (n + 1) = 4 * (m * 4 ^ n) := by rw [Nat.pow_succ]; grind
+    unfold total
+    omega
+
+/-- If no round brings enough rows, reading stops at a 32nd of the table and a scan follows. So the
+attempt reads at most a 24th of the rows in vain. -/
+theorem attempt_bounded (m n rows : Nat) (h : m * 4 ^ n ≤ rows / 32) : 24 * total m n ≤ rows := by
+  have := restarts_cheap m n
+  omega
+
+/-- Without an index, for a column stored in order: rows are spread over 64 shards by a hash, so the
+`k/32 + 3` best of one shard mark a window that holds about 64 times as many, at least twice k. -/
+theorem window_enough (k : Nat) : 2 * k + 128 ≤ (k / 32 + 3) * 64 := by omega
+
+/-- Chance that the window is too small anyway, for k rows and the `r`-th best of shard 0: fewer than
+k - r of the rows before it fell on the other 63 shards. Poisson with the mean 64·r, one minus this. -/
+def missed (k : Nat) : Float := Id.run do
+  let r := k / 32 + 3
+  -- Rows before the r-th one of shard 0 follow a negative binomial distribution with p = 1/64.
+  let p : Float := 1 / 64
+  let mut prob : Float := p ^ r.toFloat
+  let mut sum : Float := 0
+  for i in [0 : k - r] do
+    sum := sum + prob
+    prob := prob * (1 - p) * ((i + r).toFloat / (i + 1).toFloat)
+  return sum
+
+-- how often a second try is needed for LIMIT 10, 20, 100, 1000
+#eval [10, 20, 100, 1000].map fun k => (k, missed k)
+
+end Ordered
+
+/-! ## 10. Many groups: sort the rows by key first (`src/query.blood`, `scan_split`)
+
+If each of p threads collects its own groups, nearly every group exists p times and all copies have to be
+combined (section 6). With many groups it is cheaper to hand every row to the thread that owns its key:
+then no group exists twice. -/
+namespace Split
+
+/-- measured, in ns: reading the key of a row and noting its owner; combining one group (section 6). -/
+def h : Nat := 60
+def c : Nat := 550
+
+def combine (W N g p : Nat) : Nat := W / p + c * min N (p * g)
+def split (W N p : Nat) : Nat := (W + h * N) / p
+
+/-- With enough groups splitting wins on any number of threads, and the more threads the clearer. -/
+theorem split_wins (W N g p : Nat) (hp : 1 ≤ p) (hN : h * N ≤ c * min N (p * g)) : split W N p ≤ combine W N g p := by
+  unfold split combine
+  have hpos : 0 < p := by omega
+  have h1 : W + h * N ≤ W + (h * N) * p := Nat.add_le_add_left (Nat.le_mul_of_pos_right _ hpos) W
+  calc (W + h * N) / p ≤ (W + (h * N) * p) / p := Nat.div_le_div_right h1
+    _ = W / p + h * N := Nat.add_mul_div_right W (h * N) hpos
+    _ ≤ _ := by omega
+
+/-- The rule: at least 7 of 8 rows of a sample brought a new key. With the estimate of section 6 that
+means at least 7 times as many groups as sampled rows, more than enough for all threads. -/
+theorem rule_means_many (r d : Nat) (hd : d < r) (rule : 7 * r ≤ 8 * d) : 7 * d ≤ d * r / (r - d) := by
+  have hpos : 0 < r - d := by omega
+  rw [Nat.le_div_iff_mul_le hpos]
+  have h1 : 7 * (r - d) ≤ d := by omega
+  have h2 : 7 * d * (r - d) = d * (7 * (r - d)) := by grind
+  rw [h2]
+  exact Nat.mul_le_mul_left d (by omega)
+
+-- 300 000 rows, 15 000 groups, 60 ms of work: µs with 4, 16 and 52 threads for both ways
+#eval [4, 16, 52].map fun p => (p, combine 60_000_000 300_000 15_000 p / 1000, split 60_000_000 300_000 p / 1000)
+
+end Split
+
+/-! ## 11. Zeros ahead of the WAL (`src/wal.blood`, `WalFdCell.write`)
+
+A commit that makes the file longer needs the data, the new file size in the journal of the file system,
+and a commit record for that. A commit that overwrites zeros only needs the data. -/
+namespace Ahead
+
+/-- measured, in µs: fdatasync of a small batch behind the end of the file, and into zeros. -/
+def grow : Nat := 3500
+def inside : Nat := 1200
+/-- measured: bytes written per µs. -/
+def speed : Nat := 120
+
+def roomMin : Nat := 65536
+def roomMax : Nat := 1048576
+def bigBatch : Nat := 262144
+
+/-- Zeros appended when the records end at `e`: as many again, within the two limits. -/
+def room (e : Nat) : Nat := max roomMin (min e roomMax)
+
+structure File where
+  records : Nat
+  size : Nat
+  zeros : Nat
+
+/-- One flushed batch of `n` bytes. -/
+def flush (f : File) (n : Nat) : File :=
+  if f.records + n ≤ f.size then { f with records := f.records + n }
+  else { records := f.records + n, size := f.records + n + room f.records, zeros := f.zeros + room f.records }
+
+def after : List Nat → File := List.foldl flush { records := 0, size := 0, zeros := 0 }
+
+theorem invariant (batches : List Nat) : ∀ f : File, f.zeros ≤ f.size → f.size ≤ 2 * f.records + roomMin →
+    (batches.foldl flush f).zeros ≤ (batches.foldl flush f).size ∧
+    (batches.foldl flush f).size ≤ 2 * (batches.foldl flush f).records + roomMin := by
+  induction batches with
+  | nil => intro f h1 h2; exact ⟨h1, h2⟩
+  | cons n rest ih =>
+    intro f h1 h2
+    apply ih
+    · unfold flush; split
+      · exact h1
+      · simp only; omega
+    · unfold flush room; split
+      · simp only; omega
+      · simp only [roomMin, roomMax] at *; omega
+
+/-- Whatever the batches: at most two bytes of zeros per byte of records, plus 64 kB. In long files,
+where each step is 1 MB, it is one. -/
+theorem zeros_bounded (batches : List Nat) : (after batches).zeros ≤ 2 * (after batches).records + roomMin := by
+  have := invariant batches { records := 0, size := 0, zeros := 0 } (Nat.le_refl 0) (by simp)
+  unfold after
+  omega
+
+/-- Writing `n` bytes twice takes less time than the saved disk accesses, up to the limit for batches. -/
+theorem worth_it (n : Nat) (hn : n ≤ bigBatch) : n / speed ≤ grow - inside := by
+  unfold bigBatch speed grow inside at *; omega
+
+-- commits per second of one session that needs 250 µs between two commits: before, now
+#eval (1_000_000 / (grow + 250), 1_000_000 / (inside + 250))
+-- zeros per 100 bytes of records after 100, 10 000 and 200 000 commits of 300 bytes
+#eval [100, 10_000, 200_000].map fun n =>
+  let f := after (List.replicate n 300); (n, 100 * f.zeros / f.records)
+
+end Ahead

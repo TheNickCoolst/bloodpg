@@ -48,6 +48,16 @@ pub fn global_local(gid: u64) -> u64 {
     gid & 0x0000_FFFF_FFFF_FFFF
 }
 
+/// Rows per shard that an index can point to.
+pub const INDEX_ROWS: u64 = 1 << 26
+
+/// A row id in 32 bits, as indexes store it; its position in the shard must be below INDEX_ROWS.
+@inline
+pub fn short_row(gid: u64) -> u32 { ((global_shard(gid) << 26) | global_local(gid)).to_u32() }
+
+@inline
+pub fn long_row(r: u32) -> u64 { pack_global_row(r.to_u64() >> 26, r.to_u64() & (INDEX_ROWS - 1)) }
+
 /// Dense typed column array inside a single 4096-row PAX block, with null bitmap and zone map.
 /// Uses flat vectors (unused ones have cap == 0, zero heap alloc) for direct zero-match indexing.
 @derive(Copy, Eq)
@@ -82,6 +92,8 @@ pub struct ColumnBlock {
     pub min_f64: f64 = 1.0e308
     pub max_f64: f64 = -1.0e308
     pub has_stats: bool = false
+    /// Integer-backed values that never decrease from row to row, and never did in any older version.
+    pub sorted: bool = true
 }
 
 pub fn ColumnBlock.new(ty: TypeId, cap: u64) -> ColumnBlock {
@@ -257,6 +269,7 @@ priv fn ColumnBlock.set_null(mut cb: ColumnBlock, slot: u64, is_null: bool) {
         }
         cb.nulls[word] = cb.nulls[word] | mask
         cb.has_nulls = true
+        cb.sorted = false
     } else if cb.has_nulls && cb.nulls.len() > 0 {
         cb.nulls[word] = cb.nulls[word] & (mask ^ std.u64.MAX)
     }
@@ -268,9 +281,27 @@ priv fn ColumnBlock.update_stats_i64(mut cb: ColumnBlock, v: i64) {
         cb.max_i64 = v
         cb.has_stats = true
     } else {
+        if v < cb.max_i64 { cb.sorted = false }
         if v < cb.min_i64 { cb.min_i64 = v }
         if v > cb.max_i64 { cb.max_i64 = v }
     }
+}
+
+/// Rows of a sorted column with values in lo..=hi, as a range of slots.
+pub fn ColumnBlock.sorted_range(cb: ColumnBlock, lo: i64, hi: i64, rows: u64) -> (u64, u64) {
+    let from: u64 = 0
+    let end = rows
+    while from < end {
+        let mid = (from + end) / 2
+        if cb.get_i64_fast(mid) < lo { from = mid + 1 } else { end = mid }
+    }
+    let to = from
+    end = rows
+    while to < end {
+        let mid = (to + end) / 2
+        if cb.get_i64_fast(mid) <= hi { to = mid + 1 } else { end = mid }
+    }
+    (from, to)
 }
 
 priv fn ColumnBlock.update_stats_f64(mut cb: ColumnBlock, v: f64) {
@@ -417,6 +448,7 @@ pub fn ColumnBlock.push_text_direct(mut cb: ColumnBlock, raw: [u8]) {
 pub fn ColumnBlock.set_value(mut cb: ColumnBlock, slot: u64, v: Value) {
     let is_null = v is .Null
     let was_null = cb.is_null(slot)
+    if cb.sorted && !(is_null) && (cb.kind is .I32 || cb.kind is .I64) && cb.get_i64_fast(slot) != int_payload(v) { cb.sorted = false }
     cb.set_null(slot, is_null)
     if is_null && !was_null { cb.null_count += 1 }
     if !is_null && was_null && cb.null_count > 0 { cb.null_count -= 1 }
@@ -998,6 +1030,7 @@ pub fn I64HashAgg.merge(mut h: I64HashAgg, other: I64HashAgg) {
     for i in 0..other.slots.len() {
         if other.slots[i].used {
             let key: Option<i64> = if other.slots[i].is_null { Option.None } else { Option.Some(other.slots[i].key) }
+            if (h.len + 1) * 4 >= h.slots.len() * 3 { h.grow(h.slots.len() * 2) }
             let p = h.find_slot(key)
             if !h.slots[p].used { h.slots[p] = I64GroupSlot { used: true, is_null: key is .None, key: key ?? 0 }; h.len += 1 }
             h.slots[p].count += other.slots[i].count
@@ -1726,34 +1759,110 @@ pub fn TableShard.rollback_row(mut s: TableShard, schema: TableSchema, local_row
 }
 
 /// Secondary index: key -> candidate row ids. Entries may be stale (old versions, reused slots),
-/// so every reader re-checks the row itself. Single integer-like columns use the value as key
-/// (range scans); everything else uses a hash of the encoded key (equality only).
+/// so every reader re-checks the row itself. Every row has an entry for each version, also with NULLs.
 pub struct SecondaryIndex {
     pub schema: IndexSchema
+    /// Type of each key column, and the scale of numeric(p, s) if its values fit 64 bits.
+    pub kinds: Vec<(TypeId, Option<u64>)>
     pub btree: BPlusTree
     /// Entry count at which stale entries are worth a rebuild.
     pub limit: u64 = 4096
 }
 
-pub fn SecondaryIndex.new(move schema: IndexSchema) -> SecondaryIndex {
-    SecondaryIndex { schema, btree: BPlusTree.new() }
+pub fn SecondaryIndex.new(move schema: IndexSchema, table: TableSchema) -> SecondaryIndex {
+    let words = std.num.min(schema.cols.len(), KEY_WORDS)
+    let kinds = key_kinds(schema, table)
+    SecondaryIndex { schema, kinds, btree: BPlusTree.new(words) }
 }
 
-/// Index key of a row, or None when a key column is NULL (such rows are never duplicates).
-pub fn SecondaryIndex.key_of(ix: SecondaryIndex, row: [Value]) -> Option<i64> {
-    if ix.schema.cols.len() == 1 {
-        return match row[ix.schema.cols[0]] {
-            .Null => .None
-            .Int(n) | .Date(n) | .Ts(n) | .TsTz(n) => .Some(n)
-            _ => .Some(hash_value(row[ix.schema.cols[0]]).to_i64())
+priv fn key_kinds(ix: IndexSchema, table: TableSchema) -> Vec<(TypeId, Option<u64>)> {
+    let out: Vec<(TypeId, Option<u64>)> = []
+    for c in ix.cols {
+        let d = table.cols[c]
+        let scale: Option<u64> = if d.sem == SEM_NUMERIC && d.mod_a <= 18 && d.mod_b >= 0 && d.mod_b <= 18 { .Some(d.mod_b.to_u64()) } else { .None }
+        out.push((d.ty, scale))
+    }
+    out
+}
+
+/// Word of NULL: behind all values, as in ascending order.
+pub const NULL_WORD: i64 = std.i64.MAX
+
+/// A number that never decreases when the value grows, for values compared under type `ty`. Different
+/// values can share a word (lean/Efficiency.lean, section 8): whoever reads an index checks the row.
+pub fn key_word(v: Value, kind: (TypeId, Option<u64>)) -> i64 {
+    let w: i64 = match kind.0 {
+        .Int2 | .Int4 | .Int8 => match v { .Int(n) => n, .Null => NULL_WORD, _ => v.as_i64() ?? 0 }
+        .Date => match v { .Date(n) => n, .Null => NULL_WORD, _ => 0 }
+        .Timestamp | .Timestamptz => match v { .Ts(n) | .TsTz(n) => n, .Null => NULL_WORD, _ => 0 }
+        .Bool => match v { .Bool(b) => if b { 1 } else { 0 }, .Null => NULL_WORD, _ => 0 }
+        .Float4 | .Float8 => if v is .Null { NULL_WORD } else { float_word(v.as_f64() ?? 0.0) }
+        .Numeric => if v is .Null { NULL_WORD } else { numeric_word(v, kind.1) }
+        .Text => match v { .Text(s) => text_word(s), .Null => NULL_WORD, _ => text_word(v.to_owned_str()) }
+        .Bytea => match v { .Bytes(b) => text_word(b.view_of()), .Null => NULL_WORD, _ => 0 }
+    }
+    if w == NULL_WORD && !(v is .Null) { NULL_WORD - 1 } else { w }
+}
+
+/// The part of a word that follows the order of the values: texts with the same start are in no order.
+pub fn order_mask(ty: TypeId) -> i64 { if ty is .Text || ty is .Bytea { -0x1_0000_0000 } else { -1 } }
+
+/// First four bytes, then a hash of the whole text.
+@overflow(wrap)
+priv fn text_word(s: [u8]) -> i64 {
+    let w: u64 = 0
+    for i in 0..4 { w = (w << 8) | (if i < s.len() { s[i].to_u64() } else { 0 }) }
+    (((w << 32) | (hash_bytes(s) >> 32)) ^ (1u64 << 63)).to_i64()
+}
+
+/// Floats in order, NaN last.
+pub fn float_word(f: f64) -> i64 {
+    if std.f64.is_nan(f) { return NULL_WORD }
+    let bits = f64_to_bits(f)
+    let mag = (bits & 0x7FFF_FFFF_FFFF_FFFF).to_i64()
+    if (bits >> 63) == 0 { mag } else { -mag }
+}
+
+priv fn numeric_word(v: Value, scale: Option<u64>) -> i64 {
+    let parts: Option<(i64, u64)> = match v { .Num(s) => small_decimal(s), .Int(n) => .Some((n, 0)), _ => .None }
+    if scale is .Some(want) {
+        if parts is .Some((m, s)) {
+            if s <= want {
+                let f = pow10(want - s)
+                if m <= std.i64.MAX / f && m >= std.i64.MIN / f { return m * f }
+                return if m > 0 { NULL_WORD } else { std.i64.MIN }
+            }
+            // More digits than the column keeps: round down.
+            let f = pow10(s - want)
+            return if m % f < 0 { m / f - 1 } else { m / f }
         }
+        let x = v.as_f64() ?? 0.0
+        return if std.f64.is_nan(x) { NULL_WORD } else { (x * pow10(want).to_f64()).to_i64() }
     }
+    // Up to 2^53 / 10^18 one division gives the nearest float, just as reading the text does.
+    if parts is .Some((m, s)) && m < 9_007_199_254_740_992 && m > -9_007_199_254_740_992 { return float_word(m.to_f64() / pow10(s).to_f64()) }
+    float_word(v.as_f64() ?? 0.0)
+}
+
+/// Key words of a row. More columns than words: the last word is a hash of the remaining ones.
+pub fn SecondaryIndex.key_of(ix: SecondaryIndex, row: [Value]) -> [i64; 4] {
+    let k: [i64; 4] = [0; 4]
+    let n = ix.schema.cols.len()
+    if n <= KEY_WORDS {
+        for j in 0..n { k[j] = key_word(row[ix.schema.cols[j]], ix.kinds[j]) }
+        return k
+    }
+    for j in 0..KEY_WORDS - 1 { k[j] = key_word(row[ix.schema.cols[j]], ix.kinds[j]) }
     let h: u64 = 0x9e3779b97f4a7c15
-    for c in ix.schema.cols {
-        if row[c] is .Null { return .None }
-        h = hash_u64(h ^ hash_value(row[c]))
-    }
-    .Some(h.to_i64())
+    for j in KEY_WORDS - 1..n { h = hash_u64(h ^ hash_value(row[ix.schema.cols[j]])) }
+    k[KEY_WORDS - 1] = h.to_i64()
+    k
+}
+
+/// A NULL in the key: such a row is never a duplicate.
+pub fn SecondaryIndex.has_null(ix: SecondaryIndex, row: [Value]) -> bool {
+    for c in ix.schema.cols { if row[c] is .Null { return true } }
+    false
 }
 
 pub fn SecondaryIndex.same_key(ix: SecondaryIndex, a: [Value], b: [Value]) -> bool {
@@ -1779,7 +1888,8 @@ pub struct TableMeta {
 /// Linear because it holds `Shared<Mutex<...>>` shards.
 pub linear struct Table {
     pub meta: Shared<Mutex<TableMeta>>
-    pub shards: Vec<Shared<Mutex<TableShard>>>
+    /// One reference for all: every statement takes a handle, and all sessions count on the same number.
+    pub shards: Shared<Vec<Shared<Mutex<TableShard>>>>
     pub indexes: Shared<Mutex<IndexSet>>
     pub index_count: Shared<Atomic<u64>>
     pub row_count: Shared<Atomic<u64>>
@@ -1791,12 +1901,10 @@ pub fn Table.new(schema: TableSchema) -> Table {
     let tid = schema.id
     let is_temp = schema.is_temp
     let shards: Vec<Shared<Mutex<TableShard>>> = Vec.new_linear()
-    for _ in 0..TABLE_SHARDS {
-        shards.push_linear(Shared.new_mutex(TableShard.new()))
-    }
+    for _ in 0..TABLE_SHARDS { shards.push_linear(Shared.new_mutex(TableShard.new())) }
     Table {
         meta: Shared.new_mutex(TableMeta { schema: schema.clone(), next_serial: 1, row_count_hint: 0 }),
-        shards,
+        shards: Shared.new(move shards),
         indexes: Shared.new_mutex(IndexSet { list: [] }),
         index_count: Shared.new_atomic(0),
         row_count: Shared.new_atomic(0),
@@ -1806,14 +1914,9 @@ pub fn Table.new(schema: TableSchema) -> Table {
 }
 
 pub fn Table.share(t: Table) -> Table {
-    let new_shards: Vec<Shared<Mutex<TableShard>>> = Vec.new_linear()
-    let sv = t.shards.view_linear()
-    for i in 0..sv.len() {
-        new_shards.push_linear(sv[i].share())
-    }
     Table {
         meta: t.meta.share(),
-        shards: new_shards,
+        shards: t.shards.share(),
         indexes: t.indexes.share(),
         index_count: t.index_count.share(),
         row_count: t.row_count.share(),
@@ -1822,12 +1925,16 @@ pub fn Table.share(t: Table) -> Table {
     }
 }
 
+/// Run `f` on shard `si` while holding its lock.
+@inline
+pub fn Table.shard(t: Table, si: u64, f: |mut TableShard| -> ()) {
+    Shared.with(t.shards) { v => Shared.with_mutex(v.view_linear()[si]) { mut sh => f(mut sh) } }
+}
+
 pub fn Table.release(move t: Table) {
     let Table { meta, shards, indexes, index_count, row_count, id: _, is_temp: _ } = t
     Shared.release_mutex(move meta)
-    Vec.drain_with(move shards) { move sh =>
-        Shared.release_mutex(move sh)
-    }
+    Shared.release_with(move shards) { move list => Vec.drain_with(move list) { move m => Shared.release_mutex(move m) } }
     Shared.release_mutex(move indexes)
     Shared.release_atomic(move index_count)
     Shared.release_atomic(move row_count)
@@ -1882,9 +1989,8 @@ pub fn pk_shard_for_text(key: [u8]) -> u64 {
 }
 
 pub fn Table.clear_all(t: Table) {
-    let sv = t.shards.view_linear()
-    for i in 0..sv.len() {
-        Shared.with_mutex(sv[i]) { mut sh =>
+    for i in 0..TABLE_SHARDS {
+        t.shard(i) { mut sh =>
             sh.blocks.clear()
             sh.free_slots.clear()
             sh.undo_log = []
@@ -1896,7 +2002,7 @@ pub fn Table.clear_all(t: Table) {
         }
     }
     Shared.with_mutex(t.indexes) { mut set =>
-        for i in 0..set.list.len() { set.list[i].btree.clear() }
+        for i in 0..set.list.len() { set.list[i].btree = BPlusTree.new(set.list[i].btree.words) }
     }
     s_atomic_store_u64(t.row_count, 0, .Release)
 }
@@ -1908,28 +2014,37 @@ pub fn Table.has_indexes(t: Table) -> bool {
 
 /// Fill an index from the current rows; with `history` also from versions older snapshots can still see.
 pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex, history: bool) {
-    ix.btree.clear()
-    // Entered in key order the leaves come out full.
-    let found: Vec<(i64, u64)> = []
+    t.fill_tree(mut ix, history)
+    ix.limit = std.num.max(ix.btree.len * 2, 4096)
+}
+
+priv fn Table.fill_tree(t: Table, mut ix: SecondaryIndex, history: bool) {
+    // Entries sorted by their first word; `keys` keeps whole keys if there is more than one word.
+    let words = ix.btree.words
+    let found: Vec<(i64, u32)> = Vec.with_capacity(s_atomic_load_u64(t.row_count, .Relaxed))
+    let keys: Vec<([i64; 4], u32)> = []
     let row: Vec<Value> = []
-    let sv = t.shards.view_linear()
-    for si in 0..sv.len() {
-        Shared.with_mutex(sv[si]) { mut sh =>
+    for si in 0..TABLE_SHARDS {
+        t.shard(si) { mut sh =>
             for bi in 0..sh.blocks.len() {
+                if row.len() == 0 { row = Vec.filled(sh.blocks[bi].cols.len(), .Null) }
                 for r in 0..sh.blocks[bi].row_count {
                     let f = sh.blocks[bi].flags[r]
                     let gone = (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0
                     let u = if history { sh.blocks[bi].get_undo(r) } else { NO_UNDO }
                     if gone && u == NO_UNDO { continue }
-                    let gid = pack_global_row(si, pack_local_row(bi, r))
-                    sh.read_row_current(bi, r, sh.blocks[bi].cols.len(), mut row)
+                    let id = short_row(pack_global_row(si, pack_local_row(bi, r)))
+                    for c in ix.schema.cols { row[c] = sh.blocks[bi].cols[c].get_value(r) }
                     let last = ix.key_of(row.view_of())
-                    if last is .Some(k) { found.push((k, gid)) }
+                    if words == 1 { found.push((last[0], id)) } else { found.push((last[0], keys.len().to_u32())); keys.push((last, id)) }
                     while u != NO_UNDO {
                         if sh.undo_log[u].kind is .Update { row[sh.undo_log[u].col_idx] = sh.undo_log[u].old_val.clone() }
-                        if (sh.undo_log[u].prev_flags & ROW_COMMITTED) != 0 && ix.key_of(row.view_of()) is .Some(k) {
-                            if !(last is .Some(l) && l == k) { found.push((k, gid)) }
-                            last = .Some(k)
+                        if (sh.undo_log[u].prev_flags & ROW_COMMITTED) != 0 {
+                            let k = ix.key_of(row.view_of())
+                            if !same_words(k, last) {
+                                if words == 1 { found.push((k[0], id)) } else { found.push((k[0], keys.len().to_u32())); keys.push((k, id)) }
+                                last = k
+                            }
                         }
                         u = sh.undo_log[u].prev_undo
                     }
@@ -1937,25 +2052,37 @@ pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex, history: bool) {
             }
         }
     }
-    found.sort_by { a, b => a.0.cmp(b.0) }
-    for (k, gid) in found { ix.btree.insert(k, gid) }
+    if words == 1 {
+        found.sort()
+        ix.btree = BPlusTree.build(1, found.len()) { i => ([found[i].0, 0, 0, 0], found[i].1) }
+        return
+    }
+    found.sort_by { a, b =>
+        if a.0 != b.0 { return a.0.cmp(b.0) }
+        for j in 1..words {
+            let x = keys[a.1.to_u64()].0[j]
+            let y = keys[b.1.to_u64()].0[j]
+            if x != y { return x.cmp(y) }
+        }
+        .Equal
+    }
+    ix.btree = BPlusTree.build(words, found.len()) { i => keys[found[i].1.to_u64()] }
 }
 
+@inline
+priv fn same_words(a: [i64; 4], b: [i64; 4]) -> bool { a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] }
+
 /// Add an index entry; once stale entries dominate, rebuild from the rows.
-pub fn Table.index_add(t: Table, mut ix: SecondaryIndex, key: i64, gid: u64) {
-    ix.btree.insert(key, gid)
-    if ix.btree.len > ix.limit {
-        t.fill_index(mut ix, true)
-        ix.limit = if ix.btree.len * 2 > 4096 { ix.btree.len * 2 } else { 4096 }
-    }
+pub fn Table.index_add(t: Table, mut ix: SecondaryIndex, key: [i64; 4], gid: u64) {
+    ix.btree.insert(key, short_row(gid))
+    if ix.btree.len > ix.limit { t.fill_index(mut ix, true) }
 }
 
 /// Rows with uncommitted changes: 0 none, 1 only from `my_tx`, 2 from other transactions.
 pub fn Table.dirty_state(t: Table, my_tx: u64) -> u8 {
     let st: u8 = 0
-    let sv = t.shards.view_linear()
-    for si in 0..sv.len() {
-        Shared.with_mutex(sv[si]) { mut sh =>
+    for si in 0..TABLE_SHARDS {
+        t.shard(si) { mut sh =>
             for bi in 0..sh.blocks.len() {
                 if sh.blocks[bi].dirty_count == 0 { continue }
                 for r in 0..sh.blocks[bi].row_count {
@@ -1970,16 +2097,20 @@ pub fn Table.dirty_state(t: Table, my_tx: u64) -> u8 {
 
 pub fn Table.is_empty(t: Table) -> bool {
     let live: u64 = 0
-    let sv = t.shards.view_linear()
-    for si in 0..sv.len() { Shared.with_mutex(sv[si]) { mut sh => live += sh.live_rows } }
+    for si in 0..TABLE_SHARDS { t.shard(si) { mut sh => live += sh.live_rows } }
     live == 0
 }
 
-/// Rebuild every index from the table contents (after recovery or a bulk rewrite).
+/// Rebuild every index from the table contents (after recovery or a bulk rewrite). One after the other:
+/// all at once save a seventh of the start time, but need a third more memory.
 pub fn Table.rebuild_indexes(t: Table) {
     if !t.has_indexes() { return }
+    let schema = t.schema_copy()
     Shared.with_mutex(t.indexes) { mut set =>
-        for i in 0..set.list.len() { t.fill_index(mut set.list[i], true) }
+        for i in 0..set.list.len() {
+            set.list[i].kinds = key_kinds(set.list[i].schema, schema)
+            t.fill_index(mut set.list[i], true)
+        }
     }
 }
 

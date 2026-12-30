@@ -268,6 +268,7 @@ priv fn probe_of(e: Expr) -> Option<(u64, Probe)> {
             }
             .Some((i, .Keys(keys)))
         }
+        .IsNull { expr, negated } if !negated => if expr.view() is .Slot(i) { .Some((i, .Keys([.Null]))) } else { .None }
         .InSet { exprs, set, has_null: _, negated, exact: _ } if !negated && exprs.len() == 1 => {
             let .Slot(i) = exprs[0] else { return .None }
             let keys: Vec<Value> = Vec.with_capacity(set.items.len())
@@ -284,13 +285,15 @@ priv fn key_value(v: Value, ty: TypeId) -> Option<Value> {
     if r is .Some(k) && k.eq_val(v) { .Some(k) } else { .None }
 }
 
-/// Table-global row ids that can satisfy all of `conj` (callers check every row again), found by
-/// primary key or index. None when a scan is the better choice: nothing fits, or more than `cap` rows.
-/// `cols` maps slots from `base` on to table columns.
-pub fn row_candidates(t: Table, schema: TableSchema, cols: Vec<u64>, base: u64, conj: Vec<Expr>, cap: u64) -> Option<Vec<u64>> {
-    if schema.pk_col is .None && !t.has_indexes() { return .None }
-    let keyed: Vec<(u64, Vec<Value>)> = []
-    let ranges: Vec<(u64, Option<Value>, Option<Value>)> = []
+/// What the conditions of a scan say about single table columns.
+priv struct Wanted {
+    pub keyed: Vec<(u64, Vec<Value>)> = []
+    pub ranges: Vec<(u64, Option<Value>, Option<Value>)> = []
+}
+
+/// `cols` maps slots from `base` on to table columns. Lists of more than `most` values are left out.
+priv fn wanted(schema: TableSchema, cols: Vec<u64>, base: u64, conj: Vec<Expr>, most: u64) -> Wanted {
+    let w = Wanted {}
     for c in conj {
         let .Some((slot, p)) = probe_of(c) else { continue }
         if slot < base || slot - base >= cols.len() { continue }
@@ -298,32 +301,50 @@ pub fn row_candidates(t: Table, schema: TableSchema, cols: Vec<u64>, base: u64, 
         let ty = schema.cols[col].ty
         match p {
             .Keys(ks) => {
-                if ks.len() > cap { continue }
+                if ks.len() > most { continue }
                 let conv: Vec<Value> = Vec.with_capacity(ks.len())
-                for k in ks { if key_value(k, ty) is .Some(v) { conv.push(move v) } }
-                keyed.push((col, conv))
+                for k in ks { if k is .Null { conv.push(.Null) } else if key_value(k, ty) is .Some(v) { conv.push(move v) } }
+                w.keyed.push((col, conv))
             }
             .Range(lo, hi) => {
                 let l: Option<Value> = if lo is .Some(v) { key_value(v, ty) } else { .None }
                 let h: Option<Value> = if hi is .Some(v) { key_value(v, ty) } else { .None }
                 if l is .None && h is .None { continue }
                 let merged = false
-                for i in 0..ranges.len() {
-                    if ranges[i].0 != col { continue }
-                    if l is .Some(a) && (ranges[i].1 is .None || (ranges[i].1 is .Some(b) && value_cmp_sql(a, b) is .Some(.Greater))) { ranges[i].1 = .Some(a.clone()) }
-                    if h is .Some(a) && (ranges[i].2 is .None || (ranges[i].2 is .Some(b) && value_cmp_sql(a, b) is .Some(.Less))) { ranges[i].2 = .Some(a.clone()) }
+                for i in 0..w.ranges.len() {
+                    if w.ranges[i].0 != col { continue }
+                    if l is .Some(a) && (w.ranges[i].1 is .None || (w.ranges[i].1 is .Some(b) && value_cmp_sql(a, b) is .Some(.Greater))) { w.ranges[i].1 = .Some(a.clone()) }
+                    if h is .Some(a) && (w.ranges[i].2 is .None || (w.ranges[i].2 is .Some(b) && value_cmp_sql(a, b) is .Some(.Less))) { w.ranges[i].2 = .Some(a.clone()) }
                     merged = true
                 }
-                if !merged { ranges.push((col, l, h)) }
+                if !merged { w.ranges.push((col, l, h)) }
             }
         }
     }
+    w
+}
+
+/// The only value column `c` may have.
+priv fn Wanted.single(w: Wanted, c: u64) -> Option<Value> {
+    for (kc, ks) in w.keyed { if kc == c && ks.len() == 1 { return .Some(ks[0].clone()) } }
+    .None
+}
+
+/// Table-global row ids that can satisfy all of `conj` (callers check every row again), found by
+/// primary key or index. None when a scan is the better choice: nothing fits, or more than `cap` rows.
+/// `cols` maps slots from `base` on to table columns.
+pub fn row_candidates(t: Table, schema: TableSchema, cols: Vec<u64>, base: u64, conj: Vec<Expr>, cap: u64) -> Option<Vec<u64>> {
+    if schema.pk_col is .None && !t.has_indexes() { return .None }
+    candidates(t, schema, wanted(schema, cols, base, conj, cap), cap)
+}
+
+priv fn candidates(t: Table, schema: TableSchema, w: Wanted, cap: u64) -> Option<Vec<u64>> {
     let out: Vec<u64> = []
     if schema.pk_col is .Some(pk) {
-        for (c, ks) in keyed {
-            if c == pk { pk_rows(t, ks, mut out); return .Some(out) }
+        for (c, ks) in w.keyed {
+            if c == pk && ks.len() <= cap { pk_rows(t, ks, mut out); return .Some(out) }
         }
-        for (c, lo, hi) in ranges {
+        for (c, lo, hi) in w.ranges {
             // A short integer range is a handful of key lookups.
             if c == pk && lo is .Some(.Int(a)) && hi is .Some(.Int(b)) {
                 if b < a { return .Some(out) }
@@ -336,25 +357,31 @@ pub fn row_candidates(t: Table, schema: TableSchema, cols: Vec<u64>, base: u64, 
             }
         }
     }
-    if !t.has_indexes() { return .None }
-    let best: Option<Vec<u64>> = .None
+    if !t.has_indexes() || (w.keyed.len() == 0 && w.ranges.len() == 0) { return .None }
+    // The index with the fewest entries for these conditions.
+    let found = false
     Shared.with_mutex(t.indexes) { mut set =>
+        let least = cap + 1
+        let best = IndexPart { lo: [0; 4], hi: [0; 4] }
+        let at: u64 = 0
         for i in 0..set.list.len() {
-            let limit = if best is .Some(b) { b.len() } else { cap }
-            if index_rows(set.list[i], keyed, ranges, schema.cols.len(), limit) is .Some(r) { best = .Some(r) }
+            let .Some(p) = index_part(set.list[i], w) else { continue }
+            let n = p.size(set.list[i], least)
+            if n < least { least = n; best = p; at = i; found = true }
         }
+        if found { best.rows(set.list[at], mut out) }
     }
-    let .Some(ids) = best else { return .None }
+    if !found { return .None }
     // A row can carry stale entries for older values of the column: report it once.
-    ids.sort()
-    ids.dedup()
-    .Some(ids)
+    out.sort()
+    out.dedup()
+    .Some(out)
 }
 
 priv fn pk_rows(t: Table, keys: Vec<Value>, mut out: Vec<u64>) {
     for k in keys {
         let si = match k { .Int(n) => pk_shard_for_int(n), .Text(s) => pk_shard_for_text(s), _ => continue }
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        t.shard(si) { mut sh =>
             if pk_lookup_in_shard(sh, k) is .Some(lr) { out.push(pack_global_row(si, lr)) }
         }
     }
@@ -362,42 +389,162 @@ priv fn pk_rows(t: Table, keys: Vec<Value>, mut out: Vec<u64>) {
     out.dedup()
 }
 
-/// Rows one index offers, or None if it does not apply or finds more than `cap`.
-priv fn index_rows(ix: SecondaryIndex, keyed: Vec<(u64, Vec<Value>)>, ranges: Vec<(u64, Option<Value>, Option<Value>)>, ncols: u64, cap: u64) -> Option<Vec<u64>> {
-    let probe: Vec<Value> = Vec.filled(ncols, .Null)
-    let out: Vec<u64> = []
-    if ix.schema.cols.len() > 1 {
-        for c in ix.schema.cols {
-            let found = false
-            for (kc, ks) in keyed { if kc == c && ks.len() == 1 { probe[c] = ks[0].clone(); found = true; break } }
-            if !found { return .None }
+/// The entries of an index between two bounds: the first `fixed` words have one value, the next may have
+/// a range. With `listed` word `list_at` has one of the values in `list`, and more bounds may follow.
+priv struct IndexPart {
+    pub lo: [i64; 4]
+    pub hi: [i64; 4]
+    pub nlo: u64 = 0
+    pub nhi: u64 = 0
+    pub fixed: u64 = 0
+    pub listed: bool = false
+    pub list_at: u64 = 0
+    pub list: Vec<i64> = []
+}
+
+/// How far the conditions narrow down index `ix`: equal values for its first columns, then one range or
+/// list. None if they say nothing about its first column.
+priv fn index_part(ix: SecondaryIndex, w: Wanted) -> Option<IndexPart> {
+    let p = IndexPart { lo: [0; 4], hi: [0; 4] }
+    let n = ix.schema.cols.len()
+    for j in 0..ix.btree.words {
+        let c = ix.schema.cols[j]
+        if n > KEY_WORDS && j == KEY_WORDS - 1 {
+            // The last word covers all remaining columns.
+            let width: u64 = 0
+            for x in ix.schema.cols { if x >= width { width = x + 1 } }
+            let probe: Vec<Value> = Vec.filled(width, .Null)
+            let all = true
+            for x in j..n { if w.single(ix.schema.cols[x]) is .Some(v) { probe[ix.schema.cols[x]] = v } else { all = false } }
+            if all && !p.listed { let k = ix.key_of(probe.view_of()); p.lo[j] = k[j]; p.hi[j] = k[j]; p.fixed += 1 }
+            break
         }
-        let .Some(k) = ix.key_of(probe.view_of()) else { return .None }
-        ix.btree.range_scan_ex(k, true, true, k, true, true, cap + 1, mut out)
-        return if out.len() > cap { .None } else { .Some(out) }
-    }
-    let c = ix.schema.cols[0]
-    for (kc, ks) in keyed {
-        if kc != c { continue }
-        for v in ks {
-            probe[c] = v.clone()
-            if ix.key_of(probe.view_of()) is .Some(k) { ix.btree.range_scan_ex(k, true, true, k, true, true, cap + 1, mut out) }
-            if out.len() > cap { return .None }
+        if w.single(c) is .Some(v) {
+            p.lo[j] = key_word(v, ix.kinds[j])
+            p.hi[j] = p.lo[j]
+            if p.listed { p.nlo = j + 1; p.nhi = j + 1 } else { p.fixed += 1 }
+            continue
         }
-        return .Some(out)
+        let several = false
+        for (kc, ks) in w.keyed {
+            if kc != c || p.listed { continue }
+            several = true
+            for v in ks { p.list.push(key_word(v, ix.kinds[j])) }
+        }
+        // After the first list the next columns can still narrow down each of its values.
+        if several { p.listed = true; p.list_at = j; continue }
+        for (rc, lo, hi) in w.ranges {
+            if rc != c { continue }
+            let mask = order_mask(ix.kinds[j].0)
+            // Without an upper bound everything up to the NULLs counts.
+            p.hi[j] = if hi is .Some(v) { key_word(v, ix.kinds[j]) | (mask ^ -1) } else { NULL_WORD - 1 }
+            p.nhi = j + 1
+            if lo is .Some(v) { p.lo[j] = key_word(v, ix.kinds[j]) & mask; p.nlo = j + 1 }
+            break
+        }
+        break
     }
-    for (rc, lo, hi) in ranges {
-        if rc != c { continue }
-        let keys: [i64; 2] = [0; 2]
-        for k in 0..2 {
-            let b = if k == 0 { lo } else { hi }
-            if b is .Some(v) {
-                // Hashed keys only answer equality.
-                match v { .Int(n) | .Date(n) | .Ts(n) | .TsTz(n) => keys[k] = n, _ => return .None }
+    let least = if p.listed { p.list_at + 1 } else { p.fixed }
+    if p.nlo < least { p.nlo = least }
+    if p.nhi < least { p.nhi = least }
+    if p.nhi == 0 && !p.listed { .None } else { .Some(p) }
+}
+
+/// Entries in this part, or more than `cap`.
+priv fn IndexPart.size(p: IndexPart, ix: SecondaryIndex, cap: u64) -> u64 {
+    if !p.listed { return ix.btree.count(p.lo, p.nlo, p.hi, p.nhi, cap) }
+    let n: u64 = 0
+    let lo = p.lo
+    let hi = p.hi
+    for x in p.list {
+        lo[p.list_at] = x
+        hi[p.list_at] = x
+        n += ix.btree.count(lo, p.nlo, hi, p.nhi, cap)
+        if n > cap { break }
+    }
+    n
+}
+
+priv fn IndexPart.rows(p: IndexPart, ix: SecondaryIndex, mut out: Vec<u64>) {
+    if !p.listed { let _ = ix.btree.scan(p.lo, p.nlo, p.hi, p.nhi, false, std.u64.MAX, mut out); return }
+    let lo = p.lo
+    let hi = p.hi
+    for x in p.list {
+        lo[p.list_at] = x
+        hi[p.list_at] = x
+        let _ = ix.btree.scan(lo, p.nlo, hi, p.nhi, false, std.u64.MAX, mut out)
+    }
+}
+
+/// The best rows of a scan with ORDER BY and LIMIT, read through an index that has them in this order.
+/// None without such an index, or if the conditions reject so many rows that a scan is cheaper: at most
+/// `cap` entries are read (lean/Efficiency.lean, section 9).
+priv fn ordered_rows(t: Table, schema: TableSchema, p: ScanPlan, w: Wanted, cap: u64, my_tx: u64, snap: u64) -> Option<Collected> fails { PgError } {
+    if p.limit * 2 > cap { return .None }
+    let part = IndexPart { lo: [0; 4], hi: [0; 4] }
+    let id: u32 = 0
+    let desc = false
+    let best: u64 = 0
+    // Slots of the sort keys the index covers, and how to get their words.
+    let used: Vec<(u64, (TypeId, Option<u64>))> = []
+    Shared.with_mutex(t.indexes) { mut set =>
+        for i in 0..set.list.len() {
+            let q = index_part(set.list[i], w) ?? IndexPart { lo: [0; 4], hi: [0; 4] }
+            // Read across the values of a list the entries are out of order: use what comes before it.
+            if q.listed { q.nlo = q.fixed; q.nhi = q.fixed }
+            let mine: Vec<(u64, (TypeId, Option<u64>))> = []
+            let down = false
+            for k in p.order {
+                if k.slot < p.base || k.slot >= p.base + p.cols.len() { break }
+                let c = p.cols[k.slot - p.base]
+                if w.single(c) is .Some(_) { continue }
+                let j = q.fixed + mine.len()
+                let hashed = set.list[i].schema.cols.len() > KEY_WORDS && j + 1 == KEY_WORDS
+                if j >= set.list[i].btree.words || hashed || set.list[i].schema.cols[j] != c { break }
+                if mine.len() > 0 && down != k.desc { break }
+                if k.nulls_first != k.desc && schema.cols[c].nullable { break }
+                down = k.desc
+                mine.push((k.slot, set.list[i].kinds[j]))
+                if order_mask(set.list[i].kinds[j].0) != -1 { break }
+            }
+            let score = q.fixed * 8 + mine.len()
+            if mine.len() == 0 || score <= best { continue }
+            best = score
+            part = q
+            used = mine
+            desc = down
+            id = set.list[i].schema.id
+        }
+    }
+    if best == 0 { return .None }
+    let most = p.limit + p.limit / 4 + 2
+    while most <= cap {
+        let ids: Vec<u64> = []
+        let last: Option<[i64; 4]> = .None
+        let there = false
+        Shared.with_mutex(t.indexes) { mut set =>
+            for ix in set.list { if ix.schema.id == id { there = true; last = ix.btree.scan(part.lo, part.nlo, part.hi, part.nhi, desc, most, mut ids) } }
+        }
+        if !there { return .None }
+        ids.sort()
+        ids.dedup()
+        let c = Collected.new()
+        visit_rows(t, p, ids, my_tx, snap, mut c)?
+        c.trim(p)
+        let .Some(end) = last else { return .Some(c) }
+        if c.rows.len() == p.limit {
+            // Rows that were not read come at `end` or behind it: all found rows have to be before that.
+            for k in 0..used.len() {
+                let (slot, kind) = used[k]
+                let mask = order_mask(kind.0)
+                let x = key_word(c.rows[p.limit - 1][slot], kind) & mask
+                let y = end[part.fixed + k] & mask
+                if x == y { continue }
+                if (x < y) != desc { return .Some(c) }
+                break
             }
         }
-        ix.btree.range_scan_ex(keys[0], lo.is_some(), true, keys[1], hi.is_some(), true, cap + 1, mut out)
-        return if out.len() > cap { .None } else { .Some(out) }
+        most = most * 4 + 32
     }
     .None
 }
@@ -462,6 +609,12 @@ pub struct ScanPlan {
     pub project: Vec<Expr> = []
     /// Rows go through this hash join first, and from there to its own plan.
     pub probe: Vec<ProbeStage> = []
+    /// Only sort the row ids by key into this many parts, for `scan_split`.
+    pub split: u64 = 0
+    /// Rows of the result before this one are not looked at (OFFSET).
+    pub skip: u64 = 0
+    /// Only collect the values of this integer-backed column, for `deep_page`.
+    pub values: Option<u64> = .None
 }
 
 pub struct ProbeStage {
@@ -483,7 +636,7 @@ pub fn Collected.accept(mut c: Collected, mut row: Vec<Value>, p: ScanPlan) fail
     }
     if c.cut && !(cmp_rows(row.view_of(), c.rows[p.limit - 1].view_of(), p.order) is .Less) { return }
     c.rows.push(std.mem.replace(mut row, Vec.filled(p.width, .Null)))
-    if p.limit != std.u64.MAX && p.order.len() > 0 && c.rows.len() >= p.limit * 2 + 256 { c.trim(p) }
+    if p.limit != std.u64.MAX && p.order.len() > 0 && c.rows.len() >= (if c.cut { p.limit * 2 + 16 } else { p.limit }) { c.trim(p) }
 }
 
 /// Rows, row ids or groups collected by one thread.
@@ -492,26 +645,135 @@ pub struct Collected {
     pub ids: Vec<u64> = []
     /// With an order: rows[..limit] are sorted and the last of them is the one to beat.
     pub cut: bool = false
-    /// First sort key of the row to beat, when it is an integer.
+    /// First sort key of the row to beat, when it is an integer. Another thread may have found that row.
     pub cut_int: Option<i64> = .None
     pub groups: Groups
+    pub parts: Vec<Vec<u32>> = []
+    pub values: Vec<i64> = []
 }
 
 pub fn Collected.new() -> Collected { Collected { groups: Groups.new() } }
 
 pub fn Collected.trim(mut c: Collected, p: ScanPlan) {
-    c.rows.sort_by { a, b => cmp_rows(a.view_of(), b.view_of(), p.order) }
+    if c.rows.len() > 256 {
+        // The words come first: afterwards the rows are gone.
+        let words = sort_words(c.rows, p.order[0])
+        c.rows = sorted_rows(std.mem.take(mut c.rows), p.order, p.limit, move words)
+    }
+    else { c.rows.sort_by { a, b => cmp_rows(a.view_of(), b.view_of(), p.order) } }
     if c.rows.len() > p.limit { c.rows.truncate(p.limit) }
     c.cut = c.rows.len() == p.limit && p.limit > 0
-    c.cut_int = .None
-    if c.cut && p.lead is .Some(_) { match c.rows[p.limit - 1][p.order[0].slot] { .Int(n) | .Date(n) | .Ts(n) | .TsTz(n) => c.cut_int = .Some(n), _ => () } }
+    if !c.cut || p.lead is .None { return }
+    match c.rows[p.limit - 1][p.order[0].slot] {
+        .Int(n) | .Date(n) | .Ts(n) | .TsTz(n) => if c.cut_int is .None || (c.cut_int is .Some(o) && (if p.order[0].desc { n > o } else { n < o })) { c.cut_int = .Some(n) }
+        _ => ()
+    }
 }
 
-priv fn Collected.merge(mut c: Collected, move o: Collected, p: ScanPlan) fails { PgError } {
-    if p.agg is .Some(a) { c.groups.merge(o.groups, a, 0, 1)?; return }
-    c.rows.append_move(move o.rows)
-    c.ids.append_move(move o.ids)
-    if p.order.len() > 0 && p.limit != std.u64.MAX { c.trim(p) }
+/// A number per row that sorts like its first sort key as far as they differ, with the position of the
+/// row. None for values of different kinds, which only compare one by one.
+priv fn sort_words(rows: Vec<Vec<Value>>, k: SortKey) -> Option<Vec<(i64, u32)>> {
+    let class = slot_class(rows.view_of(), k.slot)
+    if class == 1 { return .None }
+    .Some(row_words(rows.view_of(), 0, k, class != 20 || all_whole(rows.view_of(), k.slot)))
+}
+
+priv fn all_whole(rows: [Vec<Value>], slot: u64) -> bool { rows.all({ r => !(r[slot] is .Num(_)) }) }
+
+/// `whole`: no numeric among the values. `first`: position of the first of these rows.
+priv fn row_words(rows: [Vec<Value>], first: u64, k: SortKey, whole: bool) -> Vec<(i64, u32)> {
+    let out: Vec<(i64, u32)> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let v = rows[i][k.slot]
+        let at = (first + i).to_u32()
+        let w: i64 = match v {
+            .Null => { out.push((if k.nulls_first { std.i64.MIN } else { std.i64.MAX }, at)); continue }
+            .Int(n) => if whole { n } else { float_word(n.to_f64()) }
+            .Date(n) | .Ts(n) | .TsTz(n) => n
+            .Bool(b) => if b { 1 } else { 0 }
+            .Text(s) => start_word(s)
+            .Bytes(b) => start_word(b.view_of())
+            .Float(_) => key_word(v, (.Float8, .None))
+            .Num(_) => key_word(v, (.Numeric, .None))
+        }
+        out.push((if k.desc { w ^ -1 } else { w }, at))
+    }
+    out
+}
+
+/// The first eight bytes as a number.
+priv fn start_word(s: [u8]) -> i64 {
+    let w: u64 = 0
+    for i in 0..8 { w = (w << 8) | (if i < s.len() { s[i].to_u64() } else { 0 }) }
+    (w ^ (1u64 << 63)).to_i64()
+}
+
+priv fn cmp_entries(a: (i64, u32), b: (i64, u32), rows: Vec<Vec<Value>>, keys: Vec<SortKey>) -> Ordering {
+    if a.0 != b.0 { return if a.0 < b.0 { .Less } else { .Greater } }
+    cmp_rows(rows[a.1.to_u64()].view_of(), rows[b.1.to_u64()].view_of(), keys)
+}
+
+/// The first `n` rows by `keys`; `words` as computed by sort_words.
+priv fn sorted_rows(move rows0: Vec<Vec<Value>>, keys: Vec<SortKey>, n: u64, move words: Option<Vec<(i64, u32)>>) -> Vec<Vec<Value>> {
+    let rows = rows0
+    let .Some(order) = words else {
+        rows.sort_by { a, b => cmp_rows(a.view_of(), b.view_of(), keys) }
+        if rows.len() > n { rows.truncate(n) }
+        return rows
+    }
+    order.sort_by { a, b => cmp_entries(a, b, rows, keys) }
+    pick_rows(move rows, order, n)
+}
+
+priv fn pick_rows(move rows0: Vec<Vec<Value>>, order: Vec<(i64, u32)>, n: u64) -> Vec<Vec<Value>> {
+    let rows = rows0
+    let m = std.num.min(n, order.len())
+    let out: Vec<Vec<Value>> = Vec.with_capacity(m)
+    for i in 0..m { out.push(std.mem.replace(mut rows[order[i].1.to_u64()], [])) }
+    out
+}
+
+/// The first `n` rows in the given order. Threads sort equal shares, which are then merged in pairs.
+pub fn top_rows(move rows: Vec<Vec<Value>>, keys: Vec<SortKey>, n: u64, active: u64) -> Vec<Vec<Value>> needs { std.tasks.Tasks } {
+    let total = rows.len()
+    let ways = thread_count(total * 150, active)
+    if ways == 1 { let words = sort_words(rows, keys[0]); return sorted_rows(move rows, keys, n, move words) }
+    let kinds = spread(ways, ways) { k => slot_class(rows.view_of()[share_start(total, ways, k)..share_start(total, ways, k + 1)], keys[0].slot) }
+    let kind: u32 = 0
+    for k in kinds { if k != 0 && k != kind { kind = if kind == 0 { k } else { 1 } } }
+    if kind == 1 { return sorted_rows(move rows, keys, n, .None) }
+    let whole = kind != 20 || spread(ways, ways) { k => all_whole(rows.view_of()[share_start(total, ways, k)..share_start(total, ways, k + 1)], keys[0].slot) }.view_of().all({ x => x })
+    let runs = spread(ways, ways) { k =>
+        let from = share_start(total, ways, k)
+        let run = row_words(rows.view_of()[from..share_start(total, ways, k + 1)], from, keys[0], whole)
+        run.sort_by { a, b => cmp_entries(a, b, rows, keys) }
+        if run.len() > n { run.truncate(n) }
+        run
+    }
+    while runs.len() > 1 {
+        let half = (runs.len() + 1) / 2
+        let next = spread(half, half) { k =>
+            if k * 2 + 1 == runs.len() { return runs[k * 2].clone() }
+            let a = runs[k * 2]
+            let b = runs[k * 2 + 1]
+            let m = std.num.min(a.len() + b.len(), n)
+            let out: Vec<(i64, u32)> = Vec.with_capacity(m)
+            let i: u64 = 0
+            let j: u64 = 0
+            while out.len() < m {
+                if j == b.len() || (i < a.len() && !(cmp_entries(b[j], a[i], rows, keys) is .Less)) { out.push(a[i]); i += 1 } else { out.push(b[j]); j += 1 }
+            }
+            out
+        }
+        runs = next
+    }
+    let rest = rows
+    let m = std.num.min(n, runs[0].len())
+    let out: Vec<Vec<Value>> = Vec.with_capacity(m)
+    for i in 0..m { out.push(std.mem.replace(mut rest[runs[0][i].1.to_u64()], [])) }
+    // Releasing the other rows takes longer than sorting them.
+    std.tasks.par_for_chunks_mut(mut rest.view_of_mut(), total / ways + 1) { _i, mut part => for i in 0..part.len() { part[i] = [] } }
+    out
 }
 
 /// Integer bounds that `e` puts on an integer-backed column, or an equality test on a text column.
@@ -530,6 +792,7 @@ priv fn fast_test(e: Expr, schema: TableSchema, cols: Vec<u64>, base: u64) -> Fa
     let hi = std.i64.MAX
     match p {
         .Keys(ks) => {
+            if ks.len() != 1 { return .None }
             if ks[0] is .Text(s) && ty is .Text { return .TextEq { col, want: s.clone(), negated: false } }
             let .Some(n) = int_backed(ks[0], ty) else { return .None }
             lo = n
@@ -639,16 +902,47 @@ priv fn visit_row(sh: TableShard, p: ScanPlan, si: u64, bi: u64, r: u64, state: 
         if !(eval_expr(t.expr, row.view_of(), none)?.as_bool() ?? false) { return }
     }
     if p.ids_only { c.ids.push(pack_global_row(si, pack_local_row(bi, r))); return }
+    if p.values is .Some(col) {
+        c.values.push(if direct { sh.blocks[bi].cols[col].get_i64_fast(r) } else { key_word(sh.read_col_mvcc(bi, r, col, my_tx, snap), (sh.blocks[bi].cols[col].ty, .None)) })
+        return
+    }
     if !direct && p.preds.len() > 0 { read_cols(sh, p, p.test_cols, bi, r, direct, my_tx, snap, mut row) }
     read_cols(sh, p, p.order_cols, bi, r, direct, my_tx, snap, mut row)
-    if c.cut && !(cmp_rows(row.view_of(), c.rows[p.limit - 1].view_of(), p.order) is .Less) { return }
+    // Rows on their way into a join compete there, under the order of its own plan.
+    if c.cut && p.probe.len() == 0 && !(cmp_rows(row.view_of(), c.rows[p.limit - 1].view_of(), p.order) is .Less) { return }
     read_cols(sh, p, p.late_cols, bi, r, direct, my_tx, snap, mut row)
+    if p.split > 0 {
+        if p.agg is .Some(a) {
+            let whole = a.key(row.view_of(), mut c.groups.key)?
+            c.parts[key_hash(whole, c.groups.key) % p.split].push(short_row(pack_global_row(si, pack_local_row(bi, r))))
+        }
+        return
+    }
     if p.probe.len() > 0 {
         let none: Vec<bool> = []
         p.probe[0].join.feed(row, p.probe[0].build, p.probe[0].sink, mut c, mut none)?
         return
     }
     c.accept(mut row, p)?
+}
+
+/// Slots of a block that can pass the conditions, going by smallest and largest values and by columns
+/// whose values never decrease. This holds for old versions too: neither forgets a value.
+priv fn block_range(b: RowBlock, p: ScanPlan) -> (u64, u64) {
+    let from: u64 = 0
+    let to = b.row_count
+    for t in p.preds {
+        if t.fast is .Ints { col, lo, hi } {
+            let cb = b.cols[col]
+            if !cb.has_stats || cb.max_i64 < lo || cb.min_i64 > hi { return (0, 0) }
+            if cb.sorted && (cb.min_i64 < lo || cb.max_i64 > hi) {
+                let (a, z) = cb.sorted_range(lo, hi, b.row_count)
+                if a > from { from = a }
+                if z < to { to = z }
+            }
+        }
+    }
+    if from < to { (from, to) } else { (0, 0) }
 }
 
 priv fn scan_shard(sh: TableShard, p: ScanPlan, si: u64, my_tx: u64, snap: u64, mut c: Collected) fails { PgError } {
@@ -659,26 +953,119 @@ priv fn scan_shard(sh: TableShard, p: ScanPlan, si: u64, my_tx: u64, snap: u64, 
     for k in 0..nb {
         // Newer blocks usually hold the larger keys: begin where the best rows are likely to be.
         let bi = if desc { nb - 1 - k } else { k }
+        let (from, to) = block_range(sh.blocks[bi], p)
+        if from == to { continue }
         let all_vis = sh.blocks[bi].is_all_visible(snap)
-        let lead_ok = p.lead.is_some() && all_vis && !sh.blocks[bi].cols[lead].has_nulls && sh.blocks[bi].cols[lead].has_stats
+        let lead_ok = p.lead.is_some() && !sh.blocks[bi].cols[lead].has_nulls && sh.blocks[bi].cols[lead].has_stats
         if lead_ok && c.cut_int is .Some(cut) && (if desc { sh.blocks[bi].cols[lead].max_i64 < cut } else { sh.blocks[bi].cols[lead].min_i64 > cut }) { continue }
-        if all_vis {
-            // The smallest and largest value of a block rule it out as a whole.
-            let skip = false
-            for t in p.preds { if t.fast is .Ints { col, lo, hi } && can_skip_range_i64(sh.blocks[bi], col, lo, true, true, hi, true, true) { skip = true; break } }
-            if skip { continue }
-        }
-        for r in 0..sh.blocks[bi].row_count {
-            let state: u8 = if all_vis { 1 } else { sh.row_state(bi, r, my_tx, snap) }
-            if lead_ok && c.cut_int is .Some(cut) {
+        // Already in order: the first row that is not good enough ends the block.
+        let in_order = lead_ok && sh.blocks[bi].cols[lead].sorted
+        for i in from..to {
+            let r = if in_order && desc { to - 1 - (i - from) } else { i }
+            if (in_order || (lead_ok && all_vis)) && c.cut_int is .Some(cut) {
                 let x = sh.blocks[bi].cols[lead].get_i64_fast(r)
-                if if desc { x < cut } else { x > cut } { continue }
+                if if desc { x < cut } else { x > cut } { if in_order { break }; continue }
             }
+            let state: u8 = if all_vis { 1 } else { sh.row_state(bi, r, my_tx, snap) }
             if state != 0 { visit_row(sh, p, si, bi, r, state, my_tx, snap, mut row, mut c)? }
             if p.order.len() == 0 && c.rows.len() >= p.limit { return }
         }
     }
-    if p.order.len() > 0 && p.limit != std.u64.MAX { c.trim(p) }
+}
+
+/// Visit single rows, given as sorted ids.
+priv fn visit_rows(t: Table, p: ScanPlan, ids: Vec<u64>, my_tx: u64, snap: u64, mut c: Collected) fails { PgError } {
+    let row: Vec<Value> = Vec.filled(p.width, .Null)
+    let i: u64 = 0
+    while i < ids.len() && (p.order.len() > 0 || c.rows.len() < p.limit) {
+        let si = global_shard(ids[i])
+        let done: Result<(), PgError> = .Ok(())
+        t.shard(si) { mut sh => done = try {
+            while i < ids.len() && global_shard(ids[i]) == si {
+                let bi = row_block(global_local(ids[i]))
+                let r = row_slot(global_local(ids[i]))
+                i += 1
+                if bi >= sh.blocks.len() || r >= sh.blocks[bi].row_count { continue }
+                let state = sh.row_state(bi, r, my_tx, snap)
+                if state != 0 { visit_row(sh, p, si, bi, r, state, my_tx, snap, mut row, mut c)? }
+            }
+        } }
+        done?
+    }
+}
+
+/// Rows a scan has to look at in the shards from `first` on, given the rows found so far.
+priv fn rows_ahead(t: Table, p: ScanPlan, first: u64, end: u64, c: Collected) -> u64 {
+    let n: u64 = 0
+    for si in first..end {
+        t.shard(si) { mut sh =>
+            for b in sh.blocks {
+                let (from, to) = block_range(b, p)
+                if from < to && c.cut_int is .Some(cut) && p.lead is .Some(lead) && b.cols[lead].has_stats && !b.cols[lead].has_nulls {
+                    let desc = p.order[0].desc
+                    if if desc { b.cols[lead].max_i64 < cut } else { b.cols[lead].min_i64 > cut } { continue }
+                    if b.cols[lead].sorted {
+                        let (x, y) = b.cols[lead].sorted_range(if desc { cut } else { std.i64.MIN }, if desc { std.i64.MAX } else { cut }, b.row_count)
+                        if x > from { from = x }
+                        if y < to { to = y }
+                    }
+                }
+                if from < to { n += to - from }
+            }
+        }
+    }
+    n
+}
+
+/// MIN and MAX of whole integer or time columns: only blocks whose bounds beat the best value so far have
+/// to be read. None if the statement needs anything else.
+priv fn extremes(t: Table, schema: TableSchema, p: ScanPlan, a: AggPlan, my_tx: u64, snap: u64) -> Option<Collected> {
+    if a.group.len() > 0 || a.specs.len() == 0 || p.preds.len() > 0 || p.probe.len() > 0 { return .None }
+    let cols: Vec<u64> = []
+    for s in a.specs {
+        let .Slot(i) = s.arg else { return .None }
+        if s.distinct || !(s.kind is .Min || s.kind is .Max) || i < p.base || i - p.base >= p.cols.len() { return .None }
+        let c = p.cols[i - p.base]
+        match schema.cols[c].ty { .Int2 | .Int4 | .Int8 | .Date | .Timestamp | .Timestamptz => cols.push(c), _ => return .None }
+    }
+    let best: Vec<Option<i64>> = Vec.filled(cols.len(), .None)
+    for si in 0..TABLE_SHARDS {
+        t.shard(si) { mut sh =>
+            let nb = sh.blocks.len()
+            for k in 0..cols.len() {
+                let max = a.specs[k].kind is .Max
+                for i in 0..nb {
+                    let bi = if max { nb - 1 - i } else { i }
+                    let cb = sh.blocks[bi].cols[cols[k]]
+                    if !cb.has_stats || (best[k] is .Some(x) && (if max { cb.max_i64 <= x } else { cb.min_i64 >= x })) { continue }
+                    let all_vis = sh.blocks[bi].is_all_visible(snap)
+                    let rows = sh.blocks[bi].row_count
+                    for j in 0..rows {
+                        let r = if max && cb.sorted { rows - 1 - j } else { j }
+                        let state: u8 = if all_vis { 1 } else { sh.row_state(bi, r, my_tx, snap) }
+                        if state == 0 { continue }
+                        let x = cb.get_i64_fast(r)
+                        if state == 1 { if cb.is_null(r) { continue } } else {
+                            match sh.read_col_mvcc(bi, r, cols[k], my_tx, snap) { .Int(n) | .Date(n) | .Ts(n) | .TsTz(n) => x = n, _ => continue }
+                        }
+                        if best[k] is .None || (best[k] is .Some(o) && (if max { x > o } else { x < o })) { best[k] = .Some(x) }
+                        if cb.sorted { break }
+                    }
+                }
+            }
+        }
+    }
+    let c = Collected.new()
+    c.groups.first.push(Vec.filled(p.width, .Null))
+    for k in 0..cols.len() {
+        let acc = Acc {}
+        if best[k] is .Some(n) {
+            acc.count = 1
+            acc.best = typed_int(n, schema.cols[cols[k]].ty)
+        }
+        c.groups.accs.push(move acc)
+    }
+    .Some(c)
 }
 
 /// Threads for `work_ns` of single-threaded work: all of them, unless waking them (250 µs of CPU time
@@ -724,6 +1111,7 @@ priv fn group_threads(sample: Groups, seen: u64, ns: u64, total: u64, most: u64)
     let sets: u64 = 0
     for a in sample.accs { if a.more.len() > 0 { sets += a.more[0].seen.len() } }
     let rows = total * sample.fed / seen
+    // Only different keys so far says little about their number; more threads than needed cost less than too few.
     let groups = estimate_distinct(rows, sample.fed, found)
     // Entries of a DISTINCT set are cheaper to combine than groups.
     let entries = if sets == 0 { 0 } else { estimate_distinct(rows, sample.fed, sets) }
@@ -778,76 +1166,257 @@ priv fn ScanPlan.row_cost(p: ScanPlan) -> u64 {
     ns + (if p.preds.len() > 0 { rest / 2 } else { rest })
 }
 
+/// ORDER BY a column whose values were stored in order (such as a serial key) with LIMIT: rows are spread
+/// evenly over the shards, so the few best ones of shard 0 bound a window that should hold enough rows of
+/// the others. None if it does not (lean/Efficiency.lean, section 9).
+priv fn first_window(t: Table, p: ScanPlan, my_tx: u64, snap: u64) -> Option<Collected> needs { std.tasks.Tasks } fails { PgError } {
+    let .Some(lead) = p.lead else { return .None }
+    let own = Collected.new()
+    let one = p.clone()
+    one.limit = p.limit / 32 + 3
+    let done: Result<(), PgError> = .Ok(())
+    let in_order = false
+    t.shard(0) { mut sh => done = try {
+        let nb = sh.blocks.len()
+        in_order = nb > 0 && sh.blocks[nb - 1].cols[lead].sorted
+        if in_order { scan_shard(sh, one, 0, my_tx, snap, mut own)? }
+    } }
+    if done is .Err(e) { fail e.clone() }
+    if !in_order || own.rows.len() < one.limit { return .None }
+    own.trim(one)
+    let .Some(bound) = own.cut_int else { return .None }
+    let c = Collected.new()
+    c.cut_int = .Some(bound)
+    if rows_ahead(t, p, 0, 1, c) * TABLE_SHARDS * p.row_cost() > 500_000 { return .None }
+    for si in 0..TABLE_SHARDS {
+        t.shard(si) { mut sh => done = try { scan_shard(sh, p, si, my_tx, snap, mut c)? } }
+        if done is .Err(e) { fail e.clone() }
+    }
+    c.trim(p)
+    if c.rows.len() < p.limit { return .None }
+    // All rows up to `bound` were seen, so nothing better is missing.
+    match c.rows[p.limit - 1][p.order[0].slot] {
+        .Int(n) | .Date(n) | .Ts(n) | .TsTz(n) => if (if p.order[0].desc { n >= bound } else { n <= bound }) { .Some(c) } else { .None }
+        _ => .None
+    }
+}
+
 /// Collect the qualifying rows of a table: by key or index if that narrows it down, else by a scan
 /// that uses all cores.
 pub fn run_scan(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_tx: u64, snap: u64) -> Collected needs { std.tasks.Tasks } fails { PgError } {
+    if p.agg is .Some(a) && extremes(t, schema, p, a, my_tx, snap) is .Some(c) { return c }
     let total = s_atomic_load_u64(t.row_count, .Relaxed)
     let c = Collected.new()
-    let sv = t.shards.view_linear()
-    if row_candidates(t, schema, p.cols, p.base, conj, total / 16 + 32) is .Some(ids) {
-        let row: Vec<Value> = Vec.filled(p.width, .Null)
-        let i: u64 = 0
-        while i < ids.len() && (p.order.len() > 0 || c.rows.len() < p.limit) {
-            let si = global_shard(ids[i])
-            Shared.with_mutex(sv[si]) { mut sh =>
-                while i < ids.len() && global_shard(ids[i]) == si {
-                    let bi = row_block(global_local(ids[i]))
-                    let r = row_slot(global_local(ids[i]))
-                    i += 1
-                    if bi >= sh.blocks.len() || r >= sh.blocks[bi].row_count { continue }
-                    let state = sh.row_state(bi, r, my_tx, snap)
-                    if state != 0 { visit_row(sh, p, si, bi, r, state, my_tx, snap, mut row, mut c)? }
-                }
-            }
+    let top = p.order.len() > 0 && p.limit != std.u64.MAX
+    let cap = total / 16 + 32
+    let ids: Option<Vec<u64>> = .None
+    if schema.pk_col.is_some() || t.has_indexes() {
+        let w = wanted(schema, p.cols, p.base, conj, cap)
+        if top && t.has_indexes() && p.limit < total {
+            // A few rows by key are sorted quickly; otherwise an index in the right order comes first.
+            ids = candidates(t, schema, w, std.num.min(cap, p.limit * 16 + 256))
+            if ids is .None && ordered_rows(t, schema, p, w, total / 32 + 32, my_tx, snap)? is .Some(r) { return r }
         }
-        if p.order.len() > 0 && p.limit != std.u64.MAX { c.trim(p) }
+        if ids is .None && top && p.limit * 32 < total && first_window(t, p, my_tx, snap)? is .Some(r) { return r }
+        if ids is .None { ids = candidates(t, schema, w, cap) }
+    }
+    if ids is .Some(list) {
+        visit_rows(t, p, list, my_tx, snap, mut c)?
+        if top { c.trim(p) }
         return c
     }
-    // A LIMIT without an order is often satisfied by the first shards.
+    if top && p.skip >= 1000 && deep_page(t, schema, p, conj, my_tx, snap)? is .Some(r) { return r }
     let next: u64 = 0
-    let ways = thread_count(total * p.row_cost(), p.active)
+    let cost = p.row_cost()
+    if top && p.lead is .Some(lead) {
+        // One shard shows which rows the others have to beat. Often hardly any block is left then.
+        let done: Result<(), PgError> = .Ok(())
+        t.shard(0) { mut sh => done = try {
+            let nb = sh.blocks.len()
+            if nb > 0 && !sh.blocks[nb - 1].cols[lead].sorted && nb * BLOCK_SIZE * cost > 250_000 { return }
+            scan_shard(sh, p, 0, my_tx, snap, mut c)?
+            next = 1
+        } }
+        done?
+        c.trim(p)
+    }
+    let narrowed = c.cut_int.is_some()
+    for t in p.preds { if t.fast is .Ints { .. } { narrowed = true } }
+    let ways = thread_count((if narrowed { rows_ahead(t, p, next, TABLE_SHARDS, c) } else { total }) * cost, p.active)
     let grouped = if p.probe.len() > 0 { p.probe[0].sink.agg is .Some(a) && a.has_groups() } else { p.agg is .Some(a) && a.has_groups() }
     if grouped && ways > 1 {
         let probe = Collected.new()
         let t0 = std.perf.now_ns()
         let seen: u64 = 0
         let row: Vec<Value> = Vec.filled(p.width, .Null)
-        for si in 0..sv.len() {
+        for si in 0..TABLE_SHARDS {
             if seen >= SAMPLE_ROWS { break }
-            Shared.with_mutex(sv[si]) { mut sh =>
+            let done: Result<(), PgError> = .Ok(())
+            t.shard(si) { mut sh => done = try {
                 if sh.blocks.len() == 0 { return }
                 for r in 0..std.num.min(sh.blocks[0].row_count, SAMPLE_ROWS - seen) {
                     seen += 1
                     let state = sh.row_state(0, r, my_tx, snap)
                     if state != 0 { visit_row(sh, p, si, 0, r, state, my_tx, snap, mut row, mut probe)? }
                 }
-            }
+            } }
+            done?
         }
         let most = ways
+        if p.agg is .Some(a) && a.group.len() > 0 && probe.groups.many() && total < INDEX_ROWS * 32 {
+            c.groups = scan_split(t, p, a, ways, my_tx, snap)?
+            return c
+        }
         if seen > 0 { ways = group_threads(probe.groups, seen, std.perf.now_ns() - t0, total, ways) }
         // Only few groups: combining them does not matter.
         if ways == most { grouped = false }
     }
-    let single = if ways == 1 { sv.len() } else if p.order.len() == 0 && p.limit != std.u64.MAX { 4 } else { 0 }
+    // A LIMIT without an order is often satisfied by the first shards.
+    let single = if ways == 1 { TABLE_SHARDS } else if p.order.len() == 0 && p.limit != std.u64.MAX { 4 } else { 0 }
     while next < single {
-        Shared.with_mutex(sv[next]) { mut sh => scan_shard(sh, p, next, my_tx, snap, mut c)? }
+        let done: Result<(), PgError> = .Ok(())
+        t.shard(next) { mut sh => done = try { scan_shard(sh, p, next, my_tx, snap, mut c)? } }
+        done?
         next += 1
         if p.order.len() == 0 && c.rows.len() >= p.limit { return c }
     }
-    if next == sv.len() { return c }
-    let left = sv.len() - next
+    if next == TABLE_SHARDS { if top { c.trim(p) }; return c }
+    let left = TABLE_SHARDS - next
     let n = pieces(ways, grouped)
     let parts = spread(n, ways) { k =>
         let own = Collected.new()
+        own.cut_int = c.cut_int
         let r: Result<Collected, PgError> = try {
             for i in share_start(left, n, k)..share_start(left, n, k + 1) {
-                Shared.with_mutex(sv[next + i]) { mut sh => scan_shard(sh, p, next + i, my_tx, snap, mut own)? }
+                let done: Result<(), PgError> = .Ok(())
+                t.shard(next + i) { mut sh => done = try { scan_shard(sh, p, next + i, my_tx, snap, mut own)? } }
+                done?
             }
             own
         }
         r
     }
     gather(move c, move parts, if p.probe.len() > 0 { p.probe[0].sink } else { p })?
+}
+
+/// Value with `rank` smaller or equal ones before it in the sorted lists.
+priv fn value_at(runs: Vec<Vec<i64>>, rank: u64) -> i64 {
+    let lo = std.i64.MIN
+    let hi = std.i64.MAX
+    while lo < hi {
+        let mid = (lo >> 1) + (hi >> 1) + (lo & hi & 1)
+        if count_upto(runs, mid) > rank { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+/// Values up to `x` in the sorted lists.
+priv fn count_upto(runs: Vec<Vec<i64>>, x: i64) -> u64 {
+    let n: u64 = 0
+    for r in runs {
+        let from: u64 = 0
+        let to = r.len()
+        while from < to { let mid = (from + to) / 2; if r[mid] <= x { from = mid + 1 } else { to = mid } }
+        n += from
+    }
+    n
+}
+
+/// ORDER BY an integer or time column with a large OFFSET: the values of that column alone tell which of
+/// them the page consists of; only rows with these are built. Skipped rows come back empty.
+priv fn deep_page(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_tx: u64, snap: u64) -> Option<Collected> needs { std.tasks.Tasks } fails { PgError } {
+    let .Some(lead) = p.lead else { return .None }
+    let nulls = false
+    for si in 0..TABLE_SHARDS { t.shard(si) { mut sh => for b in sh.blocks { if b.cols[lead].has_nulls { nulls = true } } } }
+    if nulls { return .None }
+    let only = p.clone()
+    only.order = []
+    only.limit = std.u64.MAX
+    only.lead = .None
+    only.order_cols = []
+    only.late_cols = []
+    only.values = .Some(lead)
+    let runs = spread(TABLE_SHARDS, thread_count(rows_ahead(t, only, 0, TABLE_SHARDS, Collected.new()) * 30, p.active)) { si =>
+        let own = Collected.new()
+        let r: Result<Vec<i64>, PgError> = try {
+            let done: Result<(), PgError> = .Ok(())
+            t.shard(si) { mut sh => done = try { scan_shard(sh, only, si, my_tx, snap, mut own)? } }
+            done?
+            own.values.sort()
+            own.values
+        }
+        r
+    }
+    let lists: Vec<Vec<i64>> = []
+    let total: u64 = 0
+    for x in runs { match x { .Ok(v) => { total += v.len(); lists.push(v.clone()) }, .Err(e) => fail e.clone() } }
+    if p.skip >= total { return .Some(Collected.new()) }
+    let desc = p.order[0].desc
+    let end = std.num.min(p.limit, total) - 1
+    let a = value_at(lists, if desc { total - 1 - end } else { p.skip })
+    let b = value_at(lists, if desc { total - 1 - p.skip } else { end })
+    // Rows with a better value than the first one of the page.
+    let before = if desc { total - count_upto(lists, b) } else if a == std.i64.MIN { 0 } else { count_upto(lists, a - 1) }
+    let page = p.clone()
+    page.skip = 0
+    page.limit = p.limit - before
+    // Older versions are checked by expression; the scan tests the columns directly.
+    let within: Expr = .Between { expr: Box.new(.Slot(p.order[0].slot)), lo: Box.new(.Lit(typed_int(a, schema.cols[lead].ty))), hi: Box.new(.Lit(typed_int(b, schema.cols[lead].ty))), negated: false }
+    page.preds = [Pred { fast: .Ints { col: lead, lo: a, hi: b }, expr: within }]
+    page.preds.append_cloned(p.preds)
+    for i in 0..p.cols.len() { if p.cols[i] == lead && !page.all_test_cols.contains(i) { page.all_test_cols.push(i) } }
+    let c = run_scan(t, schema, page, conj, my_tx, snap)?
+    let rows: Vec<Vec<Value>> = Vec.with_capacity(before + c.rows.len())
+    for _ in 0..before { rows.push([]) }
+    rows.append_move(move c.rows)
+    c.rows = rows
+    .Some(c)
+}
+
+priv fn typed_int(n: i64, ty: TypeId) -> Value { match ty { .Date => .Date(n), .Timestamp => .Ts(n), .Timestamptz => .TsTz(n), _ => .Int(n) } }
+
+/// `split_rows` for a table: first the ids of all qualifying rows by key, then the groups.
+priv fn scan_split(t: Table, p: ScanPlan, a: AggPlan, ways: u64, my_tx: u64, snap: u64) -> Groups needs { std.tasks.Tasks } fails { PgError } {
+    // The first pass reads the columns of the conditions and of the key, the second all others need.
+    let keys = p.clone()
+    keys.split = ways
+    let used: Vec<bool> = Vec.filled(p.width, false)
+    for g in a.group { mark_slots(g, mut used) }
+    keys.late_cols = p.late_cols.filter { i => used[p.base + i] }
+    let rows = p.clone()
+    rows.preds = []
+    rows.late_cols.append_cloned(p.test_cols)
+    rows.test_cols = []
+    rows.all_test_cols = []
+    let n = TABLE_SHARDS
+    let found = spread(n, ways) { si =>
+        let own = Collected.new()
+        own.parts = Vec.filled(ways, [])
+        let r: Result<Vec<Vec<u32>>, PgError> = try {
+            let done: Result<(), PgError> = .Ok(())
+            t.shard(si) { mut sh => done = try { scan_shard(sh, keys, si, my_tx, snap, mut own)? } }
+            done?
+            own.parts
+        }
+        r
+    }
+    for x in found { if x is .Err(e) { fail e.clone() } }
+    append_groups(spread(ways, ways) { k =>
+        let own = Collected.new()
+        let ids: Vec<u64> = []
+        let r: Result<Groups, PgError> = try {
+            for i in 0..n {
+                // Threads begin at different shards and stay out of each other's way.
+                if found[(i + k * n / ways) % n] is .Ok(b) {
+                    ids.clear()
+                    for x in b[k] { ids.push(long_row(x)) }
+                    visit_rows(t, rows, ids, my_tx, snap, mut own)?
+                }
+            }
+            own.groups
+        }
+        r
+    })?
 }
 
 /// Combine what the threads collected.
@@ -863,10 +1432,11 @@ priv fn gather(move first: Collected, move parts0: Vec<Result<Collected, PgError
     }
     for i in 0..parts.len() {
         match move std.mem.replace(mut parts[i], .Err(pg_err("XX000", ""))) {
-            .Ok(o) => c.merge(move o, p)?
+            .Ok(o) => { c.rows.append_move(move o.rows); c.ids.append_move(move o.ids) }
             .Err(e) => fail e
         }
     }
+    if p.order.len() > 0 && p.limit != std.u64.MAX { c.rows = top_rows(std.mem.take(mut c.rows), p.order, p.limit, p.active) }
     if p.order.len() == 0 && c.rows.len() > p.limit { c.rows.truncate(p.limit) }
     c
 }
@@ -1042,6 +1612,7 @@ priv fn Acc.result(a0: Acc, kind: AggKind) -> Value {
     if a0.count == 0 { return .Null }
     match kind {
         .Sum | .Avg => {
+            if kind is .Sum && a0.exact && !a0.is_float && a0.more.len() == 0 && a0.scale <= 18 && a0.mant > -900_000_000_000_000_000 && a0.mant < 900_000_000_000_000_000 { return .Num(scaled_text(a0.mant, a0.scale)) }
             if a0.is_float || a0.exact || kind is .Avg {
                 let a = a0.clone()
                 a.spill()
@@ -1064,20 +1635,58 @@ priv fn Acc.result(a0: Acc, kind: AggKind) -> Value {
 
 /// Hash table of groups. Each keeps its first row, which supplies the values of non-aggregated columns.
 pub struct Groups {
+    /// Groups with one integer as key, and all others by the text form of the key.
+    pub ints: IntHashIndex
     pub index: Map<str, u64> = Map.new()
     pub first: Vec<Vec<Value>> = []
     pub accs: Vec<Acc> = []
     pub key: std.bytes.Bytes
+    /// Per group the hash of its key, and the integer or the position of the text in `index`.
+    pub names: Vec<(u64, Option<i64>, u64)> = []
     pub fed: u64 = 0
 }
 
-pub fn Groups.new() -> Groups { Groups { key: std.bytes.Bytes.new() } }
+pub fn Groups.new() -> Groups { Groups { ints: IntHashIndex.new(), key: std.bytes.Bytes.new() } }
 
-/// Position of the group named by `g.key`; a new one starts with `row`.
-priv fn Groups.find(mut g: Groups, row: [Value], nspecs: u64) -> u64 {
-    if g.index.lookup_bytes(g.key.view_of()) is .Some(i) { return i }
+/// The integer a key is equal to.
+@inline
+priv fn whole_key(v: Value) -> Option<i64> {
+    match v {
+        .Int(n) => .Some(n)
+        .Num(s) => match small_decimal(s) {
+            .Some((m, sc)) => if sc == 0 { .Some(m) } else if m % pow10(sc) == 0 { .Some(m / pow10(sc)) } else { .None }
+            .None => { let d = v.as_dec() ?? Dec { special: 1 }; if d.special == 0 && d.trunc(0).cmp(d) is .Equal { d.to_i64() } else { .None } }
+        }
+        _ => .None
+    }
+}
+
+/// The key of a row: an integer, or its text form in `out`.
+priv fn AggPlan.key(p: AggPlan, row: [Value], mut out: std.bytes.Bytes) -> Option<i64> fails { PgError } {
+    let none: [Value] = []
+    out.clear()
+    let one = p.group.len() == 1
+    for e in p.group {
+        if leaf(e, row) is .Some(v) {
+            if one && whole_key(v) is .Some(n) { return .Some(n) }
+            push_hash_key(mut out, v)
+        } else {
+            let v = eval_expr(e, row, none)?
+            if one && whole_key(v) is .Some(n) { return .Some(n) }
+            push_hash_key(mut out, v)
+        }
+    }
+    .None
+}
+
+/// Position of the group with the key `whole` or else `g.key`; a new one starts with `row`.
+priv fn Groups.find(mut g: Groups, whole: Option<i64>, row: [Value], nspecs: u64) -> u64 {
     let i = g.first.len()
-    g.index.insert(g.key.to_str() ?? "", i)
+    match whole {
+        .Some(n) => { if g.ints.get(n) is .Some(k) { return k }; let _ = g.ints.insert(n, i) }
+        .None => { if g.index.lookup_bytes(g.key.view_of()) is .Some(k) { return k }; g.index.insert(g.key.to_str() ?? "", i) }
+    }
+    g.names.push((key_hash(whole, g.key), whole, g.index.len()))
     g.first.push(row.to_vec())
     for _ in 0..nspecs { g.accs.push(Acc {}) }
     i
@@ -1086,12 +1695,9 @@ priv fn Groups.find(mut g: Groups, row: [Value], nspecs: u64) -> u64 {
 pub fn Groups.feed(mut g: Groups, row: [Value], p: AggPlan) fails { PgError } {
     let none: [Value] = []
     g.fed += 1
-    g.key.clear()
-    for e in p.group {
-        if leaf(e, row) is .Some(v) { push_hash_key(mut g.key, v) } else { let v = eval_expr(e, row, none)?; push_hash_key(mut g.key, v) }
-    }
     let n = p.specs.len()
-    let at = if p.group.len() == 0 && g.first.len() == 1 { 0 } else { g.find(row, n) * n }
+    let at: u64 = 0
+    if p.group.len() > 0 || g.first.len() != 1 { let whole = p.key(row, mut g.key)?; at = g.find(whole, row, n) * n }
     for k in 0..n {
         if leaf(p.specs[k].arg, row) is .Some(v) { g.accs[at + k].take(p.specs[k], v, row)? }
         else { let v = eval_expr(p.specs[k].arg, row, none)?; g.accs[at + k].take(p.specs[k], v, row)? }
@@ -1146,12 +1752,12 @@ priv fn merge_groups(parts: Vec<Result<Collected, PgError>>, p: AggPlan, active:
 pub fn Groups.merge(mut g: Groups, o: Groups, p: AggPlan, part: u64, split: u64) fails { PgError } {
     let none: [Value] = []
     let n = p.specs.len()
-    let names = o.index.keys_view()
-    for i in 0..names.len() {
-        if split > 1 && hash_bytes(names[i]) % split != part { continue }
-        g.key.clear()
-        g.key.push_str(names[i])
-        let at = g.find(o.first[i].view_of(), n) * n
+    let texts = o.index.keys_view()
+    for i in 0..o.first.len() {
+        let (hash, whole, at_text) = o.names[i]
+        if split > 1 && hash % split != part { continue }
+        if whole is .None { g.key.clear(); g.key.push_str(texts[at_text - 1]) }
+        let at = g.find(whole, o.first[i].view_of(), n) * n
         for k in 0..n {
             if p.specs[k].distinct {
                 if o.accs[i * n + k].more.len() == 0 { continue }
@@ -1165,6 +1771,51 @@ pub fn Groups.merge(mut g: Groups, o: Groups, p: AggPlan, part: u64, split: u64)
     }
 }
 
+@inline
+priv fn key_hash(whole: Option<i64>, key: std.bytes.Bytes) -> u64 { match whole { .Some(n) => hash_i64(n), .None => hash_bytes(key.view_of()) } }
+
+/// Put groups with different keys together.
+priv fn append_groups(move parts: Vec<Result<Groups, PgError>>) -> Groups fails { PgError } {
+    let done = parts
+    let out = Groups.new()
+    for i in 0..done.len() {
+        match move std.mem.replace(mut done[i], .Err(pg_err("XX000", ""))) {
+            .Ok(g) => { out.first.append_move(move g.first); out.accs.append_move(move g.accs) }
+            .Err(e) => fail e
+        }
+    }
+    out
+}
+
+/// Whether nearly every row of a sample brought a new key: enough groups to give every thread its share.
+priv fn Groups.many(g: Groups) -> bool { g.fed >= 16 && g.first.len() * 8 >= g.fed * 7 }
+
+/// Many groups: hand every row to the thread that owns its key. No group is built twice, so nothing has to
+/// be combined, however many there are (lean/Efficiency.lean, section 10).
+priv fn split_rows(rows: Vec<Vec<Value>>, p: AggPlan, ways: u64) -> Groups needs { std.tasks.Tasks } fails { PgError } {
+    let found = spread(ways, ways) { k =>
+        let out: Vec<Vec<u32>> = Vec.filled(ways, [])
+        let key = std.bytes.Bytes.new()
+        let r: Result<Vec<Vec<u32>>, PgError> = try {
+            for i in share_start(rows.len(), ways, k)..share_start(rows.len(), ways, k + 1) {
+                let whole = p.key(rows[i].view_of(), mut key)?
+                out[key_hash(whole, key) % ways].push(i.to_u32())
+            }
+            out
+        }
+        r
+    }
+    for x in found { if x is .Err(e) { fail e.clone() } }
+    append_groups(spread(ways, ways) { k =>
+        let g = Groups.new()
+        let r: Result<Groups, PgError> = try {
+            for x in found { if x is .Ok(b) { for i in b[k] { g.feed(rows[i.to_u64()].view_of(), p)? } } }
+            g
+        }
+        r
+    })?
+}
+
 /// Group rows that are already in memory.
 pub fn group_rows(rows: Vec<Vec<Value>>, p: AggPlan, active: u64) -> Groups needs { std.tasks.Tasks } fails { PgError } {
     let g = Groups.new()
@@ -1174,6 +1825,9 @@ pub fn group_rows(rows: Vec<Vec<Value>>, p: AggPlan, active: u64) -> Groups need
         let t0 = std.perf.now_ns()
         let n = std.num.min(rows.len(), SAMPLE_ROWS)
         for i in 0..n { sample.feed(rows[i].view_of(), p)? }
+        if p.group.len() > 0 && sample.many() && rows.len() < 0xFFFF_FFFF {
+            return split_rows(rows, p, ways)?
+        }
         ways = group_threads(sample, n, std.perf.now_ns() - t0, rows.len(), ways)
     }
     if ways == 1 {
@@ -1194,13 +1848,24 @@ pub fn group_rows(rows: Vec<Vec<Value>>, p: AggPlan, active: u64) -> Groups need
 }
 
 /// One row per group: the first row's values followed by the aggregate results.
-pub fn Groups.finish(move g0: Groups, p: AggPlan, width: u64) -> Vec<Vec<Value>> fails { PgError } {
+pub fn Groups.finish(move g0: Groups, p: AggPlan, width: u64) -> Vec<Vec<Value>> needs { std.tasks.Tasks } fails { PgError } {
     let g = g0
     let none: [Value] = []
     let n = p.specs.len()
     if p.group.len() == 0 && g.first.len() == 0 {
         g.first.push(Vec.filled(width, .Null))
         for _ in 0..n { g.accs.push(Acc {}) }
+    }
+    let distinct = false
+    for s in p.specs { if s.distinct { distinct = true } }
+    if !distinct {
+        let accs = std.mem.take(mut g.accs)
+        let ways = thread_count(g.first.len() * n * 300, 0)
+        let size = g.first.len() / ways + 1
+        std.tasks.par_for_chunks_mut(mut g.first.view_of_mut(), size) { c, mut rows =>
+            for i in 0..rows.len() { for k in 0..n { rows[i].push(accs[(c * size + i) * n + k].result(p.specs[k].kind)) } }
+        }
+        return g.first
     }
     for i in 0..g.first.len() {
         for k in 0..n {
@@ -1219,7 +1884,7 @@ pub fn Groups.finish(move g0: Groups, p: AggPlan, width: u64) -> Vec<Vec<Value>>
 // ---------------------------------------------------------------- joining
 
 /// Common kind of the non-NULL values in one slot: 0 none, 1 mixed.
-priv fn slot_class(rows: Vec<Vec<Value>>, slot: u64) -> u32 {
+priv fn slot_class(rows: [Vec<Value>], slot: u64) -> u32 {
     let c: u32 = 0
     for r in rows {
         let k = value_class(r[slot])
@@ -1268,7 +1933,7 @@ pub fn join_rows(left: Vec<Vec<Value>>, move right: Vec<Vec<Value>>, fill: Vec<u
 
 pub fn slot_classes(rows: Vec<Vec<Value>>, keys: Vec<(u64, u64)>) -> Vec<u32> {
     let out: Vec<u32> = []
-    for (a, _) in keys { out.push(slot_class(rows, a)) }
+    for (a, _) in keys { out.push(slot_class(rows.view_of(), a)) }
     out
 }
 
@@ -1294,7 +1959,7 @@ pub fn Probing.new(build: Vec<Vec<Value>>, fill: Vec<u64>, keys0: Vec<(u64, u64)
     for i in 0..keys0.len() {
         // Different kinds (integer = float8, text = date) follow the comparison rules, not the hash.
         let (a, b) = keys0[i]
-        let cb = slot_class(build, b)
+        let cb = slot_class(build.view_of(), b)
         if classes[i] != 1 && (classes[i] == cb || classes[i] == 0 || cb == 0) { p.keys.push((a, b)) }
         else { p.rest.push(.Bin { op: .Eq, left: Box.new(.Slot(a)), right: Box.new(.Slot(b)) }) }
     }

@@ -253,228 +253,392 @@ priv fn IntHashIndex.grow(mut idx: IntHashIndex, new_cap: u64) {
     }
 }
 
-/// Cache-friendly B+Tree index for sorted i64 keys (supports duplicates via (key, row_id) ordering).
-const BTREE_LEAF_CAP: u64 = 64
-const BTREE_INT_CAP: u64 = 64
+/// Columns of an index that get their own key word; further ones share the last word as a hash.
+pub const KEY_WORDS: u64 = 4
+const LEAF_CAP: u64 = 128
+const NODE_CAP: u64 = 128
+const NO_LEAF: u32 = 0xFFFF_FFFF
 
+/// Entries in key order, each stored as its key words followed by the row id. A word takes 32 bits, as
+/// distance from `base`, or 64 bits (bit set in `wide`) if the words of this leaf are too far apart
+/// (lean/Efficiency.lean, section 8).
 pub struct BTreeLeaf {
-    pub keys: Vec<i64>
-    pub vals: Vec<u64>
-    pub next: u64 = std.u64.MAX
+    pub data: Vec<u32>
+    pub base: [i64; 4]
+    pub wide: u32 = 0
+    pub len: u32 = 0
+    pub next: u32 = NO_LEAF
+    pub prev: u32 = NO_LEAF
 }
 
-pub struct BTreeInternal {
+pub struct BTreeNode {
+    /// `words` numbers per separator: the first key of the child to its right.
     pub keys: Vec<i64>
-    pub children: Vec<u64>
-    pub is_leaf_parent: bool
+    pub children: Vec<u32>
+    pub leaf_parent: bool
 }
 
+/// B+tree of (key, row id); equal keys are allowed. Keys are compared word by word.
 pub struct BPlusTree {
     pub leaves: Vec<BTreeLeaf>
-    pub internals: Vec<BTreeInternal>
-    pub root: u64 = 0
+    pub nodes: Vec<BTreeNode>
+    pub words: u64
+    pub root: u32 = 0
     pub root_is_leaf: bool = true
     pub len: u64 = 0
-    pub first_leaf: u64 = 0
 }
 
-pub fn BPlusTree.new() -> BPlusTree {
-    let leaves: Vec<BTreeLeaf> = Vec.with_capacity(16)
-    leaves.push(BTreeLeaf {
-        keys: Vec.with_capacity(BTREE_LEAF_CAP + 1),
-        vals: Vec.with_capacity(BTREE_LEAF_CAP + 1),
-    })
-    BPlusTree {
-        leaves,
-        internals: [],
-        root: 0,
-        root_is_leaf: true,
-        len: 0,
-        first_leaf: 0,
+pub fn BPlusTree.new(words: u64) -> BPlusTree {
+    BPlusTree { leaves: [BTreeLeaf { data: [], base: [0; 4] }], nodes: [], words }
+}
+
+/// Position of word `j` within an entry.
+@inline
+priv fn word_at(wide: u32, j: u64) -> u64 {
+    let at = j
+    for k in 0..j { at += ((wide >> k.to_u32()) & 1).to_u64() }
+    at
+}
+
+@inline
+priv fn BTreeLeaf.word(l: BTreeLeaf, at: u64, j: u64) -> i64 {
+    if ((l.wide >> j.to_u32()) & 1) == 0 { l.base[j] + l.data[at].to_i64() }
+    else { (l.data[at].to_u64() | (l.data[at + 1].to_u64() << 32)).to_i64() }
+}
+
+pub fn BTreeLeaf.key(l: BTreeLeaf, words: u64, i: u64) -> [i64; 4] {
+    let k: [i64; 4] = [0; 4]
+    let at = i * word_at(l.wide, words) + i
+    for j in 0..words {
+        k[j] = l.word(at, j)
+        at += if ((l.wide >> j.to_u32()) & 1) == 0 { 1 } else { 2 }
     }
+    k
 }
 
-pub fn BPlusTree.clear(mut bt: BPlusTree) {
-    bt.leaves.clear()
-    bt.internals.clear()
-    bt.leaves.push(BTreeLeaf {
-        keys: Vec.with_capacity(BTREE_LEAF_CAP + 1),
-        vals: Vec.with_capacity(BTREE_LEAF_CAP + 1),
-    })
-    bt.root = 0
-    bt.root_is_leaf = true
-    bt.len = 0
-    bt.first_leaf = 0
+@inline
+pub fn BTreeLeaf.row(l: BTreeLeaf, words: u64, i: u64) -> u32 {
+    let w = word_at(l.wide, words)
+    l.data[i * (w + 1) + w]
 }
 
-priv fn lower_bound_i64(keys: [i64], target: i64) -> u64 {
+/// How many entries have their first `p` words below `key` (with `equal`: below or equal).
+priv fn BTreeLeaf.count(l: BTreeLeaf, words: u64, key: [i64; 4], p: u64, equal: bool) -> u64 {
     let lo: u64 = 0
-    let hi: u64 = keys.len()
+    let hi = l.len.to_u64()
+    if p == 0 { return if equal { hi } else { 0 } }
+    let size = word_at(l.wide, words) + 1
     while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if keys[mid] < target { lo = mid + 1 } else { hi = mid }
+        let mid = (lo + hi) / 2
+        let at = mid * size
+        let less = equal
+        for j in 0..p {
+            let x = l.word(at, j)
+            if x != key[j] { less = x < key[j]; break }
+            at += if ((l.wide >> j.to_u32()) & 1) == 0 { 1 } else { 2 }
+        }
+        if less { lo = mid + 1 } else { hi = mid }
     }
     lo
 }
 
-priv fn upper_bound_i64(keys: [i64], target: i64) -> u64 {
+/// The same for the separators of an inner node.
+priv fn BTreeNode.count(n: BTreeNode, words: u64, key: [i64; 4], p: u64, equal: bool) -> u64 {
     let lo: u64 = 0
-    let hi: u64 = keys.len()
+    let hi = n.children.len() - 1
+    if p == 0 { return if equal { hi } else { 0 } }
     while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if keys[mid] <= target { lo = mid + 1 } else { hi = mid }
+        let mid = (lo + hi) / 2
+        let less = equal
+        for j in 0..p {
+            let x = n.keys[mid * words + j]
+            if x != key[j] { less = x < key[j]; break }
+        }
+        if less { lo = mid + 1 } else { hi = mid }
     }
     lo
 }
 
-/// Leftmost leaf that can hold `key`: duplicates may sit left of a separator equal to the key.
-priv fn BPlusTree.find_leaf_first(bt: BPlusTree, key: i64) -> u64 {
-    let node = bt.root
+/// Distance between two words; a <= b.
+@overflow(wrap)
+@inline
+priv fn word_gap(a: i64, b: i64) -> u64 { b.to_u64() - a.to_u64() }
+
+@inline
+priv fn push_entry(mut l: BTreeLeaf, words: u64, key: [i64; 4], row: u32) {
+    for j in 0..words {
+        if ((l.wide >> j.to_u32()) & 1) == 0 { l.data.push(word_gap(l.base[j], key[j]).to_u32()) }
+        else { l.data.push(key[j].to_u64().to_u32()); l.data.push((key[j].to_u64() >> 32).to_u32()) }
+    }
+    l.data.push(row)
+    l.len += 1
+}
+
+/// A leaf of the entries `from`..`to` of `entry`.
+priv fn pack_leaf(words: u64, from: u64, to: u64, entry: |u64| -> ([i64; 4], u32) from {}) -> BTreeLeaf {
+    let l = BTreeLeaf { data: [], base: [0; 4] }
+    let top: [i64; 4] = [0; 4]
+    for i in from..to {
+        let (k, _) = entry(i)
+        for j in 0..words {
+            if i == from || k[j] < l.base[j] { l.base[j] = k[j] }
+            if i == from || k[j] > top[j] { top[j] = k[j] }
+        }
+    }
+    for j in 0..words {
+        let gap = word_gap(l.base[j], top[j])
+        if gap > 0xFFFF_FFFF { l.wide = l.wide | (1u32 << j.to_u32()); continue }
+        // Room on both sides, so that later keys rarely need a new base.
+        let room = ((0xFFFF_FFFF - gap) / 2).to_i64()
+        l.base[j] = if l.base[j] < std.i64.MIN + room { std.i64.MIN } else { l.base[j] - room }
+    }
+    l.data = Vec.with_capacity((to - from) * (word_at(l.wide, words) + 1))
+    for i in from..to { let (k, r) = entry(i); push_entry(mut l, words, k, r) }
+    l
+}
+
+/// Build a tree from `n` entries in key order. Leaves come out full.
+pub fn BPlusTree.build(words: u64, n: u64, entry: |u64| -> ([i64; 4], u32) from {}) -> BPlusTree {
+    let bt = BPlusTree.new(words)
+    if n == 0 { return bt }
+    bt.len = n
+    bt.leaves = Vec.with_capacity(n / LEAF_CAP + 1)
+    // First entry below each node of the level that was built last.
+    let firsts: Vec<u64> = []
+    let at: u64 = 0
+    while at < n {
+        let end = std.num.min(at + LEAF_CAP, n)
+        let k = bt.leaves.len()
+        let l = pack_leaf(words, at, end, entry)
+        if k > 0 { l.prev = (k - 1).to_u32(); bt.leaves[k - 1].next = k.to_u32() }
+        bt.leaves.push(move l)
+        firsts.push(at)
+        at = end
+    }
+    let base: u64 = 0
+    let leaf_parent = true
+    while firsts.len() > 1 {
+        let ups: Vec<u64> = []
+        let made = bt.nodes.len()
+        let i: u64 = 0
+        while i < firsts.len() {
+            let end = std.num.min(i + NODE_CAP, firsts.len())
+            let node = BTreeNode { keys: [], children: [], leaf_parent }
+            for c in i..end {
+                node.children.push((base + c).to_u32())
+                if c > i { let (k, _) = entry(firsts[c]); for j in 0..words { node.keys.push(k[j]) } }
+            }
+            bt.nodes.push(move node)
+            ups.push(firsts[i])
+            i = end
+        }
+        firsts = ups
+        base = made
+        leaf_parent = false
+        bt.root_is_leaf = false
+    }
+    if !bt.root_is_leaf { bt.root = (bt.nodes.len() - 1).to_u32() }
+    bt
+}
+
+/// The leaf where entries with the first `p` words of `key` begin, or with `last` end.
+priv fn BPlusTree.leaf_of(bt: BPlusTree, key: [i64; 4], p: u64, last: bool) -> u64 {
+    let node = bt.root.to_u64()
     let is_leaf = bt.root_is_leaf
     while !is_leaf {
-        let in_node = bt.internals[node]
-        let pos = lower_bound_i64(in_node.keys.view_of(), key)
-        node = in_node.children[pos]
-        is_leaf = in_node.is_leaf_parent
+        is_leaf = bt.nodes[node].leaf_parent
+        node = bt.nodes[node].children[bt.nodes[node].count(bt.words, key, p, last)].to_u64()
     }
     node
 }
 
-/// Insert (key, row_id) into the B+Tree.
-pub fn BPlusTree.insert(mut bt: BPlusTree, key: i64, row_id: u64) {
-    let path_nodes: Vec<u64> = []
-    let path_pos: Vec<u64> = []
-    let node = bt.root
+pub fn BPlusTree.insert(mut bt: BPlusTree, key: [i64; 4], row: u32) {
+    let w = bt.words
+    let path: Vec<(u64, u64)> = []
+    let node = bt.root.to_u64()
     let is_leaf = bt.root_is_leaf
     while !is_leaf {
-        path_nodes.push(node)
-        let pos = upper_bound_i64(bt.internals[node].keys.view_of(), key)
-        path_pos.push(pos)
-        is_leaf = bt.internals[node].is_leaf_parent
-        node = bt.internals[node].children[pos]
+        let pos = bt.nodes[node].count(w, key, w, true)
+        path.push((node, pos))
+        is_leaf = bt.nodes[node].leaf_parent
+        node = bt.nodes[node].children[pos].to_u64()
     }
-    let leaf_idx = node
-    let ins_pos = lower_bound_i64(bt.leaves[leaf_idx].keys.view_of(), key)
-    let _ = try bt.leaves[leaf_idx].keys.insert(ins_pos, key)
-    let _ = try bt.leaves[leaf_idx].vals.insert(ins_pos, row_id)
+    let li = node
+    let n = bt.leaves[li].len.to_u64()
+    let pos = bt.leaves[li].count(w, key, w, true)
     bt.len += 1
-
-    if bt.leaves[leaf_idx].keys.len() <= BTREE_LEAF_CAP { return }
-
-    // Split leaf. A new largest key only takes itself along: ascending keys leave full leaves behind
+    let fits = n < LEAF_CAP && n > 0
+    if fits {
+        for j in 0..w {
+            if ((bt.leaves[li].wide >> j.to_u32()) & 1) != 0 { continue }
+            if key[j] < bt.leaves[li].base[j] || word_gap(bt.leaves[li].base[j], key[j]) > 0xFFFF_FFFF { fits = false }
+        }
+    }
+    if fits {
+        // Append, then move the entries behind the new one out of the way.
+        push_entry(mut bt.leaves[li], w, key, row)
+        if pos < n {
+            let size = word_at(bt.leaves[li].wide, w) + 1
+            let new: [u32; 9] = [0; 9]
+            for k in 0..size { new[k] = bt.leaves[li].data[n * size + k] }
+            bt.leaves[li].data.copy_within((pos + 1) * size, pos * size, (n - pos) * size)
+            for k in 0..size { bt.leaves[li].data[pos * size + k] = new[k] }
+        }
+        return
+    }
+    let all: Vec<([i64; 4], u32)> = Vec.with_capacity(n + 1)
+    for i in 0..n { all.push((bt.leaves[li].key(w, i), bt.leaves[li].row(w, i))) }
+    let _ = try all.insert(pos, (key, row))
+    let next = bt.leaves[li].next
+    let prev = bt.leaves[li].prev
+    // A new largest key only takes itself along: ascending keys leave full leaves behind
     // (lean/Efficiency.lean, section 4).
-    let ascending = bt.leaves[leaf_idx].next == std.u64.MAX && ins_pos == BTREE_LEAF_CAP
-    let mid = if ascending { BTREE_LEAF_CAP } else { bt.leaves[leaf_idx].keys.len() / 2 }
-    let right_keys: Vec<i64> = Vec.with_capacity(BTREE_LEAF_CAP + 1)
-    let right_vals: Vec<u64> = Vec.with_capacity(BTREE_LEAF_CAP + 1)
-    let total = bt.leaves[leaf_idx].keys.len()
-    for i in mid..total {
-        right_keys.push(bt.leaves[leaf_idx].keys[i])
-        right_vals.push(bt.leaves[leaf_idx].vals[i])
+    let ascending = next == NO_LEAF && pos == n
+    let mid = if n < LEAF_CAP { n + 1 } else if ascending { n } else { (n + 1) / 2 }
+    let left = pack_leaf(w, 0, mid) { i => all[i] }
+    left.prev = prev
+    left.next = next
+    if n < LEAF_CAP { bt.leaves[li] = left; return }
+
+    let right = pack_leaf(w, mid, n + 1) { i => all[i] }
+    let child = bt.leaves.len().to_u32()
+    right.prev = li.to_u32()
+    right.next = next
+    left.next = child
+    bt.leaves[li] = left
+    bt.leaves.push(move right)
+    if next != NO_LEAF { bt.leaves[next.to_u64()].prev = child }
+
+    let sep = all[mid].0
+    let leaf_parent = true
+    while path.len() > 0 {
+        let (parent, at) = path.pop() ?? (0, 0)
+        for j in 0..w { let _ = try bt.nodes[parent].keys.insert(at * w + j, sep[j]) }
+        let _ = try bt.nodes[parent].children.insert(at + 1, child)
+        let total = bt.nodes[parent].children.len()
+        if total <= NODE_CAP { return }
+        let cut = if ascending { total - 1 } else { total / 2 }
+        let up = BTreeNode { keys: [], children: [], leaf_parent: bt.nodes[parent].leaf_parent }
+        for i in cut..total { up.children.push(bt.nodes[parent].children[i]) }
+        for i in cut * w..(total - 1) * w { up.keys.push(bt.nodes[parent].keys[i]) }
+        for j in 0..w { sep[j] = bt.nodes[parent].keys[(cut - 1) * w + j] }
+        bt.nodes[parent].children.truncate(cut)
+        bt.nodes[parent].keys.truncate((cut - 1) * w)
+        child = bt.nodes.len().to_u32()
+        bt.nodes.push(move up)
+        leaf_parent = false
     }
-    bt.leaves[leaf_idx].keys.truncate(mid)
-    bt.leaves[leaf_idx].vals.truncate(mid)
-    let sep_key = right_keys[0]
-    let old_next = bt.leaves[leaf_idx].next
-    let new_leaf_idx = bt.leaves.len()
-    bt.leaves[leaf_idx].next = new_leaf_idx
-    bt.leaves.push(BTreeLeaf { keys: right_keys, vals: right_vals, next: old_next })
-
-    let child_idx = new_leaf_idx
-    let child_is_leaf = true
-    let promote_key = sep_key
-
-    while path_nodes.len() > 0 {
-        let parent_idx = path_nodes.pop() ?? 0
-        let pos = path_pos.pop() ?? 0
-        let _ = try bt.internals[parent_idx].keys.insert(pos, promote_key)
-        let _ = try bt.internals[parent_idx].children.insert(pos + 1, child_idx)
-        if bt.internals[parent_idx].keys.len() <= BTREE_INT_CAP { return }
-
-        // Split internal node
-        let p_total = bt.internals[parent_idx].keys.len()
-        let p_mid = if ascending { p_total - 2 } else { p_total / 2 }
-        let up_key = bt.internals[parent_idx].keys[p_mid]
-        let r_keys: Vec<i64> = Vec.with_capacity(BTREE_INT_CAP + 1)
-        let r_ch: Vec<u64> = Vec.with_capacity(BTREE_INT_CAP + 2)
-        for i in (p_mid + 1)..p_total {
-            r_keys.push(bt.internals[parent_idx].keys[i])
-        }
-        for i in (p_mid + 1)..(p_total + 1) {
-            r_ch.push(bt.internals[parent_idx].children[i])
-        }
-        bt.internals[parent_idx].keys.truncate(p_mid)
-        bt.internals[parent_idx].children.truncate(p_mid + 1)
-        let lp = bt.internals[parent_idx].is_leaf_parent
-        let new_int_idx = bt.internals.len()
-        bt.internals.push(BTreeInternal { keys: r_keys, children: r_ch, is_leaf_parent: lp })
-        promote_key = up_key
-        child_idx = new_int_idx
-        child_is_leaf = false
-    }
-
-    let new_root_idx = bt.internals.len()
-    let left_child = bt.root
-    bt.internals.push(BTreeInternal {
-        keys: [promote_key],
-        children: [left_child, child_idx],
-        is_leaf_parent: child_is_leaf,
-    })
-    bt.root = new_root_idx
+    let keys: Vec<i64> = []
+    for j in 0..w { keys.push(sep[j]) }
+    bt.nodes.push(BTreeNode { keys, children: [bt.root, child], leaf_parent })
+    bt.root = (bt.nodes.len() - 1).to_u32()
     bt.root_is_leaf = false
 }
 
-/// Scan a key range with explicit inclusive/exclusive endpoints.
-pub fn BPlusTree.range_scan_ex(
-    bt: BPlusTree,
-    lo: i64,
-    has_lo: bool,
-    lo_incl: bool,
-    hi: i64,
-    has_hi: bool,
-    hi_incl: bool,
-    max: u64,
-    mut out: Vec<u64>,
-) {
-    let leaf_idx = if has_lo { bt.find_leaf_first(lo) } else { bt.first_leaf }
-    let pos: u64 = if has_lo {
-        if lo_incl { lower_bound_i64(bt.leaves[leaf_idx].keys.view_of(), lo) }
-        else { upper_bound_i64(bt.leaves[leaf_idx].keys.view_of(), lo) }
-    } else { 0 }
-    while leaf_idx != std.u64.MAX {
-        let keys = bt.leaves[leaf_idx].keys.view_of()
-        let vals = bt.leaves[leaf_idx].vals.view_of()
-        while pos < keys.len() {
-            let k = keys[pos]
-            if out.len() >= max || (has_hi && (k > hi || (!hi_incl && k == hi))) { return }
-            out.push(vals[pos])
-            pos += 1
+/// Number of entries between two bounds as in `scan`, or more than `max`. Looks at leaves, not entries.
+pub fn BPlusTree.count(bt: BPlusTree, lo: [i64; 4], nlo: u64, hi: [i64; 4], nhi: u64, max: u64) -> u64 {
+    let w = bt.words
+    let li = bt.leaf_of(lo, nlo, false)
+    let n: u64 = 0
+    loop {
+        let len = bt.leaves[li].len.to_u64()
+        let from = bt.leaves[li].count(w, lo, nlo, false)
+        let to = bt.leaves[li].count(w, hi, nhi, true)
+        if to > from { n += to - from }
+        let next = bt.leaves[li].next
+        if to < len || n > max || next == NO_LEAF { return n }
+        li = next.to_u64()
+    }
+}
+
+/// Row ids whose key lies between `lo` (its first `nlo` words) and `hi` (first `nhi` words), bounds
+/// included, in key order or backwards. Stops as soon as `out` holds `max` and then returns the last key.
+pub fn BPlusTree.scan(bt: BPlusTree, lo: [i64; 4], nlo: u64, hi: [i64; 4], nhi: u64, desc: bool, max: u64, mut out: Vec<u64>) -> Option<[i64; 4]> {
+    let w = bt.words
+    let li = if desc { bt.leaf_of(hi, nhi, true) } else { bt.leaf_of(lo, nlo, false) }
+    loop {
+        let l = bt.leaves[li]
+        let n = l.len.to_u64()
+        let from = l.count(w, lo, nlo, false)
+        let to = l.count(w, hi, nhi, true)
+        for i in from..to {
+            let at = if desc { to - 1 - (i - from) } else { i }
+            out.push(long_row(l.row(w, at)))
+            if out.len() >= max { return .Some(l.key(w, at)) }
         }
-        leaf_idx = bt.leaves[leaf_idx].next
-        pos = 0
+        if if desc { from > 0 } else { to < n } { return .None }
+        let next = if desc { l.prev } else { l.next }
+        if next == NO_LEAF { return .None }
+        li = next.to_u64()
     }
 }
 
 test "btree: duplicate-heavy inserts and range scans match a reference list" {
-    let bt = BPlusTree.new()
+    let bt = BPlusTree.new(1)
     let model: Vec<(i64, u64)> = []
     let seed: u64 = 7
     for step in 0..6000 {
         seed = hash_u64(seed + step)
         let key = (seed % 40).to_i64() - 20
-        bt.insert(key, step)
+        bt.insert([key, 0, 0, 0], step.to_u32())
         model.push((key, step))
     }
     for step in 0..42 {
         let lo = step.to_i64() - 21
         for width in [0i64, 1, 7] {
+            for desc in [false, true] {
+                let out: Vec<u64> = []
+                assert(bt.scan([lo, 0, 0, 0], 1, [lo + width, 0, 0, 0], 1, desc, std.u64.MAX, mut out) is .None)
+                let want: Vec<u64> = []
+                for (k, v) in model { if k >= lo && k <= lo + width { want.push(v) } }
+                assert(bt.count([lo, 0, 0, 0], 1, [lo + width, 0, 0, 0], 1, std.u64.MAX) == want.len())
+                out.sort()
+                want.sort()
+                assert(out == want)
+            }
+        }
+    }
+}
+
+priv fn test_key(i: u64) -> ([i64; 4], u32) {
+    let h = hash_u64(i)
+    let a: i64 = match h % 5 { 0 => std.i64.MAX, 1 => std.i64.MIN, 2 => (h >> 8).to_i64(), _ => (h % 9).to_i64() }
+    ([a, ((h >> 20) % 3).to_i64() - 1, (h >> 11).to_i64(), 0], i.to_u32())
+}
+
+priv fn cmp_words(a: [i64; 4], b: [i64; 4]) -> Ordering {
+    for j in 0..4 { if a[j] != b[j] { return a[j].cmp(b[j]) } }
+    .Equal
+}
+
+test "btree: keys of several words with far apart and extreme values keep their order" {
+    let all: Vec<([i64; 4], u32)> = []
+    for i in 0..5000 { all.push(test_key(i)) }
+    let grown = BPlusTree.new(3)
+    for (k, r) in all { grown.insert(k, r) }
+    all.sort_by { a, b => cmp_words(a.0, b.0) }
+    let built = BPlusTree.build(3, all.len()) { i => all[i] }
+    // Later inserts have to find their place in a built tree as well.
+    for i in 5000..7000 { let (k, r) = test_key(i); grown.insert(k, r); built.insert(k, r); all.push((k, r)) }
+    all.sort_by { a, b => cmp_words(a.0, b.0) }
+    for bt in [grown, built] {
+        for desc in [false, true] {
             let out: Vec<u64> = []
-            bt.range_scan_ex(lo, true, true, lo + width, true, true, std.u64.MAX, mut out)
-            let want: Vec<u64> = []
-            for (k, v) in model { if k >= lo && k <= lo + width { want.push(v) } }
-            out.sort()
-            want.sort()
-            assert(out == want)
+            let _ = bt.scan([0; 4], 0, [0; 4], 0, desc, std.u64.MAX, mut out)
+            assert(out.len() == all.len())
+            for i in 0..out.len() { assert(out[i] == all[if desc { out.len() - 1 - i } else { i }].1.to_u64()) }
+            // Bounds on one and two words, and a stop in between.
+            for x in [std.i64.MIN, 0, 4, std.i64.MAX] {
+                let some: Vec<u64> = []
+                assert(bt.scan([x, 0, 0, 0], 2, [x, 0, 0, 0], 1, desc, std.u64.MAX, mut some) is .None)
+                let want: Vec<u64> = []
+                for (k, r) in all { if k[0] == x && k[1] >= 0 { want.push(r.to_u64()) } }
+                if desc { want.reverse() }
+                assert(some == want)
+                some.clear()
+                let last = bt.scan([x, 0, 0, 0], 2, [x, 0, 0, 0], 1, desc, 10, mut some)
+                assert(some.len() == 10 && last is .Some(k) && k[0] == x)
+            }
         }
     }
 }

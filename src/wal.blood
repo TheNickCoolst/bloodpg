@@ -154,11 +154,33 @@ pub struct WalCore {
 
 priv fn wal_failed() -> std.sys.IoError { std.sys.IoError { kind: .Other { code: 5 }, path: "wal.bpg" } }
 
-/// Thread-safe handle to the WAL group-commit coordinator.
-/// Each thread holds its own append handle OR opens the WAL file descriptor per flush / via WalIo.
-/// Wait: we hold the live `std.os.Fd` inside a dedicated `linear` mutex cell so zero reopen overhead!
+/// Smallest and largest step in which the file is filled with zeros ahead of the records, and the size of
+/// a batch that is not worth it (lean/Efficiency.lean, section 11).
+const WAL_ROOM_MIN: u64 = 65_536
+const WAL_ROOM_MAX: u64 = 1_048_576
+const WAL_BIG_BATCH: u64 = 262_144
+
+/// The open WAL file. Behind the records it holds zeros: overwriting them does not change the size of the
+/// file, which saves the file system two of three disk accesses per commit. Recovery cuts them off.
 pub struct WalFdCell {
     pub fd: Option<std.os.Fd>
+    /// Where the next record goes, and the size of the file.
+    pub end: u64 = 0
+    pub size: u64 = 0
+}
+
+priv fn WalFdCell.write(mut c: WalFdCell, mut buf: std.bytes.Bytes, do_sync: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(fd) = c.fd else { fail wal_failed() }
+    let n = buf.len()
+    if n == 0 { return }
+    if do_sync && c.end + n > c.size && n < WAL_BIG_BATCH {
+        // As much room again as there are records already, so that little is written twice.
+        let room = std.num.clamp(c.end, WAL_ROOM_MIN, WAL_ROOM_MAX)
+        buf.push_bytes(Vec.filled(room, 0u8).view_of())
+    }
+    let _ = std.sys.Fs.write_at(fd, c.end, buf.view_of())?
+    if c.end + buf.len() > c.size { c.size = c.end + buf.len() }
+    c.end += n
 }
 
 pub linear struct WalWriter {
@@ -181,7 +203,9 @@ pub fn WalWriter.share(w: WalWriter) -> WalWriter {
 pub fn WalWriter.open(path: str, initial_lsn: u64, sync_on: bool, size: u64) -> WalWriter needs { std.sys.Fs } fails { std.sys.IoError } {
     // Creating the file this way also makes its directory entry durable.
     if !std.sys.Fs.exists(path)? { std.sys.Fs.write_durable(path, b"", .Ordered)? }
-    let fd = std.sys.Fs.open(path, .Append)?
+    // Recovery has cut off everything behind the last valid record.
+    let end = std.sys.Fs.stat(path)?.len
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
     let core = WalCore {
         path: path.clone(),
         next_lsn: initial_lsn,
@@ -202,7 +226,7 @@ pub fn WalWriter.open(path: str, initial_lsn: u64, sync_on: bool, size: u64) -> 
     }
     WalWriter {
         core: Shared.new_mutex(move core),
-        io_lock: Shared.new_mutex(WalFdCell { fd: .Some(move fd) }),
+        io_lock: Shared.new_mutex(WalFdCell { fd: .Some(move fd), end, size: end }),
         durable_lsn: Shared.new_atomic(initial_lsn),
         written_lsn: Shared.new_atomic(initial_lsn),
     }
@@ -249,9 +273,9 @@ pub fn WalWriter.release(move w: WalWriter) needs { std.sys.Fs } {
         Shared.release_with(move c.gather_flag) { move f => std.sync.WaitFlag.close(move f) }
     }
     Shared.release_mutex_with(move io_lock) { move cell =>
-        let WalFdCell { fd } = cell
+        let WalFdCell { fd, end, size: _ } = cell
         match move fd {
-            .Some(raw_fd) => std.sys.Fs.close_quiet(move raw_fd)
+            .Some(raw_fd) => { let _ = try std.sys.Fs.truncate(raw_fd, end); std.sys.Fs.close_quiet(move raw_fd) }
             .None => ()
         }
     }
@@ -454,10 +478,8 @@ priv fn WalWriter.flush_as_leader(
     let started = std.perf.now_ns()
     let io_res: Result<(), std.sys.IoError> = try {
         Shared.with_mutex(w.io_lock) { mut cell =>
-            if cell.fd is .Some(fd) {
-                if written_bytes > 0 { std.sys.Fs.write_all(fd, buf.view_of())? }
-                if do_sync { std.sys.Fs.sync(fd, sync_mode)? }
-            } else { fail wal_failed() }
+            cell.write(mut buf, do_sync)?
+            if do_sync && cell.fd is .Some(fd) { std.sys.Fs.sync(fd, sync_mode)? }
         }
     }
     let wait_slot: Shared<std.sync.WaitFlag> = Shared.new(std.sync.WaitFlag.new())
@@ -589,11 +611,15 @@ pub fn WalWriter.rotate(w: WalWriter) -> u64 needs { std.sys.Fs } fails { std.sy
     Shared.with_mutex(w.core) { c => path = c.path.clone(); lsn = c.next_lsn }
     if std.sys.Fs.exists(old_wal_path(path))? { return lsn }
     Shared.with_mutex(w.io_lock) { mut cell =>
+        // A finished part has to be valid to its end: the zeros must be gone before it gets its name.
+        if cell.fd is .Some(fd) { std.sys.Fs.truncate(fd, cell.end)?; std.sys.Fs.sync(fd, .Ordered)?; cell.size = cell.end }
         std.sys.Fs.rename(path, old_wal_path(path))?
         match move std.mem.replace(mut cell.fd, .None) { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () }
         // Without its directory entry on disk, commits in the new file could be lost.
         std.sys.Fs.write_durable(path, b"", .Ordered)?
-        match move std.mem.replace(mut cell.fd, .Some(std.sys.Fs.open(path, .Append)?)) { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () }
+        match move std.mem.replace(mut cell.fd, .Some(std.sys.Fs.open(path, .ReadWrite)?)) { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => () }
+        cell.end = 0
+        cell.size = 0
     }
     Shared.with_mutex(w.core) { mut c => c.since_ckpt = 0 }
     lsn

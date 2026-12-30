@@ -1615,7 +1615,7 @@ priv fn select_in_scope(
             if slots_only { scan_limit = want; sorted = want != std.u64.MAX && order.len() > 0 }
         }
         if want == 0 && scan_limit == 0 { rows = [] } else {
-            let c = scan_source(db, srcs[0], pool, need, width, scan_order, scan_limit, if is_agg { .Some(agg.clone()) } else { .None }, project, my_tx, snap_ts)?
+            let c = scan_source(db, srcs[0], pool, need, width, scan_order, scan_limit, off_n, if is_agg { .Some(agg.clone()) } else { .None }, project, my_tx, snap_ts)?
             projected = project.len() > 0
             rows = if is_agg { c.groups.finish(agg, width)? } else { c.rows }
         }
@@ -1675,7 +1675,7 @@ priv fn select_in_scope(
                 }
                 keys.push(SortKey { slot, desc: o.desc, nulls_first: o.nulls_first })
             }
-            rows = top_rows(move rows, keys, want)
+            rows = top_rows(move rows, keys, want, db.tx_mgr.active_snapshots())
         }
         let end = if want < rows.len() { want } else { rows.len() }
         // `SELECT a, b` in table order hands the rows over as they are.
@@ -1732,7 +1732,7 @@ priv fn select_in_scope(
         if on_keys.len() > 0 {
             if keys.len() > 0 { out.sort_by { a, b => cmp_rows(a.view_of(), b.view_of(), keys) } }
             out = distinct_rows(move out, on_at, on_at + on_keys.len())
-        } else if keys.len() > 0 { out = top_rows(move out, keys, want) }
+        } else if keys.len() > 0 { out = top_rows(move out, keys, want, db.tx_mgr.active_snapshots()) }
         if want < out.len() { out.truncate(want) }
         if off_n > 0 { out.drop_front(if off_n < out.len() { off_n } else { out.len() }) }
         if extra.len() > 0 { for i in 0..out.len() { out[i].truncate(ncols) } }
@@ -1775,25 +1775,6 @@ priv fn distinct_rows(move rows: Vec<Vec<Value>>, from: u64, to: u64) -> Vec<Vec
         if seen.insert(row_hash_key(rows[i].view_of()[from..to])) { out.push(std.mem.replace(mut rows[i], [])) }
     }
     out
-}
-
-/// The first `n` rows in the given order.
-priv fn top_rows(move rows: Vec<Vec<Value>>, keys: Vec<SortKey>, n: u64) -> Vec<Vec<Value>> {
-    if n > rows.len() / 4 {
-        rows.sort_by { a, b => cmp_rows(a.view_of(), b.view_of(), keys) }
-        if rows.len() > n { rows.truncate(n) }
-        return rows
-    }
-    let p = ScanPlan { order: keys.clone(), limit: n }
-    let c = Collected.new()
-    if n == 0 { return [] }
-    for i in 0..rows.len() {
-        if c.cut && !(cmp_rows(rows[i].view_of(), c.rows[n - 1].view_of(), keys) is .Less) { continue }
-        c.rows.push(std.mem.replace(mut rows[i], []))
-        if c.rows.len() >= n * 2 + 256 { Collected.trim(mut c, p) }
-    }
-    Collected.trim(mut c, p)
-    c.rows
 }
 
 // ---- parameter types, for clients that ask before they bind ----
@@ -2260,10 +2241,11 @@ priv fn load_table_ref(
     }
 }
 
-priv fn scan_source(db: Database, s: Source, conj: Vec<Expr>, need: Vec<bool>, width: u64, order: Vec<SortKey>, limit: u64, agg: Option<AggPlan>, project: Vec<Expr>, my_tx: u64, snap: u64) -> Collected needs { std.tasks.Tasks } fails { PgError } {
+priv fn scan_source(db: Database, s: Source, conj: Vec<Expr>, need: Vec<bool>, width: u64, order: Vec<SortKey>, limit: u64, skip: u64, agg: Option<AggPlan>, project: Vec<Expr>, my_tx: u64, snap: u64) -> Collected needs { std.tasks.Tasks } fails { PgError } {
     let .Some(t) = db.get_table_by_id(s.schema.id) else { fail pg_err_owned("42P01", "relation \"${s.table}\" does not exist") }
     let p = ScanPlan.new(s.schema, s.cols, s.base, width, conj, need, order, limit)
     p.agg = agg.clone()
+    p.skip = skip
     p.project = project.clone()
     p.active = db.tx_mgr.active_snapshots()
     let r = try run_scan(t, s.schema, p, conj, my_tx, snap)
@@ -2274,7 +2256,7 @@ priv fn scan_source(db: Database, s: Source, conj: Vec<Expr>, need: Vec<bool>, w
 /// Rows of one FROM item that pass its own filter, in full width.
 priv fn load_source(db: Database, mut s: Source, need: Vec<bool>, width: u64, my_tx: u64, snap: u64) -> Vec<Vec<Value>> needs { std.tasks.Tasks } fails { PgError } {
     if s.table.len() > 0 {
-        let c = scan_source(db, s, s.filter, need, width, [], std.u64.MAX, .None, [], my_tx, snap)?
+        let c = scan_source(db, s, s.filter, need, width, [], std.u64.MAX, 0, .None, [], my_tx, snap)?
         return c.rows
     }
     let rows = std.mem.replace(mut s.rows, [])
@@ -2335,7 +2317,7 @@ priv fn join_step(db: Database, mut srcs: Vec<Source>, at: u64, move rows0: Vec<
     }
     for (l, r) in pairs { if !(l is .Slot(_)) || !(r is .Slot(_)) { slots_only = false } }
     // Few rows on this side: only look for their partners on the other side.
-    if (inner || kind is .Left) && srcs[at].table.len() > 0 && (narrow || rows.len() <= 1000) && rows.len() * 4 < srcs[at].total {
+    if (inner || kind is .Left) && srcs[at].table.len() > 0 && (narrow || rows.len() <= 1000) && rows.len() < srcs[at].total / 16 + 32 {
         for (l, r) in pairs {
             let .Slot(rs) = r else { continue }
             let .Slot(ls) = l else { continue }
@@ -2439,13 +2421,44 @@ priv fn join_sources(db: Database, mut srcs: Vec<Source>, joins: Vec<JoinClause>
     done = later.len() == 0 && srcs.len() > 1
     pool = later
     if empty { return Collected.new() }
-    let through = ScanPlan { width, active: last.active }
+    // ORDER BY columns of one table with LIMIT: its best rows usually find enough partners.
+    if done && last.agg is .None && last.order.len() > 0 && last.limit < 10_000 && !nullable_left {
+        let d: u64 = 0
+        for k in 0..srcs.len() { if last.order[0].slot >= srcs[k].base && last.order[0].slot < srcs[k].base + srcs[k].len { d = k } }
+        let own = srcs[d].table.len() > 0 && (d == 0 || !outer)
+        for o in last.order { if o.slot < srcs[d].base || o.slot >= srcs[d].base + srcs[d].len { own = false } }
+        // Another table with only a few rows left is the better start.
+        for k in 0..srcs.len() { if own && k != d && srcs[k].filter.len() > 0 && source_estimate(db, srcs[k]) < last.limit * 4 + 64 { own = false } }
+        let most = last.limit + last.limit / 2 + 8
+        while own && most <= srcs[d].total / 16 {
+            let few = srcs.clone()
+            let first = scan_source(db, few[d], few[d].filter, need, width, last.order, most, 0, .None, [], my_tx, snap)?
+            let all = first.rows.len() < most
+            let c = join_from(db, mut few, joins, ons, outer, solid, multi, d, move first.rows, true, need, width, last, my_tx, snap)?
+            // Partners of rows further back come later in the result.
+            if all || c.rows.len() >= last.limit { return c }
+            most *= 8
+        }
+    }
+    let start: u64 = 0
+    if !outer {
+        // Inner joins may run in any order: start with the smallest input and follow the equalities.
+        let least = std.u64.MAX
+        for k in 0..srcs.len() { let e = source_estimate(db, srcs[k]); if e < least { least = e; start = k } }
+    }
+    let rows = load_source(db, mut srcs[start], need, width, my_tx, snap)?
+    let narrow = srcs[start].filter.len() > 0
+    join_from(db, mut srcs, joins, ons, outer, solid, multi, start, move rows, narrow, need, width, if done { last } else { ScanPlan { width, active: last.active } }, my_tx, snap)?
+}
 
+/// Join all other FROM items to the rows of item `start`; the last step passes its rows to `last`.
+priv fn join_from(db: Database, mut srcs: Vec<Source>, joins: Vec<JoinClause>, ons: Vec<Vec<Expr>>, outer: bool, solid: u64, multi: Vec<Expr>, start: u64, move rows0: Vec<Vec<Value>>, narrow0: bool, need: Vec<bool>, width: u64, last: ScanPlan, my_tx: u64, snap: u64) -> Collected needs { std.tasks.Tasks } fails { PgError } {
+    let through = ScanPlan { width, active: last.active }
+    let c = Collected.new()
+    c.rows = rows0
+    let joined = 1u64 << start
+    let narrow = narrow0
     if outer {
-        let rows = load_source(db, mut srcs[0], need, width, my_tx, snap)?
-        let joined: u64 = 1
-        let narrow = srcs[0].filter.len() > 0
-        let c = Collected.new()
         for j in 0..joins.len() {
             let at = j + 1
             let me = 1u64 << at
@@ -2455,23 +2468,15 @@ priv fn join_sources(db: Database, mut srcs: Vec<Source>, joins: Vec<JoinClause>
                 if sources_of(x, srcs) == me && !(kind is .Right || kind is .Full) { srcs[at].filter.push(x.clone()) } else { step.push(x.clone()) }
             }
             if (solid & me) != 0 { for x in multi { let m = sources_of(x, srcs); if (m & me) != 0 && (m & ~(joined | me)) == 0 { step.push(x.clone()) } } }
-            c = join_step(db, mut srcs, at, move rows, joined, step, kind, narrow, need, width, if done && j + 1 == joins.len() { last } else { through }, my_tx, snap)?
-            rows = std.mem.replace(mut c.rows, [])
+            let rows = std.mem.replace(mut c.rows, [])
+            c = join_step(db, mut srcs, at, move rows, joined, step, kind, narrow, need, width, if j + 1 == joins.len() { last } else { through }, my_tx, snap)?
             if (solid & me) != 0 && srcs[at].filter.len() > 0 { narrow = true }
             joined = joined | me
         }
-        c.rows = rows
         return c
     }
-    // Inner joins may run in any order: start with the smallest input and follow the equalities.
     let est: Vec<u64> = []
     for s in srcs { est.push(source_estimate(db, s)) }
-    let start: u64 = 0
-    for k in 1..srcs.len() { if est[k] < est[start] { start = k } }
-    let c = Collected.new()
-    c.rows = load_source(db, mut srcs[start], need, width, my_tx, snap)?
-    let joined = 1u64 << start
-    let narrow = srcs[start].filter.len() > 0
     for n in 1..srcs.len() {
         if c.rows.len() == 0 { return Collected.new() }
         let pick: Option<u64> = .None
@@ -2490,7 +2495,7 @@ priv fn join_sources(db: Database, mut srcs: Vec<Source>, joins: Vec<JoinClause>
         for x in multi { let m = sources_of(x, srcs); if (m & me) != 0 && (m & ~(joined | me)) == 0 { step.push(x.clone()) } }
         if srcs[at].filter.len() > 0 { narrow = true }
         let rows = std.mem.replace(mut c.rows, [])
-        c = join_step(db, mut srcs, at, move rows, joined, step, .Inner, narrow, need, width, if done && n + 1 == srcs.len() { last } else { through }, my_tx, snap)?
+        c = join_step(db, mut srcs, at, move rows, joined, step, .Inner, narrow, need, width, if n + 1 == srcs.len() { last } else { through }, my_tx, snap)?
         joined = joined | me
     }
     c
@@ -2526,9 +2531,16 @@ priv fn try_exec_fast_group_agg(
     let .Col { table: _, name: gname } = sel.group_by[0] else { Table.release(move t); return .None }
     let .Some(gcol) = schema.find_col(gname) else { Table.release(move t); return .None }
     match schema.cols[gcol].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move t); return .None } }
+    // Position of the result column to sort by.
+    let sort_at: u64 = 0
+    if sel.order_by.len() > 1 { Table.release(move t); return .None }
     for oi in sel.order_by {
+        if oi.nulls_first.is_some() { Table.release(move t); return .None }
         if oi.expr is .Col { table: _, name } {
-            if !ascii_eq_ci(name, gname) { Table.release(move t); return .None }
+            let at = sel.items.find_index { it => it is .Expr { expr, alias } && alias is .None && expr is .Col { .. } }
+            let named = sel.items.view_of().any({ it => it is .Expr { expr: _, alias } && alias is .Some(_) })
+            if !ascii_eq_ci(name, gname) || named || at is .None { Table.release(move t); return .None }
+            sort_at = at ?? 0
         } else if !(oi.expr is .Lit(.Int(1))) { Table.release(move t); return .None }
     }
     let val_col: Option<u64> = .None
@@ -2558,13 +2570,12 @@ priv fn try_exec_fast_group_agg(
     }
     if !want_count && !want_sum { Table.release(move t); return .None }
     let vc = val_col ?? gcol
-    let sv = t.shards.view_linear()
     let ways = thread_count(s_atomic_load_u64(t.row_count, .Relaxed) * 25, db.tx_mgr.active_snapshots())
     let n = pieces(ways, false)
     let partials = spread(n, ways) { k =>
         let local = I64HashAgg.new(64)
-        for i in share_start(sv.len(), n, k)..share_start(sv.len(), n, k + 1) {
-            Shared.with_mutex(sv[i]) { mut shard => shard.scan_i64_group_sum(gcol, vc, my_tx, snap_ts, mut local) }
+        for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
+            t.shard(i) { mut shard => shard.scan_i64_group_sum(gcol, vc, my_tx, snap_ts, mut local) }
         }
         local
     }
@@ -2579,9 +2590,9 @@ priv fn try_exec_fast_group_agg(
     for slot in slots {
         if !slot.used { continue }
         let row: Vec<Value> = []
-        row.push(if slot.is_null { .Null } else { .Int(slot.key) })
         for item in sel.items {
             if item is .Expr { expr, alias: _ } {
+                if expr is .Col { .. } { row.push(if slot.is_null { .Null } else { .Int(slot.key) }) }
                 if expr is .Call { name, args, distinct: _, star_arg: _ } {
                     if name == "count" { row.push(.Int(slot.count.to_i64())) }
                     else if name == "sum" { row.push(if slot.nonnull == 0 { .Null } else { .Int(slot.sum) }) }
@@ -2590,17 +2601,9 @@ priv fn try_exec_fast_group_agg(
         }
         rows.push(move row)
     }
-    let desc = false
-    for oi in sel.order_by {
-        if oi.expr is .Col { table: _, name } && ascii_eq_ci(name, gname) { desc = oi.desc }
-    }
     if sel.order_by.len() > 0 {
-        rows.sort_by { a, b =>
-            let av = a[0]
-            let bv = b[0]
-            let ord = value_cmp_sort(av, bv, false)
-            if desc { match ord { .Less => .Greater, .Greater => .Less, .Equal => .Equal } } else { ord }
-        }
+        let desc = sel.order_by[0].desc
+        rows = top_rows(move rows, [SortKey { slot: sort_at, desc, nulls_first: desc }], std.u64.MAX, db.tx_mgr.active_snapshots())
     }
     let cols: Vec<(str, u32)> = []
     for item in sel.items {
@@ -2648,12 +2651,11 @@ priv fn try_exec_fast_join_count(
     let .Some(rc) = rcol else { Table.release(move ls); Table.release(move rs); return .None }
     match lschema.cols[lc].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move ls); Table.release(move rs); return .None } }
     match rschema.cols[rc].ty { .Int2 | .Int4 | .Int8 => (), _ => { Table.release(move ls); Table.release(move rs); return .None } }
-    let rsv = rs.shards.view_linear()
     let build = thread_count(s_atomic_load_u64(rs.row_count, .Relaxed) * 40, db.tx_mgr.active_snapshots())
     let rpartials = std.tasks.par_map(numbers(build).view_of()) { k =>
         let local = I64JoinHash.new(64)
-        for i in share_start(rsv.len(), build, k)..share_start(rsv.len(), build, k + 1) {
-            Shared.with_mutex(rsv[i]) { mut shard => shard.scan_i64_join_build(rc, my_tx, snap_ts, mut local) }
+        for i in share_start(TABLE_SHARDS, build, k)..share_start(TABLE_SHARDS, build, k + 1) {
+            rs.shard(i) { mut shard => shard.scan_i64_join_build(rc, my_tx, snap_ts, mut local) }
         }
         local
     }
@@ -2665,13 +2667,12 @@ priv fn try_exec_fast_join_count(
             }
         }
     }
-    let lsv = ls.shards.view_linear()
     let ways = thread_count(s_atomic_load_u64(ls.row_count, .Relaxed) * 15, db.tx_mgr.active_snapshots())
     let tiles = pieces(ways, false)
     let counts = spread(tiles, ways) { k =>
         let n: u64 = 0
-        for i in share_start(lsv.len(), tiles, k)..share_start(lsv.len(), tiles, k + 1) {
-            Shared.with_mutex(lsv[i]) { mut shard => n += shard.scan_i64_join_count(lc, ht, my_tx, snap_ts) }
+        for i in share_start(TABLE_SHARDS, tiles, k)..share_start(TABLE_SHARDS, tiles, k + 1) {
+            ls.shard(i) { mut shard => n += shard.scan_i64_join_count(lc, ht, my_tx, snap_ts) }
         }
         n
     }
@@ -2702,6 +2703,11 @@ priv fn try_exec_fast_agg(
     // This path is intentionally limited to integer columns. Floating point
     // aggregates continue through the exact general executor below.
     let filter: I64Filter = .None
+    // MIN and MAX of a whole table only need the bounds of its blocks: see `extremes`.
+    if sel.where_expr is .None && sel.items.view_of().all({ it => it is .Expr { expr, alias: _ } && expr is .Call { name, .. } && (name == "min" || name == "max") }) {
+        Table.release(move t)
+        return .None
+    }
     if sel.where_expr is .Some(we) {
         match we {
             .Between { expr, lo, hi, negated } if !negated => {
@@ -2776,14 +2782,13 @@ priv fn try_exec_fast_agg(
     let scan_col = val_col ?? (mm_col ?? (count_col ?? 0))
     let mm_scan = mm_col
 
-    let sv = t.shards.view_linear()
     let ways = thread_count(s_atomic_load_u64(t.row_count, .Relaxed) * (if filter is .None { 4 } else { 11 }), db.tx_mgr.active_snapshots())
     let n = pieces(ways, false)
     let partials = spread(n, ways) { k =>
         let a = I64AggPartial.empty()
         let b = I64AggPartial.empty()
-        for i in share_start(sv.len(), n, k)..share_start(sv.len(), n, k + 1) {
-            Shared.with_mutex(sv[i]) { mut shard =>
+        for i in share_start(TABLE_SHARDS, n, k)..share_start(TABLE_SHARDS, n, k + 1) {
+            t.shard(i) { mut shard =>
                 let r = shard.scan_i64_agg(scan_col, mm_scan, filter, my_tx, snap_ts)
                 a.merge(r.0)
                 b.merge(r.1)
@@ -2874,7 +2879,7 @@ priv fn try_exec_fast_pk_select(
         _ => { Table.release(move t); return .None }
     }
     let rows: Vec<Vec<Value>> = []
-    Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+    t.shard(si) { mut sh =>
         let found: Option<u64> = match pk_v {
             .Int(k) => sh.pk_int.get(k)
             .Text(s) => sh.pk_text.lookup(s)

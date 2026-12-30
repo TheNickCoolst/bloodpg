@@ -951,6 +951,8 @@ pub fn apply_typmod(v: Value, sem: u8, a: i64, b: i64, explicit_cast: bool) -> V
         }
         .Num(s) => {
             if sem != SEM_NUMERIC { return v.clone() }
+            // Already has the declared form, as values from another column of this type do.
+            if a <= 18 && small_decimal(s) is .Some((m, sc)) && sc.to_i64() == b && m != 0 && m < pow10(a.to_u64()) && m > -pow10(a.to_u64()) { return v.clone() }
             let d = Dec.parse(s) ?? Dec { special: 1 }
             if d.special == 1 { return v.clone() }
             if d.special == 2 { fail pg_err("22003", "numeric field overflow") }

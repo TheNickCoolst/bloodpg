@@ -499,7 +499,7 @@ priv fn exec_cached_point_select(
             fail pg_err("42804", "integer primary key requires an integer parameter")
         }
         let si = pk_shard_for_int(pk_i)
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        t.shard(si) { mut sh =>
             if sh.pk_int.get(pk_i) is .Some(lr) {
                 let bi = row_block(lr)
                 let sl = row_slot(lr)
@@ -514,7 +514,7 @@ priv fn exec_cached_point_select(
         }
     } else if pk_val is .Text(pk_s) {
         let si = pk_shard_for_text(pk_s)
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        t.shard(si) { mut sh =>
             if sh.pk_text.lookup(pk_s) is .Some(lr) {
                 let bi = row_block(lr)
                 let sl = row_slot(lr)
@@ -571,7 +571,7 @@ priv fn exec_cached_point_update_add_tbl(
         finish_commit(db, sess, commit.0, commit.1)?
         let si = pk_shard_for_int(pk_val)
         let gc = false
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh => gc = sh.needs_gc() }
+        t.shard(si) { mut sh => gc = sh.needs_gc() }
         if gc { gc_shard(db, t, si) }
     }
     res?
@@ -580,7 +580,7 @@ priv fn exec_cached_point_update_add_tbl(
 priv fn gc_shard(db: Database, t: Table, si: u64) {
     let schema = t.schema_copy()
     let safe = db.tx_mgr.safe_ts()
-    Shared.with_mutex(t.shards.view_linear()[si]) { mut sh => sh.gc_undo(schema, safe) }
+    t.shard(si) { mut sh => sh.gc_undo(schema, safe) }
 }
 
 priv fn point_update_locked(
@@ -603,7 +603,7 @@ priv fn point_update_locked(
     loop {
         // 0 done, 1 row held by another transaction, 2 serialization conflict, 3 overflow
         let state: u8 = 0
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        t.shard(si) { mut sh =>
             if sh.pk_int.get(pk_val) is .Some(lr) {
                 let bi = row_block(lr)
                 let sl = row_slot(lr)
@@ -1042,6 +1042,14 @@ priv fn wire_text_formats(formats: [i16]) -> bool {
     true
 }
 
+/// Run a cached plan with the constants of the statement as parameters; their buffer is used again.
+priv fn run_template(db: Database, mut sess: SessionState, mut tcache: ConnTableCache, ver: u64, plan: CachedPlanKind, mut out: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let params = std.mem.take(mut sess.tpl_params)
+    let r = try exec_plan_wire(db, mut sess, mut tcache, ver, plan, params.view_of(), mut out, true)
+    sess.tpl_params = params
+    r?
+}
+
 /// One text-format result cell. `oid` 700 selects float4 digits.
 pub fn push_value_text_oid(v: Value, oid: u32, mut out: std.bytes.Bytes) {
     if oid == 700 && v is .Float(f) { push_f32_pg(f, mut out) } else { v.push_text(mut out) }
@@ -1078,7 +1086,7 @@ priv fn write_point_select_wire_tbl(
     if is_int_pk {
         let pk_i = match pk_val { .Int(n) => n, _ => { snap_leave(db, mut sess, pin); fail pg_err("22P02", "invalid input syntax for integer") } }
         let si = pk_shard_for_int(pk_i)
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        t.shard(si) { mut sh =>
             if sh.pk_int.get(pk_i) is .Some(lr) {
                 let bi = row_block(lr)
                 let sl = row_slot(lr)
@@ -1136,7 +1144,7 @@ priv fn write_point_select_wire_tbl(
         }
     } else if pk_val is .Text(pk_s) {
         let si = pk_shard_for_text(pk_s)
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        t.shard(si) { mut sh =>
             if sh.pk_text.lookup(pk_s) is .Some(lr) {
                 let bi = row_block(lr)
                 let sl = row_slot(lr)
@@ -1255,7 +1263,10 @@ pub fn try_exec_sql_wire(
         if sess.l1_plans.get_view(i) is .Some(entry) {
             if entry.schema_ver == cur_ver && entry.tpl_bytes.view_of() == sess.tpl_buf.view_of() {
                 bump_local_queries(db, mut sess)
-                return exec_plan_wire(db, mut sess, mut tcache, cur_ver, entry.kind, sess.tpl_params.view_of(), mut out, true)?
+                let plan = std.mem.replace(mut sess.l1_plans[i].kind, .General)
+                let r = try run_template(db, mut sess, mut tcache, cur_ver, plan, mut out)
+                sess.l1_plans[i].kind = plan
+                return r?
             }
         }
     }
@@ -1272,7 +1283,7 @@ pub fn try_exec_sql_wire(
         if sess.l1_plans.len() >= 32 { sess.l1_plans.clear() }
         sess.l1_plans.push(L1PlanEntry { tpl_bytes: sess.tpl_buf.clone(), schema_ver: cur_ver, kind: plan.clone() })
         bump_local_queries(db, mut sess)
-        return exec_plan_wire(db, mut sess, mut tcache, cur_ver, plan, sess.tpl_params.view_of(), mut out, true)?
+        return run_template(db, mut sess, mut tcache, cur_ver, plan, mut out)?
     }
     false
 }
@@ -1816,25 +1827,32 @@ pub fn commit_tx_cached(db: Database, mut sess: SessionState, mut tcache: ConnTa
         if tcache.ensure_table(db, rg.table_id, cur_ver) is .Some(tidx) {
             let tv = tcache.tables.view_linear()
             let gone: u64 = 0
-            Shared.with_mutex(tv[tidx].shards.view_linear()[rg.shard_idx]) { mut sh =>
+            tv[tidx].shard(rg.shard_idx) { mut sh =>
                 gone = sh.commit_range(rg.block_idx, rg.start_slot, rg.count, tx_id, commit_ts)
             }
             if gone > 0 { let _ = s_atomic_add_u64(tv[tidx].row_count, 0u64.wrapping_sub(gone), .Relaxed) }
         }
     }
     let gc = false
-    for tr in sess.tx.touched {
-        if tcache.ensure_table(db, tr.table_id, cur_ver) is .Some(tidx) {
-            let was_del = false
+    // Many rows: go through them shard by shard, each locked once.
+    let touched = std.mem.take(mut sess.tx.touched)
+    if touched.len() > 256 { touched.sort_by { a, b => if a.table_id != b.table_id { a.table_id.cmp(b.table_id) } else { a.shard_idx.cmp(b.shard_idx) } } }
+    let i: u64 = 0
+    while i < touched.len() {
+        let first = i
+        while i < touched.len() && touched[i].table_id == touched[first].table_id && touched[i].shard_idx == touched[first].shard_idx { i += 1 }
+        if tcache.ensure_table(db, touched[first].table_id, cur_ver) is .Some(tidx) {
+            let gone: u64 = 0
             let tv = tcache.tables.view_linear()
-            Shared.with_mutex(tv[tidx].shards.view_linear()[tr.shard_idx]) { mut sh =>
-                was_del = sh.commit_row(tr.local_row, tx_id, commit_ts)
+            tv[tidx].shard(touched[first].shard_idx) { mut sh =>
+                for k in first..i { if sh.commit_row(touched[k].local_row, tx_id, commit_ts) { gone += 1 } }
                 if !gc && sh.needs_gc() { gc = true }
             }
-            if was_del { let _ = s_atomic_add_u64(tv[tidx].row_count, 0u64.wrapping_sub(1), .Relaxed) }
-            if !tables.contains(tr.table_id) { tables.push(tr.table_id) }
+            if gone > 0 { let _ = s_atomic_add_u64(tv[tidx].row_count, 0u64.wrapping_sub(gone), .Relaxed) }
+            if !tables.contains(touched[first].table_id) { tables.push(touched[first].table_id) }
         }
     }
+    sess.tx.touched = touched
     end_streaming(db, mut sess)
     sess.tx.reset()
     sess.dep_ts = 0
@@ -1872,7 +1890,7 @@ priv fn undo_touched(db: Database, mut sess: SessionState, keep_count: u64, keep
         let tr = sess.tx.touched[i]
         if db.get_table_by_id(tr.table_id) is .Some(t) {
             let s = t.schema_copy()
-            Shared.with_mutex(t.shards.view_linear()[tr.shard_idx]) { mut sh =>
+            t.shard(tr.shard_idx) { mut sh =>
                 sh.rollback_row(s, tr.local_row, tx_id, tr.undo_mark)
             }
             Table.release(move t)
@@ -1885,7 +1903,7 @@ priv fn undo_touched(db: Database, mut sess: SessionState, keep_count: u64, keep
         let rg = sess.tx.touched_ranges[ri]
         if db.get_table_by_id(rg.table_id) is .Some(t) {
             let s = t.schema_copy()
-            Shared.with_mutex(t.shards.view_linear()[rg.shard_idx]) { mut sh =>
+            t.shard(rg.shard_idx) { mut sh =>
                 for off in 0..rg.count {
                     sh.rollback_bulk_row(s, pack_local_row(rg.block_idx, rg.start_slot + off), tx_id)
                 }
@@ -1929,7 +1947,7 @@ priv fn insert_row_into_table(
     loop {
         // 0 inserted, 1 duplicate, 2 key held by another transaction
         let state: u8 = 0
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        t.shard(si) { mut sh =>
             if schema.pk_col is .Some(pk_c) && pk_lookup_in_shard(sh, vals[pk_c]) is .Some(lr) {
                 let bi = row_block(lr)
                 let sl = row_slot(lr)
@@ -1986,7 +2004,9 @@ priv fn add_index_entries(
 ) needs { std.tasks.Tasks } fails { PgError } {
     let my_tx = sess.tx.tx_id
     let spins: u64 = 0
+    if global_local(gid) >= INDEX_ROWS && t.has_indexes() { fail pg_err("54000", "too many rows for an index") }
     let other: Vec<Value> = []
+    let before: Vec<Value> = []
     loop {
         // 0 done, 1 duplicate, 2 a candidate row is still undecided
         let state: u8 = 0
@@ -1994,28 +2014,29 @@ priv fn add_index_entries(
         Shared.with_mutex(t.indexes) { mut set =>
             for i in 0..set.list.len() {
                 if !set.list[i].schema.unique || !index_affected(set.list[i].schema, changed) { continue }
-                let .Some(k) = set.list[i].key_of(row) else { continue }
+                if set.list[i].has_null(row) { continue }
+                let k = set.list[i].key_of(row)
                 let cands: Vec<u64> = []
-                set.list[i].btree.range_scan_ex(k, true, true, k, true, true, std.u64.MAX, mut cands)
+                let _ = set.list[i].btree.scan(k, set.list[i].btree.words, k, set.list[i].btree.words, false, std.u64.MAX, mut cands)
                 for g in cands {
                     if g == gid { continue }
                     let lr = global_local(g)
                     let bi = row_block(lr)
                     let sl = row_slot(lr)
-                    Shared.with_mutex(t.shards.view_linear()[global_shard(g)]) { mut sh =>
+                    // 1 the row as it is now; 2 also its committed version, which may still hold the key if
+                    // the transaction that changed it rolls back.
+                    let versions: u64 = 0
+                    t.shard(global_shard(g)) { mut sh =>
                         if bi >= sh.blocks.len() || sl >= sh.blocks[bi].row_count { return }
                         let f = sh.blocks[bi].flags[sl]
                         let foreign = (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != my_tx
                         if !foreign && (f & ROW_DELETED) != 0 { return }
                         sh.read_row_current(bi, sl, row.len(), mut other)
-                        let same = set.list[i].same_key(row, other.view_of())
-                        if foreign && !same {
-                            // The committed version may still hold the key if that transaction rolls back.
-                            sh.read_row_mvcc(bi, sl, row.len(), 0, std.u64.MAX - 1, mut other)
-                            same = set.list[i].same_key(row, other.view_of())
-                        }
-                        if same { state = if foreign { 2 } else { 1 } }
+                        if foreign { sh.read_row_mvcc(bi, sl, row.len(), 0, std.u64.MAX - 1, mut before) }
+                        versions = if foreign { 2 } else { 1 }
                     }
+                    if versions == 0 { continue }
+                    if set.list[i].same_key(row, other.view_of()) || (versions == 2 && set.list[i].same_key(row, before.view_of())) { state = versions.to_u8() }
                     if state != 0 {
                         conflict = g
                         cname = set.list[i].schema.name.clone()
@@ -2025,7 +2046,7 @@ priv fn add_index_entries(
             }
             for i in 0..set.list.len() {
                 if !index_affected(set.list[i].schema, changed) { continue }
-                if set.list[i].key_of(row) is .Some(k) { t.index_add(mut set.list[i], k, gid) }
+                t.index_add(mut set.list[i], set.list[i].key_of(row), gid)
             }
         }
         if state == 0 { return }
@@ -2066,8 +2087,7 @@ priv fn column_default(db: Database, mut sess: SessionState, t: Table, c: ColDef
 /// only depends on the old positions, not on the threads.
 pub fn Table.keyed_shards(t: Table, new_schema: TableSchema, pk_c: u64) -> Option<(Vec<TableShard>, u64)> needs { std.tasks.Tasks } {
     let rows: u64 = 0
-    let old = t.shards.view_linear()
-    for si in 0..TABLE_SHARDS { Shared.with_mutex(old[si]) { mut sh => rows += sh.live_rows } }
+    for si in 0..TABLE_SHARDS { t.shard(si) { mut sh => rows += sh.live_rows } }
     let per_shard = rows / TABLE_SHARDS + 1
     let init_cap: u64 = if per_shard > 256 { BLOCK_SIZE } else { 16 }
     // A power of two, so that every thread fills the same number of shards.
@@ -2080,7 +2100,7 @@ pub fn Table.keyed_shards(t: Table, new_schema: TableSchema, pk_c: u64) -> Optio
         // Counted first, so that the key index gets exactly the size it needs.
         let sizes: Vec<u64> = Vec.filled(TABLE_SHARDS / ways, 0)
         for si in 0..TABLE_SHARDS {
-            Shared.with_mutex(old[si]) { mut sh =>
+            t.shard(si) { mut sh =>
                 for bi in 0..sh.blocks.len() {
                     let cb = sh.blocks[bi].cols[pk_c]
                     for r in 0..sh.blocks[bi].row_count {
@@ -2100,7 +2120,7 @@ pub fn Table.keyed_shards(t: Table, new_schema: TableSchema, pk_c: u64) -> Optio
         let count: u64 = 0
         for si in 0..TABLE_SHARDS {
             if !ok { break }
-            Shared.with_mutex(old[si]) { mut sh =>
+            t.shard(si) { mut sh =>
                 for bi in 0..sh.blocks.len() {
                     // Every snapshot keeps seeing the rows: they only move.
                     let all_vis = sh.blocks[bi].is_all_visible(std.u64.MAX - 1)
@@ -2129,7 +2149,7 @@ pub fn Table.keyed_shards(t: Table, new_schema: TableSchema, pk_c: u64) -> Optio
 pub fn Table.put_shards(t: Table, move fresh: Vec<TableShard>) {
     let raw_fresh = fresh
     for si in 0..TABLE_SHARDS {
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut dst =>
+        t.shard(si) { mut dst =>
             let src = std.mem.replace(mut raw_fresh[si], TableShard.new())
             dst.blocks = src.blocks
             dst.free_slots = src.free_slots
@@ -2201,8 +2221,8 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
     let valid_pk = true
     if pk_is_text {
         let seen_t: Map<str, u64> = Map.new()
-        for si in 0..t.shards.view_linear().len() {
-            Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        for si in 0..TABLE_SHARDS {
+            t.shard(si) { mut sh =>
                 for bi in 0..sh.blocks.len() {
                     for r in 0..sh.blocks[bi].row_count {
                         if (sh.blocks[bi].flags[r] & ROW_DELETED) != 0 { continue }
@@ -2246,7 +2266,6 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
     // once to count shard sizes, then scanned it again to copy it.
     let snap = db.tx_mgr.latest_ts()
     let ncols = new_schema.cols.len()
-    let old_sv = t.shards.view_linear()
     let fresh: Vec<Shared<Mutex<TableShard>>> = Vec.new_linear()
     for _ in 0..TABLE_SHARDS {
         fresh.push_linear(Shared.new_mutex(TableShard.new()))
@@ -2254,8 +2273,8 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
     let count: u64 = 0
     let migrate_cts: u64 = 1
     let scan_buf: Vec<Value> = []
-    for si in 0..old_sv.len() {
-        Shared.with_mutex(old_sv[si]) { mut sh =>
+    for si in 0..TABLE_SHARDS {
+        t.shard(si) { mut sh =>
             for bi in 0..sh.blocks.len() {
                 for r in 0..sh.blocks[bi].row_count {
                     if sh.is_row_visible(bi, r, 0, snap) {
@@ -2271,7 +2290,7 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
         }
     }
     for si in 0..TABLE_SHARDS {
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut dst =>
+        t.shard(si) { mut dst =>
             Shared.with_mutex(fresh[si]) { mut src =>
                 dst.blocks = std.mem.replace(mut src.blocks, [])
                 dst.free_slots = std.mem.replace(mut src.free_slots, [])
@@ -2480,7 +2499,7 @@ priv fn upsert_row(
             .None => {
                 let gone = true
                 let lr = global_local(gid)
-                Shared.with_mutex(t.shards.view_linear()[global_shard(gid)]) { mut sh =>
+                t.shard(global_shard(gid)) { mut sh =>
                     gone = (sh.blocks[row_block(lr)].flags[row_slot(lr)] & ROW_DELETED) != 0
                 }
                 return if gone { 2 } else { 0 }
@@ -2549,7 +2568,7 @@ priv fn plan_row(
     loop {
         // 0 skip, 1 read, 2 held by another transaction
         let state: u8 = 0
-        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+        t.shard(si) { mut sh =>
             if bi >= sh.blocks.len() || sl >= sh.blocks[bi].row_count { return }
             let f = sh.blocks[bi].flags[sl]
             let foreign = (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != sess.tx.tx_id
@@ -2613,7 +2632,7 @@ priv fn apply_row(db: Database, mut sess: SessionState, t: Table, schema: TableS
     if !is_delete { for ci in set_cols { changed.push(ci) } }
     let stale = false
     let undo_mark: u64 = 0
-    Shared.with_mutex(t.shards.view_linear()[p.si]) { mut sh =>
+    t.shard(p.si) { mut sh =>
         if sh.blocks[bi].flags[sl] != p.flags || sh.blocks[bi].get_xmin(sl) != p.xmin || sh.blocks[bi].get_undo(sl) != p.undo {
             stale = true
             return
@@ -2930,6 +2949,8 @@ priv fn next_copy_line(buf: [u8], at: u64, flush_tail: bool) -> Option<(u64, u64
 /// Consume complete lines; returns the number of bytes used.
 priv fn CopyStreamState.consume_lines(mut cs: CopyStreamState, db: Database, mut sess: SessionState, buf: [u8], flush_tail: bool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let at: u64 = 0
+    let t = cs.table.share()
+    defer Table.release(move t)
     while at < buf.len() && !cs.done {
         let .Some((end, next)) = next_copy_line(buf, at, flush_tail) else { break }
         if buf[at..end] == b"\\." { cs.done = true; at = next; break }
@@ -2946,7 +2967,8 @@ priv fn CopyStreamState.consume_lines(mut cs: CopyStreamState, db: Database, mut
         }
         let si = cs.active_si
         let full = false
-        Shared.with_mutex(cs.table.shards.view_linear()[si]) { mut sh =>
+        let done: Result<(), PgError> = .Ok(())
+        t.shard(si) { mut sh => done = try {
             if sh.blocks.len() == 0 || sh.blocks[sh.blocks.len() - 1].row_count >= BLOCK_SIZE {
                 sh.blocks.push(RowBlock.new_with_cap(cs.schema, BLOCK_SIZE))
             }
@@ -2988,7 +3010,8 @@ priv fn CopyStreamState.consume_lines(mut cs: CopyStreamState, db: Database, mut
                 cs.wal_batch.put_u32_le(rec + 21, (cs.wal_batch.len() - rec - WAL_HDR_LEN).to_u32())
             }
             full = sh.blocks[bi].row_count >= BLOCK_SIZE
-        }
+        } }
+        done?
         if full || cs.done { cs.close_range() }
         if cs.wal_enabled && cs.can_stream_wal && cs.wal_batch.len() >= 1_048_576 { cs.stream_wal(db, mut sess)? }
     }
@@ -3240,13 +3263,12 @@ pub fn scan_copy_rows(
     sink: |mut std.bytes.Bytes| -> bool from { sink },
 ) -> Option<u64> {
     let n: u64 = 0
-    let sv = t.shards.view_linear()
-    for si in 0..sv.len() {
+    for si in 0..TABLE_SHARDS {
         let bi: u64 = 0
         loop {
             let more = false
             // One block per lock, so writers are not held up for a whole shard.
-            Shared.with_mutex(sv[si]) { mut sh =>
+            t.shard(si) { mut sh =>
                 if bi >= sh.blocks.len() { return }
                 more = true
                 for r in 0..sh.blocks[bi].row_count {
