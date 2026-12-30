@@ -1,10 +1,10 @@
 namespace bloodpg
 
-priv fn run_q(db: Database, mut sess: SessionState, sql: str) -> Vec<QueryResult> needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+priv fn run_q(db: Database, mut sess: SessionState, sql: str) -> Vec<QueryResult> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     exec_sql(db, mut sess, std.bytes.of_str(sql).view_of(), [])?
 }
 
-priv fn must_q(db: Database, mut sess: SessionState, sql: str) -> Vec<QueryResult> needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn must_q(db: Database, mut sess: SessionState, sql: str) -> Vec<QueryResult> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     let r = try exec_sql(db, mut sess, std.bytes.of_str(sql).view_of(), [])
     match move r {
         .Ok(res) => res
@@ -52,7 +52,7 @@ test "index: IntHashIndex insert lookup update remove resize" {
     assert(idx.get(0).is_none())
 }
 
-test "index: BPlusTree splits range scans and deletes" {
+test "index: BPlusTree splits and range scans" {
     let bt = BPlusTree.new()
     for i in 0..3000 {
         let k = ((i * 73) % 3000).to_i64()
@@ -75,13 +75,6 @@ test "index: BPlusTree splits range scans and deletes" {
     assert(out.len() == 10)
     assert(out[0] == 101)
     assert(out[9] == 110)
-    for k in 100..105 {
-        assert(bt.remove(k.to_i64(), k + 1))
-    }
-    out.clear()
-    bt.range_scan_ex(100, true, true, 109, true, true, mut out)
-    assert(out.len() == 5)
-    assert(out[0] == 106)
 }
 
 test "sql: DDL DML constraints ON CONFLICT RETURNING ALTER COPY" {
@@ -571,13 +564,13 @@ test "agg: coalesce, scalar subqueries, and streaming copy chunks" {
         let empty_sum = must_q(db, mut sess, "SELECT COALESCE(SUM(val), 0) FROM stream_t")
         assert(expect_int(empty_sum, 0, 0) == 0)
 
-        let cs_res = try CopyStreamState.start(db, mut sess, "stream_t", '\t')
+        let cs_res = try CopyStreamState.start(db, mut sess, "stream_t", .None, '\t')
         let n: u64 = 0
         match move cs_res {
             .Ok(cs) => {
-                let r1 = try cs.feed(db, b"1\t10\tal")
-                let r2 = try cs.feed(db, b"pha\n2\t20\tbeta\n3\t30\tgam")
-                let r3 = try cs.feed(db, b"ma\n\\.\n")
+                let r1 = try cs.feed(db, mut sess, b"1\t10\tal")
+                let r2 = try cs.feed(db, mut sess, b"pha\n2\t20\tbeta\n3\t30\tgam")
+                let r3 = try cs.feed(db, mut sess, b"ma\n\\.\n")
                 assert(r1.is_ok() && r2.is_ok() && r3.is_ok())
                 let fin = try CopyStreamState.finish(move cs, db, mut sess)
                 match fin {
@@ -601,14 +594,14 @@ test "agg: coalesce, scalar subqueries, and streaming copy chunks" {
         assert(expect_text(notes, 2, 1) == "gamma")
 
         // Streaming COPY with bad row aborts cleanly without leaving partial rows
-        let cs_bad_res = try CopyStreamState.start(db, mut sess, "stream_t", '\t')
+        let cs_bad_res = try CopyStreamState.start(db, mut sess, "stream_t", .None, '\t')
         match move cs_bad_res {
             .Ok(cs_bad) => {
-                let ok1 = try cs_bad.feed(db, b"4\t40\tok\n")
+                let ok1 = try cs_bad.feed(db, mut sess, b"4\t40\tok\n")
                 assert(ok1.is_ok())
-                let bad_r = try cs_bad.feed(db, b"5\t\\N\tbad\n")
+                let bad_r = try cs_bad.feed(db, mut sess, b"5\t\\N\tbad\n")
                 assert(bad_r is .Err(_))
-                CopyStreamState.abort(move cs_bad)
+                CopyStreamState.abort(move cs_bad, db, mut sess)
             }
             .Err(_) => assert(false)
         }
@@ -629,19 +622,19 @@ test "agg: coalesce, scalar subqueries, and streaming copy chunks" {
         // Transactional streaming COPY on fresh table: commit, rollback, and savepoint visibility
         let _ = must_q(db, mut sess, "CREATE TABLE tx_copy_t (id INT NOT NULL, filler TEXT NOT NULL)")
         let _ = must_q(db, mut sess, "BEGIN")
-        let cs_tx = try CopyStreamState.start(db, mut sess, "tx_copy_t", '\t')
+        let cs_tx = try CopyStreamState.start(db, mut sess, "tx_copy_t", .None, '\t')
         match move cs_tx {
             .Ok(cs) => {
-                assert((try cs.feed(db, b"1\t\n2\t\n3\t\n\\.\n")).is_ok())
+                assert((try cs.feed(db, mut sess, b"1\t\n2\t\n3\t\n\\.\n")).is_ok())
                 assert((try CopyStreamState.finish(move cs, db, mut sess)) is .Ok(3))
             }
             .Err(_) => assert(false)
         }
         let _ = must_q(db, mut sess, "SAVEPOINT sp1")
-        let cs_sp = try CopyStreamState.start(db, mut sess, "tx_copy_t", '\t')
+        let cs_sp = try CopyStreamState.start(db, mut sess, "tx_copy_t", .None, '\t')
         match move cs_sp {
             .Ok(cs) => {
-                assert((try cs.feed(db, b"4\tx\n5\t\n\\.\n")).is_ok())
+                assert((try cs.feed(db, mut sess, b"4\tx\n5\t\n\\.\n")).is_ok())
                 assert((try CopyStreamState.finish(move cs, db, mut sess)) is .Ok(2))
             }
             .Err(_) => assert(false)
@@ -654,10 +647,10 @@ test "agg: coalesce, scalar subqueries, and streaming copy chunks" {
         assert(expect_int(tx_vis, 0, 1) == 1)
         assert(expect_int(tx_vis, 0, 2) == 3)
         let _ = must_q(db, mut sess2, "BEGIN")
-        let cs_rb = try CopyStreamState.start(db, mut sess2, "tx_copy_t", '\t')
+        let cs_rb = try CopyStreamState.start(db, mut sess2, "tx_copy_t", .None, '\t')
         match move cs_rb {
             .Ok(cs) => {
-                assert((try cs.feed(db, b"6\t\n7\t\n\\.\n")).is_ok())
+                assert((try cs.feed(db, mut sess, b"6\t\n7\t\n\\.\n")).is_ok())
                 assert((try CopyStreamState.finish(move cs, db, mut sess2)) is .Ok(2))
             }
             .Err(_) => assert(false)
@@ -814,5 +807,260 @@ test "pg_compat: catalog, ddl, gucs, and psql introspection queries" {
         assert(expect_text(mem, 0, 1) == "a@b.c")
 
         Database.release(move db)
+    }
+}
+
+test "migration: copy escaping, bytea, dates, column subsets, and pg_dump roundtrip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db1 = Database.memory("postgres")?
+        let sess1 = SessionState.new(false, 22, "postgres")
+
+        // Load a pg_dump-style SQL script with sequences, OWNER TO, COMMENT, GRANT,
+        // reordered COPY column list, escapes, literal \N, empty string vs NULL, bytea, dates, timestamps, floats
+        let pg_sql_buf = std.bytes.Bytes.with_capacity(1024)
+        pg_sql_buf.push_str("-- PostgreSQL database dump\n")
+        pg_sql_buf.push_str("SET statement_timeout = 0;\n")
+        pg_sql_buf.push_str("SET client_encoding = 'UTF8';\n")
+        pg_sql_buf.push_str("SET standard_conforming_strings = on;\n")
+        pg_sql_buf.push_str("\\restrict abc123\n")
+        pg_sql_buf.push_str("CREATE SEQUENCE public.items_id_seq START WITH 1 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1;\n")
+        pg_sql_buf.push_str("CREATE TABLE public.items (\n")
+        pg_sql_buf.push_str("    id integer NOT NULL,\n")
+        pg_sql_buf.push_str("    flag boolean,\n")
+        pg_sql_buf.push_str("    sval smallint,\n")
+        pg_sql_buf.push_str("    bval bigint,\n")
+        pg_sql_buf.push_str("    fval double precision,\n")
+        pg_sql_buf.push_str("    numval numeric,\n")
+        pg_sql_buf.push_str("    txt text,\n")
+        pg_sql_buf.push_str("    bin bytea,\n")
+        pg_sql_buf.push_str("    dt date,\n")
+        pg_sql_buf.push_str("    ts timestamp without time zone,\n")
+        pg_sql_buf.push_str("    status text DEFAULT 'active'\n")
+        pg_sql_buf.push_str(");\n")
+        pg_sql_buf.push_str("ALTER TABLE public.items OWNER TO postgres;\n")
+        pg_sql_buf.push_str("ALTER SEQUENCE public.items_id_seq OWNED BY public.items.id;\n")
+        pg_sql_buf.push_str("ALTER TABLE ONLY public.items ALTER COLUMN id SET DEFAULT nextval('public.items_id_seq'::regclass);\n")
+        pg_sql_buf.push_str("COMMENT ON TABLE public.items IS 'migration test';\n")
+        pg_sql_buf.push_str("GRANT ALL ON TABLE public.items TO postgres;\n")
+        pg_sql_buf.push_str("COPY public.items (txt, id, flag, sval, bval, fval, numval, bin, dt, ts) FROM stdin;\n")
+        pg_sql_buf.push_str("hello\\tworld\\nline2\\r\\\\end\t1\tt\t-12\t9000000000\t3.5\t12345678901234567890.12345\t\\\\x00deadbeef0a\t2026-12-29\t2026-12-29 14:35:00.123456\n")
+        pg_sql_buf.push_str("\\\\N\t2\tf\t0\t-42\t-Infinity\t-0.01\t\\\\x\t1969-12-31\t1969-12-31 23:59:59.5\n")
+        pg_sql_buf.push_str("\t3\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\t\\N\n")
+        pg_sql_buf.push_str("\\N\t4\tt\t7\t8\tNaN\t0\t\\\\x616263\t2000-01-01\t2000-01-01 00:00:00\n")
+        pg_sql_buf.push_str("\\.\n")
+        pg_sql_buf.push_str("ALTER TABLE ONLY public.items ADD CONSTRAINT items_pkey PRIMARY KEY (id);\n")
+        pg_sql_buf.push_str("CREATE UNIQUE INDEX idx_items_dt ON public.items USING btree (dt);\n")
+        pg_sql_buf.push_str("SELECT pg_catalog.setval('public.items_id_seq'::regclass, 42, true);\n")
+        pg_sql_buf.push_str("CREATE TABLE public.single_col (body text);\n")
+        pg_sql_buf.push_str("COPY public.single_col (body) FROM stdin;\n")
+        pg_sql_buf.push_str("\n")
+        pg_sql_buf.push_str("\\N\n")
+        pg_sql_buf.push_str("\\.\n")
+        pg_sql_buf.push_str("\\unrestrict abc123\n")
+        let c1_res = try import_pg_dump_sql_bytes(db1, mut sess1, pg_sql_buf.view_of())
+        let copied: u64 = 0
+        match move c1_res {
+            .Ok(n) => copied = n.rows
+            .Err(e) => { dbg(e); assert(false) }
+        }
+        assert(copied == 6)
+
+        // Check serial continued from setval(42, true) -> 43
+        let _ = must_q(db1, mut sess1, "INSERT INTO items (txt) VALUES ('after_setval')")
+        let r5 = must_q(db1, mut sess1, "SELECT id, status FROM items WHERE txt = 'after_setval'")
+        assert(expect_int(r5, 0, 0) == 43)
+        assert(expect_text(r5, 0, 1) == "active")
+
+        // Verify roundtrip export -> import into fresh db2
+        let dump = export_pg_dump_to_bytes(db1)
+        Database.release(move db1)
+        let db2 = Database.memory("postgres")?
+        let sess2 = SessionState.new(false, 23, "postgres")
+        let c2_res = try import_pg_dump_sql_bytes(db2, mut sess2, dump.view_of())
+        let copied2: u64 = 0
+        match move c2_res {
+            .Ok(n) => copied2 = n.rows
+            .Err(e) => { dbg(e); assert(false) }
+        }
+        assert(copied2 == 7)
+
+        let rows = must_q(db2, mut sess2, "SELECT id, flag, sval, bval, fval, numval, txt, bin, dt, ts, status FROM items ORDER BY id")
+        assert(rows[0].rows.len() == 5)
+        // Row 1: escapes, bytea, date, timestamp with micros
+        assert(expect_text(rows, 0, 6) == "hello\tworld\nline2\r\\end")
+        match rows[0].rows[0][7] {
+            .Bytes(bv) => assert(bv.view_of() == [0x00, 0xde, 0xad, 0xbe, 0xef, 0x0a])
+            _ => assert(false)
+        }
+        assert(rows[0].rows[0][5].to_owned_str() == "12345678901234567890.12345")
+        assert(rows[0].rows[0][8].to_owned_str() == "2026-12-29")
+        assert(rows[0].rows[0][9].to_owned_str() == "2026-12-29 14:35:00.123456")
+        assert(expect_text(rows, 0, 10) == "active")
+        // Row 2: literal "\N", -Infinity, empty bytea, pre-1970 date/ts
+        assert(expect_text(rows, 1, 6) == "\\N")
+        match rows[0].rows[1][4] {
+            .Float(fv) => assert(std.f64.is_infinite(fv) && fv < 0.0)
+            _ => assert(false)
+        }
+        match rows[0].rows[1][7] {
+            .Bytes(bv) => assert(bv.len() == 0)
+            _ => assert(false)
+        }
+        assert(rows[0].rows[1][8].to_owned_str() == "1969-12-31")
+        assert(rows[0].rows[1][9].to_owned_str() == "1969-12-31 23:59:59.5")
+        // Row 3: empty string != NULL
+        assert(expect_text(rows, 2, 6) == "")
+        assert(rows[0].rows[2][1] is .Null)
+        // Row 4: NULL text != empty string, NaN float, hex bytea
+        assert(rows[0].rows[3][6] is .Null)
+        match rows[0].rows[3][4] {
+            .Float(fv) => assert(std.f64.is_nan(fv))
+            _ => assert(false)
+        }
+        match rows[0].rows[3][7] {
+            .Bytes(bv) => assert(bv.view_of() == b"abc")
+            _ => assert(false)
+        }
+        // Serial survived dump -> load: next insert gets 44!
+        let _ = must_q(db2, mut sess2, "INSERT INTO items (txt) VALUES ('after_roundtrip')")
+        let r6 = must_q(db2, mut sess2, "SELECT id FROM items WHERE txt = 'after_roundtrip'")
+        assert(expect_int(r6, 0, 0) == 44)
+
+        // Single-column empty string row and NULL row both preserved
+        let sc = must_q(db2, mut sess2, "SELECT body FROM single_col")
+        assert(sc[0].rows.len() == 2)
+        let saw_empty = false
+        let saw_null = false
+        for r in sc[0].rows {
+            if r[0] is .Null { saw_null = true }
+            else if r[0] is .Text(s) && s == "" { saw_empty = true }
+        }
+        assert(saw_empty && saw_null)
+
+        // COPY TO STDOUT preserves escapes & ISO format
+        let cto = must_q(db2, mut sess2, "COPY items (id, txt, bin, dt, ts) TO STDOUT")
+        assert(cto[0].has_copy_out)
+        let ctext = cto[0].copy_out.to_str() ?? ""
+        assert(ctext.contains("hello\\tworld\\nline2\\r\\\\end"))
+        assert(ctext.contains("\\\\x00deadbeef0a"))
+        assert(ctext.contains("2026-12-29\t2026-12-29 14:35:00.123456"))
+
+        Database.release(move db2)
+    }
+}
+
+priv fn iv_add(ts: str, iv: str, neg: bool) -> str {
+    let us = parse_ts_text(ts, false) ?? 0
+    let .Some(i) = parse_interval(iv) else { return "BAD" }
+    Value.to_owned_str(.Ts(add_interval(us, i, neg) ?? 0))
+}
+
+test "types: dates, timestamps, intervals and declared lengths follow PostgreSQL" {
+    for t in ["2024-02-29", "0044-03-15 BC", "infinity", "-infinity", "5874897-12-31", "12000-01-01", "1969-12-31"] {
+        let b = std.bytes.Bytes.new()
+        push_date_text(parse_date_text(t) ?? 0, mut b)
+        assert((b.to_str() ?? "") == t)
+    }
+    for t in ["2023-02-29", "2024-13-01", "2024-1", "abc", "", "2024-02-30", "0000-01-01"] { assert(parse_date_text(t) is .None) }
+    assert(coerce_value(.Text("2026-12-29 14:35:00+02"), .Timestamptz)?.to_owned_str() == "2026-12-29 12:35:00+00")
+    assert(coerce_value(.Text("2026-12-29T14:35:00.1234567Z"), .Timestamp)?.to_owned_str() == "2026-12-29 14:35:00.123457")
+    assert(iv_add("2024-01-31 10:00:00", "1 mon", false) == "2024-02-29 10:00:00" && iv_add("2024-03-01 00:00:00", "1 day", true) == "2024-02-29 00:00:00")
+    assert(iv_add("2024-01-01 00:00:00", "1 year 2 mons 3 days 04:05:06.7", false) == "2025-03-04 04:05:06.7" && iv_add("2024-01-01 00:00:00", "90 minutes ago", false) == "2023-12-31 22:30:00")
+    assert(iv_add("2024-01-01 00:00:00", "7 bananas", false) == "BAD" && iv_add("2024-01-01 00:00:00", "", false) == "BAD")
+    let c = ColDef { name: "c", ty: .Text }
+    c.set_decl("character varying(3)")
+    assert(coerce_col(.Text("äöü"), c)?.to_owned_str() == "äöü" && (try coerce_col(.Text("äöüx"), c)).is_err() && coerce_col(.Text("abc  "), c)?.to_owned_str() == "abc")
+    let n = ColDef { name: "n", ty: .Numeric }
+    n.set_decl("numeric(5,2)")
+    assert(coerce_col(.Text("1.005"), n)?.to_owned_str() == "1.01" && (try coerce_col(.Text("1000"), n)).is_err())
+    let u = ColDef { name: "u", ty: .Text }
+    u.set_decl("uuid")
+    assert(coerce_col(.Text("{A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11}"), u)?.to_owned_str() == "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11" && (try coerce_col(.Text("a0ee"), u)).is_err())
+}
+
+test "writes: keys, statement atomicity, savepoints, subqueries and defaults" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 31, "postgres")
+        let _ = must_q(db, mut sess, "CREATE TABLE p (a int, b int, t text, UNIQUE (b, t), PRIMARY KEY (a, b))")
+        let _ = must_q(db, mut sess, "INSERT INTO p SELECT g, g % 3, 'x' || g FROM generate_series(1, 100) AS s(g)")
+        assert(expect_int(must_q(db, mut sess, "SELECT count(*) FROM p"), 0, 0) == 100)
+        // A failing row takes the whole statement back.
+        assert((try run_q(db, mut sess, "INSERT INTO p VALUES (200, 0, 'n'), (1, 1, 'dup')")).is_err())
+        assert((try run_q(db, mut sess, "UPDATE p SET a = 7, b = 1")).is_err())
+        assert(expect_int(must_q(db, mut sess, "SELECT count(*) FROM p WHERE a = 200 OR a = 7"), 0, 0) == 1)
+        let _ = must_q(db, mut sess, "DELETE FROM p WHERE a IN (SELECT a FROM p WHERE a > 90)")
+        let _ = must_q(db, mut sess, "DELETE FROM p WHERE a NOT IN (SELECT a FROM p WHERE a <= 50)")
+        assert(expect_int(must_q(db, mut sess, "SELECT count(*) FROM p"), 0, 0) == 50)
+        let _ = must_q(db, mut sess, "UPDATE p SET t = (SELECT max(a) FROM p)::text WHERE a = 1")
+        assert(expect_text(must_q(db, mut sess, "SELECT t FROM p WHERE a = 1"), 0, 0) == "50")
+
+        let _ = must_q(db, mut sess, "CREATE TABLE s (id int PRIMARY KEY, v int UNIQUE)")
+        let _ = must_q(db, mut sess, "INSERT INTO s VALUES (1, 10), (2, 20)")
+        let _ = must_q(db, mut sess, "BEGIN")
+        let _ = must_q(db, mut sess, "UPDATE s SET v = 11 WHERE id = 1")
+        let _ = must_q(db, mut sess, "SAVEPOINT x")
+        let _ = must_q(db, mut sess, "UPDATE s SET v = 12 WHERE id = 1")
+        let _ = must_q(db, mut sess, "DELETE FROM s WHERE id = 2")
+        let _ = must_q(db, mut sess, "INSERT INTO s VALUES (2, 99)")
+        let _ = must_q(db, mut sess, "ROLLBACK TO x")
+        let _ = must_q(db, mut sess, "COMMIT")
+        let r = must_q(db, mut sess, "SELECT v FROM s WHERE id = 1 UNION ALL SELECT v FROM s WHERE id = 2")
+        assert(expect_int(r, 0, 0) == 11 && expect_int(r, 1, 0) == 20)
+        let _ = must_q(db, mut sess, "UPDATE s SET id = 5 WHERE id = 2")
+        assert(must_q(db, mut sess, "SELECT * FROM s WHERE id = 2")[0].rows.len() == 0)
+        assert(expect_int(must_q(db, mut sess, "SELECT id FROM s WHERE v = 20"), 0, 0) == 5)
+        let _ = must_q(db, mut sess, "INSERT INTO s VALUES (5, 1) ON CONFLICT (id) DO UPDATE SET v = s.v + excluded.v")
+        assert(expect_int(must_q(db, mut sess, "SELECT v FROM s WHERE id = 5"), 0, 0) == 21)
+
+        let _ = must_q(db, mut sess, "CREATE TABLE d (id serial PRIMARY KEY, at timestamptz DEFAULT now(), until timestamptz DEFAULT now() + '7 days'::interval, u uuid DEFAULT gen_random_uuid(), n numeric(6,2) DEFAULT 1.5, e text DEFAULT E'a\\tb')")
+        let _ = must_q(db, mut sess, "INSERT INTO d DEFAULT VALUES")
+        let _ = must_q(db, mut sess, "INSERT INTO d (n) VALUES (2.005), (12345678.1 - 12345678)")
+        let dr = must_q(db, mut sess, "SELECT count(DISTINCT u), count(DISTINCT at), sum(n) FROM d WHERE until > at AND e = E'a\tb'")
+        assert(expect_int(dr, 0, 0) == 3 && expect_int(dr, 0, 1) == 2 && dr[0].rows[0][2].to_owned_str() == "3.61")
+        Database.release(move db)
+    }
+}
+
+const RECOVERY_Q: str = "SELECT id, n, d, t, s FROM r ORDER BY id"
+
+/// First life of the database: checkpoint in the middle, then more changes that only the WAL knows.
+priv fn recovery_write(dir: str) -> Vec<Vec<Value>> needs { std.sys.Host, std.tasks.Tasks } fails { PgError, std.sys.IoError } {
+    let db = Database.open(dir, "postgres", true)?
+    let sess = SessionState.new(true, 32, "postgres")
+    let _ = must_q(db, mut sess, "CREATE TABLE r (id int, n numeric(8,3), d date, t timestamptz, s text)")
+    let _ = must_q(db, mut sess, "CREATE UNIQUE INDEX r_id ON r (id)")
+    let _ = must_q(db, mut sess, "INSERT INTO r SELECT g, g * 1.5, date '2024-01-01' + g, now(), 's' || g FROM generate_series(1, 300) g")
+    let _ = must_q(db, mut sess, "DELETE FROM r WHERE id <= 150")
+    let _ = must_q(db, mut sess, "CHECKPOINT")
+    let _ = must_q(db, mut sess, "UPDATE r SET s = 'changed' WHERE id BETWEEN 200 AND 210")
+    let _ = must_q(db, mut sess, "DELETE FROM r WHERE id = 299")
+    let _ = must_q(db, mut sess, "BEGIN")
+    let _ = must_q(db, mut sess, "INSERT INTO r (id) VALUES (900), (901)")
+    let _ = must_q(db, mut sess, "ROLLBACK")
+    let _ = must_q(db, mut sess, "INSERT INTO r (id, s) VALUES (1000, 'last')")
+    let q = must_q(db, mut sess, RECOVERY_Q)
+    Database.release(move db)
+    q[0].rows.clone()
+}
+
+priv fn recovery_check(dir: str, want: Vec<Vec<Value>>) needs { std.sys.Host, std.tasks.Tasks } fails { PgError, std.sys.IoError } {
+    let db = Database.open(dir, "postgres", true)?
+    let sess = SessionState.new(true, 33, "postgres")
+    let got = must_q(db, mut sess, RECOVERY_Q)
+    let dup = try run_q(db, mut sess, "INSERT INTO r (id) VALUES (205)")
+    let _ = must_q(db, mut sess, "CHECKPOINT")
+    Database.release(move db)
+    assert(want.len() == 150 && got[0].rows.len() == 150 && dup.is_err())
+    for i in 0..150 { for c in 0..5 { assert(want[i][c].eq_val(got[0].rows[i][c])) } }
+}
+
+test "recovery: rows keep their positions, indexes and values across checkpoint and WAL replay" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The test runner removes its temporary root afterwards.
+        let dir = "${std.test.TempDir.keep(std.test.TempDir.new()?)}/db"
+        let want = recovery_write(dir)?
+        recovery_check(dir, want)?
+        recovery_check(dir, want)?
     }
 }

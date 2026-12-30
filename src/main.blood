@@ -8,6 +8,9 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("  --port PORT     Listen TCP port (default: 5433)")
     std.sys.Stdio.eprintln("  --sync on|off   Default synchronous_commit mode (default: on)")
     std.sys.Stdio.eprintln("  --exec SQL      Run SQL statement(s) and exit")
+    std.sys.Stdio.eprintln("  --dump FILE|-   Export PostgreSQL 17.2 SQL dump to FILE or stdout ('-')")
+    std.sys.Stdio.eprintln("  --load FILE     Import PostgreSQL SQL dump (with COPY FROM stdin) into DIR")
+    std.sys.Stdio.eprintln("  --export DIR    Write schema.json and one COPY file per table to DIR")
     std.sys.Stdio.eprintln("  --version       Print version and exit")
     std.sys.Stdio.eprintln("  --help          Show this help and exit")
 }
@@ -51,6 +54,11 @@ pub fn main() -> u8 {
         let sync_on = true
         let exec_sql_arg = ""
         let has_exec = false
+        let dump_target = ""
+        let has_dump = false
+        let load_path = ""
+        let has_load = false
+        let export_to = ""
         let i: u64 = 0
         while i < args.len() {
             let a = args[i]
@@ -90,59 +98,159 @@ pub fn main() -> u8 {
                 i += 2
                 continue
             }
+            if a == "--dump" && i + 1 < args.len() {
+                dump_target = args[i + 1].clone()
+                has_dump = true
+                i += 2
+                continue
+            }
+            if a == "--dump" {
+                dump_target = "-"
+                has_dump = true
+                i += 1
+                continue
+            }
+            if a == "--load" && i + 1 < args.len() {
+                load_path = args[i + 1].clone()
+                has_load = true
+                i += 2
+                continue
+            }
+            if a == "--export" && i + 1 < args.len() {
+                export_to = args[i + 1].clone()
+                i += 2
+                continue
+            }
             std.sys.Stdio.eprintln("bloodpg: unknown option: $a")
             print_usage()
             return 2
         }
 
-        let db_res: Result<Database, PgError> = if data_dir.len() > 0 {
-            try {
-                Database.open(data_dir, "postgres", sync_on) catch {
-                    std.sys.IoError { .. } => fail pg_err("XX000", "failed to open data directory")
-                    PgError { code, message } => fail PgError { code, message }
-                }
-            }
-        } else {
-            try {
-                Database.memory("postgres") catch {
-                    std.sys.IoError { .. } => fail pg_err("XX000", "failed to initialize RNG for plan cache")
-                }
-            }
+        let o = RunOptions { data_dir, host, port, sync_on, exec_sql_arg, has_exec, dump_target, has_dump, load_path, has_load, export_to }
+        if o.data_dir.len() == 0 { return run_database(o) }
+        if (o.has_dump || o.export_to.len() > 0) && !(std.sys.Fs.exists(o.data_dir) ?? false) {
+            std.sys.Stdio.eprintln("bloodpg: data directory '${o.data_dir}' does not exist")
+            return 1
         }
-        let db = match move db_res {
-            .Ok(d) => d
-            .Err(e) => {
-                std.sys.Stdio.eprintln("bloodpg: startup error (${e.code}): ${e.message}")
-                return 1
-            }
+        // Two processes on one data directory would overwrite each other's WAL.
+        let lr: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try {
+            std.sys.Fs.make_dir_all(o.data_dir)?
+            std.sys.Fs.try_lock_path(std.path.join(o.data_dir, "bloodpg.lock"))?
         }
-
-        if has_exec {
-            let sess = SessionState.new(sync_on, 1, "postgres")
-            let res = try exec_sql(db, mut sess, exec_sql_arg, [])
-            let exit_code: u8 = match move res {
-                .Ok(results) => {
-                    let text = format_results_tsv(results.view_of())
-                    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())
-                    0
+        match move lr {
+            .Ok(got) => match move got {
+                .Some(lock) => {
+                    let code = run_database(o)
+                    std.sys.Fs.Lock.release(move lock)
+                    code
                 }
-                .Err(e) => {
-                    std.sys.Stdio.eprintln("ERROR (${e.code}): ${e.message}")
+                .None => {
+                    std.sys.Stdio.eprintln("bloodpg: data directory '${o.data_dir}' is in use by another bloodpg process")
                     1
                 }
             }
-            Database.release(move db)
-            return exit_code
-        }
-
-        let srv_res = try serve_tcp(db, host, port, sync_on)
-        Database.release(move db)
-        match move srv_res {
-            .Ok(()) => 0
             .Err(_) => {
-                std.sys.Stdio.eprintln("bloodpg: TCP server failed to start or crashed")
+                std.sys.Stdio.eprintln("bloodpg: cannot lock data directory '${o.data_dir}'")
                 1
             }
+        }
+    }
+}
+
+priv struct RunOptions {
+    pub data_dir: str
+    pub host: str
+    pub port: u16
+    pub sync_on: bool
+    pub exec_sql_arg: str
+    pub has_exec: bool
+    pub dump_target: str
+    pub has_dump: bool
+    pub load_path: str
+    pub has_load: bool
+    pub export_to: str
+}
+
+/// Open the database and serve it, or run the one-shot command that was asked for.
+priv fn run_database(o: RunOptions) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    let db_res: Result<Database, PgError> = if o.data_dir.len() > 0 {
+        try {
+            Database.open(o.data_dir, "postgres", o.sync_on) catch {
+                std.sys.IoError { .. } => fail pg_err("XX000", "failed to open data directory")
+                PgError { code, message } => fail PgError { code, message }
+            }
+        }
+    } else {
+        try {
+            Database.memory("postgres") catch {
+                std.sys.IoError { .. } => fail pg_err("XX000", "failed to initialize RNG for plan cache")
+            }
+        }
+    }
+    let db = match move db_res {
+        .Ok(d) => d
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bloodpg: startup error (${e.code}): ${e.message}")
+            return 1
+        }
+    }
+
+    if o.has_dump || o.export_to.len() > 0 {
+        let r: Result<(), std.sys.IoError> = try {
+            if o.export_to.len() > 0 { export_dir(db, o.export_to)? }
+            else if o.dump_target == "-" || o.dump_target.len() == 0 { export_pg_dump_to_stdout(db)? }
+            else { export_pg_dump_to_file(db, o.dump_target)? }
+        }
+        Database.release(move db)
+        if r is .Err(_) {
+            std.sys.Stdio.eprintln("bloodpg: could not write the dump")
+            return 1
+        }
+        return 0
+    }
+
+    if o.has_load {
+        let sess = SessionState.new(o.sync_on, 1, "postgres")
+        let r = try import_pg_dump_sql_file(db, mut sess, o.load_path)
+        Database.release(move db)
+        match r {
+            .Ok(rep) => {
+                for note in rep.notes { std.sys.Stdio.eprintln("bloodpg: note: not carried over: $note") }
+                std.sys.Stdio.eprintln("bloodpg: loaded '${o.load_path}' (${rep.rows} rows)")
+                return 0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodpg: load error (${e.code}): ${e.message}")
+                return 1
+            }
+        }
+    }
+
+    if o.has_exec {
+        let sess = SessionState.new(o.sync_on, 1, "postgres")
+        let res = try exec_sql(db, mut sess, o.exec_sql_arg, [])
+        let exit_code: u8 = match move res {
+            .Ok(results) => {
+                let text = format_results_tsv(results.view_of())
+                let _ = try std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())
+                0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("ERROR (${e.code}): ${e.message}")
+                1
+            }
+        }
+        Database.release(move db)
+        return exit_code
+    }
+
+    let srv_res = try serve_tcp(db, o.host, o.port, o.sync_on)
+    Database.release(move db)
+    match move srv_res {
+        .Ok(()) => 0
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bloodpg: TCP server failed to start or crashed")
+            1
         }
     }
 }

@@ -1,0 +1,574 @@
+namespace bloodpg
+
+/// Arbitrary-precision decimal with PostgreSQL `numeric` semantics.
+/// `digits` holds 0..9, most significant first, without leading zeros
+/// (empty for zero); the last `scale` digits are the fractional part.
+/// `special`: 0 finite, 1 NaN, 2 infinity (sign in `neg`).
+pub struct Dec {
+    pub neg: bool = false
+    pub digits: Vec<u8> = []
+    pub scale: u64 = 0
+    pub special: u8 = 0
+}
+
+const DEC_MAX_SCALE: u64 = 16383
+const DEC_MAX_INT_DIGITS: u64 = 131072
+
+priv fn dec_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+/// Parse PostgreSQL numeric input (sign, digits, fraction, exponent, NaN, Infinity). Exact.
+pub fn Dec.parse(raw: [u8]) -> Option<Dec> {
+    let i: u64 = 0
+    let n = raw.len()
+    while i < n && dec_is_space(raw[i]) { i += 1 }
+    while n > i && dec_is_space(raw[n - 1]) { n -= 1 }
+    if i >= n { return .None }
+    let neg = false
+    if raw[i] == '-' { neg = true; i += 1 } else if raw[i] == '+' { i += 1 }
+    let rest = raw[i..n]
+    if ascii_eq_ci(rest, "nan") {
+        return if neg { .None } else { .Some(Dec { special: 1 }) }
+    }
+    if ascii_eq_ci(rest, "infinity") || ascii_eq_ci(rest, "inf") { return .Some(Dec { neg, special: 2 }) }
+    let digits: Vec<u8> = Vec.with_capacity(n - i)
+    let scale: u64 = 0
+    let any = false
+    while i < n && raw[i] >= '0' && raw[i] <= '9' {
+        any = true
+        if digits.len() > 0 || raw[i] != '0' { digits.push(raw[i] - '0') }
+        i += 1
+    }
+    if i < n && raw[i] == '.' {
+        i += 1
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            any = true
+            if digits.len() > 0 || raw[i] != '0' { digits.push(raw[i] - '0') }
+            scale += 1
+            i += 1
+        }
+    }
+    if !any { return .None }
+    if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+        i += 1
+        let eneg = false
+        if i < n && (raw[i] == '-' || raw[i] == '+') { eneg = raw[i] == '-'; i += 1 }
+        if i >= n { return .None }
+        let e: u64 = 0
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            e = e * 10 + (raw[i] - '0').to_u64()
+            if e > 200000 { return .None }
+            i += 1
+        }
+        if eneg {
+            scale += e
+        } else if e <= scale {
+            scale -= e
+        } else {
+            let pad = e - scale
+            scale = 0
+            if digits.len() > 0 { for _ in 0..pad { digits.push(0) } }
+        }
+    }
+    if i != n { return .None }
+    let d = Dec { neg, digits, scale }
+    if d.scale > DEC_MAX_SCALE || (d.digits.len() > d.scale && d.digits.len() - d.scale > DEC_MAX_INT_DIGITS) { return .None }
+    d.normalize()
+    .Some(d)
+}
+
+/// Drop leading zeros and the sign of zero (PostgreSQL has no negative zero in numeric).
+priv fn Dec.normalize(mut d: Dec) {
+    let lead: u64 = 0
+    while lead < d.digits.len() && d.digits[lead] == 0 { lead += 1 }
+    if lead > 0 { d.digits = d.digits.slice(lead, d.digits.len()) }
+    if d.digits.len() == 0 { d.neg = false }
+}
+
+pub fn Dec.is_zero(d: Dec) -> bool { d.special == 0 && d.digits.len() == 0 }
+
+pub fn Dec.from_i64(v: i64) -> Dec {
+    let b = std.bytes.Bytes.with_capacity(24)
+    push_i64_fast(mut b, v)
+    Dec.parse(b.view_of()) ?? Dec {}
+}
+
+/// float8 -> numeric keeps 15 significant digits, exactly like PostgreSQL's cast.
+pub fn Dec.from_f64(f: f64) -> Dec {
+    if std.f64.is_nan(f) { return Dec { special: 1 } }
+    if std.f64.is_infinite(f) { return Dec { neg: f < 0.0, special: 2 } }
+    let d = Dec.parse(std.text.show(f)) ?? Dec {}
+    if d.digits.len() > 15 {
+        let drop = d.digits.len() - 15
+        if d.scale >= drop { d = d.round(d.scale.to_i64() - drop.to_i64()) }
+        else { d = d.round(-((drop - d.scale).to_i64())) }
+    }
+    // Strip insignificant trailing fraction zeros ("1000000.0" -> "1000000").
+    while d.scale > 0 && (d.digits.len() == 0 || d.digits[d.digits.len() - 1] == 0) {
+        if d.digits.len() > 0 { let _ = try d.digits.pop() }
+        d.scale -= 1
+    }
+    d
+}
+
+pub fn Dec.push_text(d: Dec, mut out: std.bytes.Bytes) {
+    if d.special == 1 { out.push_str("NaN"); return }
+    if d.neg { out.push_byte('-') }
+    if d.special == 2 { out.push_str("Infinity"); return }
+    let nd = d.digits.len()
+    if nd <= d.scale {
+        out.push_byte('0')
+    } else {
+        for i in 0..(nd - d.scale) { out.push_byte('0' + d.digits[i]) }
+    }
+    if d.scale > 0 {
+        out.push_byte('.')
+        if nd < d.scale { for _ in 0..(d.scale - nd) { out.push_byte('0') } }
+        let start = if nd > d.scale { nd - d.scale } else { 0 }
+        for i in start..nd { out.push_byte('0' + d.digits[i]) }
+    }
+}
+
+pub fn Dec.to_text(d: Dec) -> str {
+    let b = std.bytes.Bytes.with_capacity(d.digits.len() + 8)
+    d.push_text(mut b)
+    b.to_str() ?? "0"
+}
+
+pub fn Dec.to_f64(d: Dec) -> f64 {
+    if d.special == 1 { return std.f64.NAN }
+    if d.special == 2 { return if d.neg { std.f64.NEG_INFINITY } else { std.f64.INFINITY } }
+    std.num.parse_f64(d.to_text()) ?? 0.0
+}
+
+/// Round half away from zero to an integer; None when NaN/Infinity or out of i64 range.
+pub fn Dec.to_i64(d: Dec) -> Option<i64> {
+    if d.special != 0 { return .None }
+    (try std.num.parse_i64(d.round(0).to_text())).ok()
+}
+
+priv fn mag_cmp(a: [u8], b: [u8]) -> Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    std.bytes.cmp(a, b)
+}
+
+/// Digits rescaled to a larger scale (appends zeros).
+priv fn Dec.aligned(d: Dec, scale: u64) -> Vec<u8> {
+    let out = d.digits.clone()
+    if out.len() > 0 && scale > d.scale { for _ in 0..(scale - d.scale) { out.push(0) } }
+    out
+}
+
+pub fn Dec.cmp(a: Dec, b: Dec) -> Ordering {
+    // NaN sorts above everything and equals itself (PostgreSQL ordering).
+    if a.special == 1 || b.special == 1 {
+        if a.special == b.special { return .Equal }
+        return if a.special == 1 { .Greater } else { .Less }
+    }
+    if a.special == 2 || b.special == 2 {
+        let ra: i64 = if a.special == 2 { if a.neg { -1 } else { 1 } } else { 0 }
+        let rb: i64 = if b.special == 2 { if b.neg { -1 } else { 1 } } else { 0 }
+        return ra.cmp(rb)
+    }
+    if a.neg != b.neg { return if a.neg { .Less } else { .Greater } }
+    let s = if a.scale > b.scale { a.scale } else { b.scale }
+    let c = mag_cmp(a.aligned(s).view_of(), b.aligned(s).view_of())
+    if !a.neg { return c }
+    match c { .Less => .Greater, .Equal => .Equal, .Greater => .Less }
+}
+
+priv fn mag_add(a: [u8], b: [u8]) -> Vec<u8> {
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    let out: Vec<u8> = Vec.filled(n + 1, 0u8)
+    let carry: u8 = 0
+    for k in 0..n {
+        let s = carry
+        if k < a.len() { s += a[a.len() - 1 - k] }
+        if k < b.len() { s += b[b.len() - 1 - k] }
+        out[n - k] = s % 10
+        carry = s / 10
+    }
+    out[0] = carry
+    out
+}
+
+/// a - b for magnitudes with a >= b.
+priv fn mag_sub(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(a.len(), 0u8)
+    let borrow: u8 = 0
+    for k in 0..a.len() {
+        let x = a[a.len() - 1 - k]
+        let y = borrow + (if k < b.len() { b[b.len() - 1 - k] } else { 0 })
+        if x >= y { out[a.len() - 1 - k] = x - y; borrow = 0 }
+        else { out[a.len() - 1 - k] = x + 10 - y; borrow = 1 }
+    }
+    out
+}
+
+pub fn Dec.negate(d: Dec) -> Dec {
+    let r = Dec { neg: !d.neg, digits: d.digits.clone(), scale: d.scale, special: d.special }
+    if d.is_zero() || d.special == 1 { r.neg = false }
+    r
+}
+
+pub fn Dec.add(a: Dec, b: Dec) -> Dec {
+    if a.special == 1 || b.special == 1 { return Dec { special: 1 } }
+    if a.special == 2 || b.special == 2 {
+        if a.special == 2 && b.special == 2 && a.neg != b.neg { return Dec { special: 1 } }
+        return Dec { neg: if a.special == 2 { a.neg } else { b.neg }, special: 2 }
+    }
+    let s = if a.scale > b.scale { a.scale } else { b.scale }
+    let x = a.aligned(s)
+    let y = b.aligned(s)
+    let r = if a.neg == b.neg {
+        Dec { neg: a.neg, digits: mag_add(x.view_of(), y.view_of()), scale: s }
+    } else if mag_cmp(x.view_of(), y.view_of()) is .Less {
+        Dec { neg: b.neg, digits: mag_sub(y.view_of(), x.view_of()), scale: s }
+    } else {
+        Dec { neg: a.neg, digits: mag_sub(x.view_of(), y.view_of()), scale: s }
+    }
+    r.normalize()
+    r
+}
+
+pub fn Dec.sub(a: Dec, b: Dec) -> Dec { a.add(b.negate()) }
+
+pub fn Dec.mul(a: Dec, b: Dec) -> Dec {
+    if a.special == 1 || b.special == 1 { return Dec { special: 1 } }
+    if a.special == 2 || b.special == 2 {
+        if a.is_zero() || b.is_zero() { return Dec { special: 1 } }
+        return Dec { neg: a.neg != b.neg, special: 2 }
+    }
+    let la = a.digits.len()
+    let lb = b.digits.len()
+    let scale = a.scale + b.scale
+    if la == 0 || lb == 0 { return Dec { scale } }
+    let acc: Vec<u64> = Vec.filled(la + lb, 0u64)
+    for i in 0..la {
+        for j in 0..lb {
+            acc[i + j + 1] += (a.digits[i] * b.digits[j]).to_u64()
+        }
+    }
+    let out: Vec<u8> = Vec.filled(la + lb, 0u8)
+    let carry: u64 = 0
+    let k = la + lb
+    while k > 0 {
+        k -= 1
+        let v = acc[k] + carry
+        out[k] = (v % 10).to_u8()
+        carry = v / 10
+    }
+    let r = Dec { neg: a.neg != b.neg, digits: out, scale }
+    r.normalize()
+    if r.scale > DEC_MAX_SCALE { r = r.round(DEC_MAX_SCALE.to_i64()) }
+    r
+}
+
+/// Quotient and remainder of magnitudes (schoolbook, one decimal digit at a time).
+priv fn mag_divmod(num: [u8], den: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let q: Vec<u8> = Vec.with_capacity(num.len())
+    let rem: Vec<u8> = []
+    for d in num {
+        if rem.len() > 0 || d != 0 { rem.push(d) }
+        let qd: u8 = 0
+        while !(mag_cmp(rem.view_of(), den) is .Less) {
+            let t = mag_sub(rem.view_of(), den)
+            let z: u64 = 0
+            while z < t.len() && t[z] == 0 { z += 1 }
+            rem = t.slice(z, t.len())
+            qd += 1
+        }
+        q.push(qd)
+    }
+    (q, rem)
+}
+
+/// Weight (base-10000 exponent) and leading base-10000 digit, as numeric.c sees them.
+priv fn Dec.nbase_lead(d: Dec) -> (i64, u64) {
+    if d.digits.len() == 0 { return (0, 0) }
+    let e = d.digits.len().to_i64() - d.scale.to_i64() - 1
+    let w = if e >= 0 { e / 4 } else { -((3 - e) / 4) }
+    let take = (e - w * 4).to_u64() + 1
+    let v: u64 = 0
+    for i in 0..take { v = v * 10 + (if i < d.digits.len() { d.digits[i].to_u64() } else { 0 }) }
+    (w, v)
+}
+
+/// Division with PostgreSQL's result-scale rule. None on division by zero.
+pub fn Dec.div(a: Dec, b: Dec) -> Option<Dec> {
+    if a.special == 1 || b.special == 1 { return .Some(Dec { special: 1 }) }
+    if a.special == 2 {
+        if b.special == 2 { return .Some(Dec { special: 1 }) }
+        if b.is_zero() { return .None }
+        return .Some(Dec { neg: a.neg != b.neg, special: 2 })
+    }
+    if b.special == 2 { return .Some(Dec {}) }
+    if b.is_zero() { return .None }
+    let (wa, fa) = a.nbase_lead()
+    let (wb, fb) = b.nbase_lead()
+    let qw = wa - wb
+    if fa <= fb { qw -= 1 }
+    let rs: i64 = 16 - qw * 4
+    if a.scale.to_i64() > rs { rs = a.scale.to_i64() }
+    if b.scale.to_i64() > rs { rs = b.scale.to_i64() }
+    if rs < 0 { rs = 0 }
+    if rs > 1000 { rs = 1000 }
+    let rscale = rs.to_u64()
+    // num * 10^(rscale + b.scale) / (den * 10^a.scale)
+    let num = a.digits.clone()
+    let den = b.digits.clone()
+    if num.len() > 0 { for _ in 0..(rscale + b.scale) { num.push(0) } }
+    for _ in 0..a.scale { den.push(0) }
+    let (q, rem) = mag_divmod(num.view_of(), den.view_of())
+    let r = Dec { neg: a.neg != b.neg, digits: q, scale: rscale }
+    let twice = mag_add(rem.view_of(), rem.view_of())
+    let z: u64 = 0
+    while z < twice.len() && twice[z] == 0 { z += 1 }
+    if !(mag_cmp(twice[z..], den.view_of()) is .Less) {
+        r.digits = mag_add(r.digits.view_of(), b"\x01")
+    }
+    r.normalize()
+    .Some(r)
+}
+
+/// Remainder with the sign of the dividend. None on division by zero.
+pub fn Dec.rem(a: Dec, b: Dec) -> Option<Dec> {
+    if a.special != 0 || b.special == 1 { return .Some(Dec { special: 1 }) }
+    if b.special == 2 { return .Some(a.clone()) }
+    if b.is_zero() { return .None }
+    let s = if a.scale > b.scale { a.scale } else { b.scale }
+    let x = a.aligned(s)
+    let y = b.aligned(s)
+    let (_, rem) = mag_divmod(x.view_of(), y.view_of())
+    let r = Dec { neg: a.neg, digits: rem, scale: s }
+    r.normalize()
+    .Some(r)
+}
+
+/// Round half away from zero; `places` may be negative. The result has max(places, 0) fraction digits.
+pub fn Dec.round(d: Dec, places: i64) -> Dec {
+    d.adjust(places, true)
+}
+
+pub fn Dec.trunc(d: Dec, places: i64) -> Dec {
+    d.adjust(places, false)
+}
+
+priv fn Dec.adjust(d: Dec, places: i64, half_up: bool) -> Dec {
+    if d.special != 0 { return d.clone() }
+    let out_scale: u64 = if places > 0 { places.to_u64() } else { 0 }
+    if places >= d.scale.to_i64() {
+        return Dec { neg: d.neg, digits: d.aligned(out_scale), scale: out_scale }
+    }
+    let drop = (d.scale.to_i64() - places).to_u64()
+    let nd = d.digits.len()
+    let keep: Vec<u8> = if drop < nd { d.digits.slice(0, nd - drop) } else { [] }
+    if half_up && drop <= nd && d.digits[nd - drop] >= 5 {
+        keep = mag_add(keep.view_of(), b"\x01")
+    }
+    if places < 0 && keep.len() > 0 { for _ in 0..((-places).to_u64()) { keep.push(0) } }
+    let r = Dec { neg: d.neg, digits: keep, scale: out_scale }
+    r.normalize()
+    r
+}
+
+pub fn Dec.floor(d: Dec) -> Dec {
+    let t = d.trunc(0)
+    if d.special == 0 && d.neg && !(t.cmp(d) is .Equal) { t.sub(Dec.from_i64(1)) } else { t }
+}
+
+pub fn Dec.ceil(d: Dec) -> Dec {
+    let t = d.trunc(0)
+    if d.special == 0 && !d.neg && !(t.cmp(d) is .Equal) { t.add(Dec.from_i64(1)) } else { t }
+}
+
+/// PostgreSQL binary wire format: ndigits, weight, sign, dscale, then base-10000 digits.
+pub fn Dec.push_pg_binary(d: Dec, mut out: std.bytes.Bytes) {
+    if d.special != 0 {
+        out.push_u16_be(0)
+        out.push_u16_be(0)
+        out.push_u16_be(if d.special == 1 { 0xC000 } else if d.neg { 0xF000 } else { 0xD000 })
+        out.push_u16_be(0)
+        return
+    }
+    // Pad both ends so that every group of four digits is aligned to the decimal point.
+    let ds: Vec<u8> = []
+    let int_len: u64 = if d.digits.len() > d.scale { d.digits.len() - d.scale } else { 0 }
+    for _ in 0..((4 - int_len % 4) % 4) { ds.push(0) }
+    if d.digits.len() < d.scale { for _ in 0..(d.scale - d.digits.len()) { ds.push(0) } }
+    for x in d.digits { ds.push(x) }
+    for _ in 0..((4 - d.scale % 4) % 4) { ds.push(0) }
+    let groups: Vec<u16> = []
+    let i: u64 = 0
+    while i + 4 <= ds.len() {
+        groups.push(ds[i].to_u16() * 1000 + ds[i + 1].to_u16() * 100 + ds[i + 2].to_u16() * 10 + ds[i + 3].to_u16())
+        i += 4
+    }
+    let weight: i64 = ((int_len + 3) / 4).to_i64() - 1
+    let lo: u64 = 0
+    while lo < groups.len() && groups[lo] == 0 { lo += 1; weight -= 1 }
+    let hi = groups.len()
+    while hi > lo && groups[hi - 1] == 0 { hi -= 1 }
+    if lo == hi { weight = 0 }
+    out.push_u16_be((hi - lo).to_u16())
+    out.push_u16_be(weight.to_i16().to_u16())
+    out.push_u16_be(if d.neg { 0x4000 } else { 0 })
+    out.push_u16_be(d.scale.to_u16())
+    for g in lo..hi { out.push_u16_be(groups[g]) }
+}
+
+pub fn Dec.from_pg_binary(raw: [u8]) -> Option<Dec> {
+    if raw.len() < 8 || raw.len() % 2 != 0 { return .None }
+    let n = be16(raw, 0).to_u64()
+    let sign = be16(raw, 4)
+    if sign == 0xC000 { return .Some(Dec { special: 1 }) }
+    if sign == 0xD000 || sign == 0xF000 { return .Some(Dec { neg: sign == 0xF000, special: 2 }) }
+    if raw.len() != 8 + n * 2 || (sign != 0 && sign != 0x4000) { return .None }
+    let weight = be16(raw, 2).to_i16().to_i64()
+    let dscale = be16(raw, 6).to_u64()
+    let ds: Vec<u8> = []
+    for i in 0..n {
+        let g = be16(raw, 8 + i * 2)
+        if g > 9999 { return .None }
+        ds.push((g / 1000).to_u8())
+        ds.push((g / 100 % 10).to_u8())
+        ds.push((g / 10 % 10).to_u8())
+        ds.push((g % 10).to_u8())
+    }
+    // Digits after the decimal point; negative means trailing integer zeros were dropped.
+    let frac = (n.to_i64() - 1 - weight) * 4
+    while frac < 0 { ds.push(0); frac += 1 }
+    let d = Dec { neg: sign == 0x4000, digits: ds, scale: frac.to_u64() }
+    d.normalize()
+    .Some(d.trunc(dscale.to_i64()))
+}
+
+priv fn be16(raw: [u8], at: u64) -> u16 { (raw[at].to_u16() << 8) | raw[at + 1].to_u16() }
+
+/// Canonical numeric text for raw input, or None when it is not a valid numeric.
+pub fn canonical_numeric(raw: [u8]) -> Option<str> {
+    match Dec.parse(raw) {
+        .Some(d) => .Some(d.to_text())
+        .None => .None
+    }
+}
+
+priv fn dec_of(s: str) -> Dec { Dec.parse(s) ?? Dec {} }
+
+/// Split a shortest-roundtrip float rendering into (negative, significant digits, exponent of the first digit).
+priv fn float_parts(s: [u8]) -> (bool, Vec<u8>, i64) {
+    let neg = false
+    let i: u64 = 0
+    if s.len() > 0 && s[0] == '-' { neg = true; i = 1 }
+    let ds: Vec<u8> = []
+    let point: i64 = -1
+    let e: i64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '.' { point = ds.len().to_i64() }
+        else if c == 'e' || c == 'E' {
+            e = std.num.parse_i64(std.text.from_utf8_slice(s[i + 1..]) ?? "0") ?? 0
+            break
+        } else if c >= '0' && c <= '9' { ds.push(c) }
+        i += 1
+    }
+    if point < 0 { point = ds.len().to_i64() }
+    let lead: u64 = 0
+    while lead < ds.len() && ds[lead] == '0' { lead += 1 }
+    if lead == ds.len() { return (neg, [], 0) }
+    let end = ds.len()
+    while end > lead && ds[end - 1] == '0' { end -= 1 }
+    (neg, ds.slice(lead, end), point - lead.to_i64() - 1 + e)
+}
+
+priv fn push_float_pg(shown: str, sci_from: i64, mut out: std.bytes.Bytes) {
+    let (neg, ds, e) = float_parts(shown)
+    if neg { out.push_byte('-') }
+    if ds.len() == 0 { out.push_byte('0'); return }
+    if e < -4 || e >= sci_from {
+        out.push_byte(ds[0])
+        if ds.len() > 1 { out.push_byte('.'); out.push_bytes(ds[1..]) }
+        out.push_byte('e')
+        out.push_byte(if e < 0 { '-' } else { '+' })
+        let ae = if e < 0 { -e } else { e }
+        if ae < 10 { out.push_byte('0') }
+        out.push_i64(ae)
+        return
+    }
+    if e < 0 {
+        out.push_str("0.")
+        for _ in 0..((-e - 1).to_u64()) { out.push_byte('0') }
+        out.push_bytes(ds.view_of())
+        return
+    }
+    let int_len = e.to_u64() + 1
+    for k in 0..int_len { out.push_byte(if k < ds.len() { ds[k] } else { '0' }) }
+    if ds.len() > int_len { out.push_byte('.'); out.push_bytes(ds[int_len..]) }
+}
+
+/// float8 output identical to PostgreSQL (shortest round-trip digits, `%g`-style layout).
+pub fn push_f64_pg(f: f64, mut out: std.bytes.Bytes) {
+    if std.f64.is_nan(f) { out.push_str("NaN") }
+    else if std.f64.is_infinite(f) { out.push_str(if f < 0.0 { "-Infinity" } else { "Infinity" }) }
+    else { push_float_pg(std.text.show(f), 15, mut out) }
+}
+
+/// float4 output identical to PostgreSQL.
+pub fn push_f32_pg(f: f64, mut out: std.bytes.Bytes) {
+    if std.f64.is_nan(f) { out.push_str("NaN") }
+    else if std.f64.is_infinite(f) { out.push_str(if f < 0.0 { "-Infinity" } else { "Infinity" }) }
+    else { push_float_pg(std.text.show(f.to_f32()), 6, mut out) }
+}
+
+pub fn f64_text(f: f64) -> str {
+    let b = std.bytes.Bytes.with_capacity(32)
+    push_f64_pg(f, mut b)
+    b.to_str() ?? "0"
+}
+
+/// PostgreSQL float input including NaN/Infinity spellings. None when malformed or out of range.
+pub fn parse_float_pg(raw: [u8]) -> Option<f64> {
+    let s = (std.text.from_utf8_slice(raw) ?? "").trim()
+    if ascii_eq_ci(s, "nan") { return .Some(std.f64.NAN) }
+    if ascii_eq_ci(s, "infinity") || ascii_eq_ci(s, "+infinity") || ascii_eq_ci(s, "inf") || ascii_eq_ci(s, "+inf") { return .Some(std.f64.INFINITY) }
+    if ascii_eq_ci(s, "-infinity") || ascii_eq_ci(s, "-inf") { return .Some(std.f64.NEG_INFINITY) }
+    let r: Option<f64> = (try std.num.parse_f64(s)).ok()
+    if r is .Some(f) && (std.f64.is_infinite(f) || std.f64.is_nan(f)) { return .None }
+    r
+}
+
+priv fn t_dec(s: str) -> Dec { Dec.parse(s) ?? Dec { special: 1 } }
+priv fn t_num(s: str) -> str { canonical_numeric(s) ?? "ERR" }
+priv fn t_div(a: str, b: str) -> str {
+    match t_dec(a).div(t_dec(b)) { .Some(r) => r.to_text(), .None => "DIV0" }
+}
+priv fn t_f32(f: f32) -> str {
+    let b = std.bytes.Bytes.new()
+    push_f32_pg(f.to_f64(), mut b)
+    b.to_str() ?? ""
+}
+
+test "numeric: exact arithmetic, scale rules and float text match PostgreSQL" {
+    assert(t_num("  -0012.3400 ") == "-12.3400" && t_num(".5") == "0.5" && t_num("5.") == "5" && t_num("-0.00") == "0.00")
+    assert(t_num("1.5e3") == "1500" && t_num("12e-4") == "0.0012" && t_num("1e-3") == "0.001" && t_num("nan") == "NaN" && t_num("-inf") == "-Infinity")
+    assert(t_num("1.2.3") == "ERR" && t_num("") == "ERR" && t_num("1e") == "ERR" && t_num("abc") == "ERR")
+    assert(t_dec("0.1").add(t_dec("0.2")).to_text() == "0.3" && t_dec("1.10").sub(t_dec("1.1")).to_text() == "0.00")
+    assert(t_dec("12345678901234567890.12345").add(t_dec("0.00005")).to_text() == "12345678901234567890.12350")
+    assert(t_dec("-1.5").mul(t_dec("2.25")).to_text() == "-3.375" && t_dec("99999999999").mul(t_dec("99999999999")).to_text() == "9999999999800000000001")
+    assert(t_div("15.31", "4") == "3.8275000000000000" && t_div("1", "3") == "0.33333333333333333333" && t_div("2", "3") == "0.66666666666666666667")
+    assert(t_div("100", "7") == "14.2857142857142857" && t_div("1", "0") == "DIV0" && t_div("344453", "1000000") == "0.34445300000000000000")
+    assert(t_dec("1.005").round(2).to_text() == "1.01" && t_dec("-2.5").round(0).to_text() == "-3" && t_dec("0.4").round(0).to_text() == "0")
+    assert(t_dec("1255").round(-1).to_text() == "1260" && t_dec("9.99").round(1).to_text() == "10.0" && t_dec("0.05").round(1).to_text() == "0.1" && t_dec("0.04").round(1).to_text() == "0.0")
+    assert(t_dec("-1.5").floor().to_text() == "-2" && t_dec("-1.5").ceil().to_text() == "-1" && t_dec("1.5").ceil().to_text() == "2")
+    assert(t_dec("10").cmp(t_dec("9")) is .Greater && t_dec("-10").cmp(t_dec("9")) is .Less && t_dec("1.0").cmp(t_dec("1.00")) is .Equal && t_dec("nan").cmp(t_dec("inf")) is .Greater)
+    match t_dec("-7.5").rem(t_dec("2")) { .Some(r) => assert(r.to_text() == "-1.5"), .None => assert(false) }
+    assert(Dec.from_f64(0.1).to_text() == "0.1" && Dec.from_f64(1.0e6).to_text() == "1000000")
+    assert(f64_text(1.0e20) == "1e+20" && f64_text(1.0e-7) == "1e-07" && f64_text(1.0e15) == "1e+15" && f64_text(1.0e14) == "100000000000000")
+    assert(f64_text(1.2345678901234568e17) == "1.2345678901234568e+17" && f64_text(0.0001) == "0.0001" && f64_text(-0.0) == "-0" && f64_text(5.0e-324) == "5e-324")
+    for t in ["0", "0.00", "1", "-12.340", "10000", "123456789.0001", "0.00001234", "99990000", "NaN", "-Infinity"] {
+        let b = std.bytes.Bytes.new()
+        t_dec(t).push_pg_binary(mut b)
+        match Dec.from_pg_binary(b.view_of()) { .Some(d) => assert(d.to_text() == t), .None => assert(false) }
+    }
+    assert(f64_text(123.25) == "123.25" && f64_text(100.0) == "100" && f64_text(0.0) == "0")
+    assert(t_f32(0.1f32) == "0.1" && t_f32(16777216.0f32) == "1.6777216e+07" && t_f32(1.0e6f32) == "1e+06" && t_f32(100000.0f32) == "100000")
+}

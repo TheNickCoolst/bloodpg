@@ -21,6 +21,13 @@ pub const WAL_ADD_PK: u8 = 14
 pub const WAL_DROP_COLUMN: u8 = 15
 pub const WAL_RENAME_COLUMN: u8 = 16
 pub const WAL_RENAME_TABLE: u8 = 17
+pub const WAL_SET_SERIAL: u8 = 18
+pub const WAL_SET_COL_DEF: u8 = 19
+/// Insert carrying the exact row position: [table:u32][global_row:u64][ncols:u32][values].
+/// Updates and deletes address rows by position, so recovery must rebuild identical positions.
+pub const WAL_INSERT_AT: u8 = 20
+/// Index over any number of columns: [id][table][ncols][cols..][unique][kind][primary][name].
+pub const WAL_CREATE_INDEX2: u8 = 21
 
 /// Frame one WAL record into `out`:
 /// [magic:u32le][lsn:u64le][tx_id:u64le][op:u8][len:u32le][crc32c:u32le][payload]
@@ -253,7 +260,7 @@ pub fn s_atomic_add_u32(s: Shared<Atomic<u32>>, val: u32, order: std.sync.Orderi
     Shared.with(s) { a => a.fetch_add(val, order) }
 }
 
-/// Append a batch of framed WAL records (LSNs patched automatically) and optionally group-commit fsync.
+/// Append framed WAL records and optionally group-commit fsync them.
 /// Returns the end LSN of the appended batch.
 pub fn WalWriter.append(
     w: WalWriter,
@@ -263,54 +270,51 @@ pub fn WalWriter.append(
     if batch.len() == 0 {
         return s_atomic_load_u64(w.durable_lsn, .Acquire)
     }
+    let target_lsn = w.append_buffered(mut batch)
+    if target_lsn == 0 { return 0 }
+    w.settle(target_lsn, sync_override)?
+    target_lsn
+}
 
-    let enabled = false
+/// Fix the position of a batch in the WAL without any I/O (safe while holding a row lock).
+/// Returns the end LSN, or 0 when this database keeps no WAL.
+pub fn WalWriter.append_buffered(w: WalWriter, mut batch: std.bytes.Bytes) -> u64 {
     let target_lsn: u64 = 0
+    Shared.with_mutex(w.core) { mut c =>
+        if !c.enabled { return }
+        target_lsn = patch_wal_batch(mut batch, c.next_lsn)
+        c.pending.push_bytes(batch.view_of())
+        c.next_lsn = target_lsn
+        c.commits_total += 1
+    }
+    target_lsn
+}
+
+/// Write (and with sync, fsync) the WAL up to `target_lsn` according to the commit mode.
+pub fn WalWriter.settle(w: WalWriter, target_lsn: u64, sync_override: Option<bool>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let do_sync = false
     let become_leader = false
+    let leader_end: u64 = 0
     let leader_buf = std.bytes.Bytes.new()
     let sync_mode: std.os.SyncMode = .Ordered
-
     Shared.with_mutex(w.core) { mut c =>
-        if !c.enabled {
-            enabled = false
-            return
-        }
-        enabled = true
-        let base = c.next_lsn
-        let end_lsn = patch_wal_batch(mut batch, base)
-        c.pending.push_bytes(batch.view_of())
-        c.next_lsn = end_lsn
-        c.commits_total += 1
-        target_lsn = end_lsn
         do_sync = sync_override ?? c.default_sync
         sync_mode = c.sync_mode
-
         // Flush immediately if sync requested, or if async buffer exceeded 64KB
-        let want_flush = do_sync || c.pending.len() >= 65536
+        let want_flush = (do_sync && s_atomic_load_u64(w.durable_lsn, .Acquire) < target_lsn && c.pending.len() > 0) || c.pending.len() >= 65536
         if want_flush && !c.flushing {
             become_leader = true
             c.flushing = true
+            leader_end = c.next_lsn
             leader_buf = std.mem.replace(mut c.pending, std.mem.replace(mut c.spare, std.bytes.Bytes.new()))
         }
     }
-
-    if !enabled { return 0 }
-
-    if become_leader {
-        w.flush_as_leader(mut leader_buf, target_lsn, do_sync, sync_mode)?
-        return target_lsn
-    }
-
-    if !do_sync {
-        return target_lsn
-    }
+    if become_leader { w.flush_as_leader(mut leader_buf, leader_end, do_sync, sync_mode)? }
+    if !do_sync { return }
 
     // Follower waits for current leader to finish; if leader finished without covering target_lsn, elect self.
     loop {
-        if s_atomic_load_u64(w.durable_lsn, .Acquire) >= target_lsn {
-            return target_lsn
-        }
+        if s_atomic_load_u64(w.durable_lsn, .Acquire) >= target_lsn { return }
         let my_flags: Vec<Shared<std.sync.WaitFlag>> = Vec.new_linear()
         let take_lead = false
         let lbuf = std.bytes.Bytes.new()
@@ -351,7 +355,7 @@ pub fn WalWriter.append(
             if s_atomic_load_u64(w.durable_lsn, .Acquire) < target_lsn {
                 w.sync_only(target_lsn, sync_mode)?
             }
-            return target_lsn
+            return
         }
     }
 }
@@ -485,6 +489,7 @@ pub fn WalWriter.flush_all(w: WalWriter) needs { std.sys.Fs } fails { std.sys.Io
 }
 
 /// Reset and truncate the WAL file after a completed durable checkpoint.
+/// Only valid while the checkpoint gate is closed: records appended after `new_lsn` would be lost.
 pub fn WalWriter.truncate_after_checkpoint(w: WalWriter, new_lsn: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     loop {
         w.flush_all()?

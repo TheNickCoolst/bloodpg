@@ -20,8 +20,52 @@ Options:
 - `--port PORT` / `-p PORT` — Listen TCP port (default: `5433`)
 - `--sync on|off` — Default `synchronous_commit` mode (default: `on`)
 - `--exec SQL` / `-c SQL` — Run SQL statement(s) and exit
+- `--dump FILE|-` — Write a PostgreSQL SQL dump to `FILE` or stdout (`-`)
+- `--load FILE` — Load a PostgreSQL SQL dump into `--data DIR`
+- `--export OUT` — Write `schema.json` and one COPY file per table to directory `OUT`
 - `--version` / `-V` — Print version and exit
 - `--help` / `-h` — Show help and exit
+
+A data directory can only be used by one bloodpg process at a time (`bloodpg.lock`).
+
+## Switch between PostgreSQL and bloodpg
+
+[`scripts/pg_switch.py`](scripts/pg_switch.py) moves a database in either direction. It needs Python 3.8+ and the
+PostgreSQL client tools (`psql`, `pg_dump`, `pg_restore`). Stop the application and the bloodpg server first
+(`psql -p 5433 -c shutdown`).
+
+```sh
+# PostgreSQL -> bloodpg
+./scripts/pg_switch.py to-bloodpg --pg "postgresql://user@host:5432/mydb" --data ./pgdata
+
+# bloodpg -> PostgreSQL (the original database, or an empty one)
+./scripts/pg_switch.py to-pg --pg "postgresql://user@host:5432/mydb" --data ./pgdata
+
+# compare both sides without changing anything
+./scripts/pg_switch.py verify --pg "postgresql://user@host:5432/mydb" --data ./pgdata
+```
+
+What it guarantees:
+
+- Every row of every table is compared before anything is switched. A difference stops the switch.
+- `to-bloodpg` does not change PostgreSQL. It loads into a new directory and renames it into place at the end;
+  an existing directory is kept as `*.bak-<time>`. A full `pg_dump` archive is stored next to it.
+- `to-pg` replaces only rows, inside one transaction that is checked before `COMMIT`. Views, functions, triggers,
+  foreign keys, checks and grants stay as they are. If a row violates a constraint, PostgreSQL rolls back completely.
+- `to-pg` refuses if PostgreSQL was modified after the switch (`--overwrite-changed` overrides this, after a backup).
+- Tables and columns created on bloodpg are created in PostgreSQL too. Columns dropped on bloodpg need `--drop-columns`.
+
+While a database runs on bloodpg, `CHECK` and `FOREIGN KEY` constraints, partial or expression unique indexes, triggers,
+views and functions are not active. `to-bloodpg` lists them. PostgreSQL checks all rows against them on the way back.
+
+`to-bloodpg` refuses databases it cannot hold completely: partitioned or foreign tables, table inheritance, generated
+columns, tables outside schema `public`, large objects, and sequences that are shared or do not count in steps of one.
+
+## Differences from PostgreSQL
+
+- DDL takes effect immediately. `DROP TABLE` and `DROP COLUMN` on tables with rows are refused inside a transaction block.
+- Types without native support (enums, arrays, `json`, `time`, `interval`, ...) are stored as text exactly as written.
+- `COPY` supports the text format only.
 
 ## Test & Check
 

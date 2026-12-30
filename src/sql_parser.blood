@@ -53,6 +53,41 @@ priv fn Parser.expect(mut p: Parser, kind: TokKind) fails { PgError } {
     p.pos += 1
 }
 
+priv fn Parser.at_str(p: Parser) -> bool { p.at(.StrLit) || p.at(.EscStrLit) }
+
+priv fn Parser.eat_str(mut p: Parser, src: [u8]) -> str fails { PgError } {
+    let t = p.cur()
+    p.pos += 1
+    if t.kind == .EscStrLit { unescape_sql_estr(src[t.start..t.end])? }
+    else if t.kind == .StrLit { unescape_sql_str(src[t.start..t.end])? }
+    else { fail pg_err("42601", "syntax error: expected string literal") }
+}
+
+priv fn Parser.skip_stmt(mut p: Parser) {
+    while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
+}
+
+/// Skip a parenthesised group; the cursor is on the opening parenthesis.
+priv fn Parser.skip_parens(mut p: Parser) fails { PgError } {
+    p.expect(.LParen)?
+    let depth: u64 = 1
+    while depth > 0 {
+        if p.at(.Eof) { fail pg_err("42601", "syntax error: unbalanced parentheses") }
+        if p.at(.LParen) { depth += 1 }
+        else if p.at(.RParen) { depth -= 1 }
+        p.pos += 1
+    }
+}
+
+/// Exact source text between two token positions. The token before `from` and the token at `to`
+/// must not be string literals (their offsets exclude the quotes).
+priv fn Parser.text_between(p: Parser, src: [u8], from: u64, to: u64) -> str {
+    let end = if p.tokens[to].kind == .Eof { src.len() } else { p.tokens[to].start }
+    if p.tokens[to].kind == .QuotedIdent { end -= 1 }
+    let lo = if from == 0 { 0 } else { p.tokens[from - 1].end }
+    (std.text.from_utf8_slice(src[lo..end]) ?? "").trim().clone()
+}
+
 priv fn Parser.tok_text(p: Parser, src: [u8], t: Token) -> str fails { PgError } {
     let _ = p
     std.text.from_utf8_slice(src[t.start..t.end]) catch {
@@ -68,7 +103,7 @@ priv fn Parser.parse_ident_lower(mut p: Parser, src: [u8]) -> str fails { PgErro
         to_ascii_lower(s)
     } else if t.kind == .QuotedIdent {
         p.pos += 1
-        p.tok_text(src, t)?
+        p.tok_text(src, t)?.replace("\"\"", "\"")
     } else {
         fail pg_err("42601", "syntax error: expected identifier")
     }
@@ -193,7 +228,10 @@ priv fn Parser.parse_stmt(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
         let inner = p.parse_stmt(src)?
         return .Explain { analyze, inner: Box.new(move inner) }
     }
-    if p.at_kw(src, "DEALLOCATE") || p.at_kw(src, "CLOSE") || p.at_kw(src, "LISTEN") || p.at_kw(src, "UNLISTEN") {
+    if p.at_kw(src, "DEALLOCATE") || p.at_kw(src, "CLOSE") || p.at_kw(src, "LISTEN") || p.at_kw(src, "UNLISTEN")
+        || p.at_kw(src, "COMMENT") || p.at_kw(src, "GRANT") || p.at_kw(src, "REVOKE")
+        || p.at_kw(src, "LOCK") || p.at_kw(src, "CLUSTER") || p.at_kw(src, "REINDEX")
+        || p.at_kw(src, "SECURITY") || p.at_kw(src, "NOTIFY") || p.at_kw(src, "PREPARE") {
         while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
         return .Empty
     }
@@ -239,8 +277,9 @@ priv fn Parser.parse_set(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
     while !p.at(.Semi) && !p.at(.Eof) {
         let t = p.cur()
         if val.len() > 0 && !p.at(.Comma) { val.push(" ") }
-        if t.kind == .StrLit {
-            val.push(unescape_sql_str(src[t.start..t.end])?)
+        if p.at_str() {
+            val.push(p.eat_str(src)?)
+            continue
         } else if t.kind == .Comma {
             val.push(",")
         } else {
@@ -251,79 +290,196 @@ priv fn Parser.parse_set(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
     .Set { name, value: val }
 }
 
-priv fn Parser.parse_type_name(mut p: Parser, src: [u8]) -> (TypeId, bool) fails { PgError } {
+/// A parsed SQL type: storage type, serial flag, and the declared text when it says more than the storage type.
+pub struct SqlType {
+    pub ty: TypeId
+    pub serial: bool = false
+    pub decl: str = ""
+}
+
+/// Optional `(a[, b])` after a type name, normalised without spaces.
+priv fn Parser.parse_type_mods(mut p: Parser, src: [u8]) -> Vec<str> fails { PgError } {
+    let mods: Vec<str> = []
+    if !p.at(.LParen) { return mods }
+    p.pos += 1
+    let neg = false
+    while !p.at(.RParen) {
+        if p.at(.Eof) { fail pg_err("42601", "syntax error in type modifier") }
+        if p.at(.Minus) { neg = true }
+        else if !p.at(.Comma) {
+            let t = p.tok_text(src, p.cur())?
+            mods.push(if neg { "-$t" } else { t })
+            neg = false
+        }
+        p.pos += 1
+    }
+    p.pos += 1
+    mods
+}
+
+priv fn Parser.parse_type_name(mut p: Parser, src: [u8]) -> SqlType fails { PgError } {
+    let quoted = p.at(.QuotedIdent)
     let name = p.parse_ident_lower(src)?
+    let schema: str = ""
     if p.at(.Dot) {
         p.pos += 1
+        schema = name
+        quoted = p.at(.QuotedIdent)
         name = p.parse_ident_lower(src)?
+        if schema == "pg_catalog" { schema = "" }
     }
-    let is_serial = false
-    let ty: TypeId = if name == "int" || name == "integer" || name == "int4" || name == "oid" || name == "regtype" || name == "regclass" {
-        .Int4
-    } else if name == "bigint" || name == "int8" {
-        .Int8
-    } else if name == "smallint" || name == "int2" {
-        .Int2
-    } else if name == "serial" || name == "serial4" {
-        is_serial = true
-        .Int4
-    } else if name == "bigserial" || name == "serial8" {
-        is_serial = true
-        .Int8
-    } else if name == "text" || name == "varchar" || name == "char" || name == "character" || name == "bpchar" || name == "name" || name == "uuid" || name == "json" || name == "jsonb" || name == "interval" {
-        if p.eat_kw(src, "VARYING") {}
-        .Text
-    } else if name == "bool" || name == "boolean" {
-        .Bool
-    } else if name == "real" || name == "float4" {
-        .Float4
-    } else if name == "double" {
-        let _ = p.eat_kw(src, "PRECISION")
-        .Float8
-    } else if name == "float" || name == "float8" {
-        .Float8
-    } else if name == "numeric" || name == "decimal" {
-        .Numeric
-    } else if name == "bytea" {
-        .Bytea
-    } else if name == "date" {
-        .Date
-    } else if name == "timestamp" || name == "timestamptz" {
-        if p.eat_kw(src, "WITH") || p.eat_kw(src, "WITHOUT") {
-            let _ = p.eat_kw(src, "TIME")
-            let _ = p.eat_kw(src, "ZONE")
-        }
-        .Timestamp
+    let out = SqlType { ty: .Text }
+    if quoted || schema.len() > 0 {
+        let q = if quoted { "\"${name.replace("\"", "\"\"")}\"" } else { name }
+        out.decl = if schema.len() > 0 { "$schema.$q" } else { q }
+        let mods = p.parse_type_mods(src)?
+        if mods.len() > 0 { out.decl = "${out.decl}(${std.text.join(mods, ",")})" }
     } else {
-        .Text
+        match name {
+            "int" | "integer" | "int4" => out.ty = .Int4
+            "regtype" | "regclass" | "regproc" | "regnamespace" => out.ty = .Int4
+            "oid" => { out.ty = .Int8; out.decl = "oid" }
+            "bigint" | "int8" => out.ty = .Int8
+            "smallint" | "int2" => out.ty = .Int2
+            "serial" | "serial4" => { out.ty = .Int4; out.serial = true }
+            "bigserial" | "serial8" => { out.ty = .Int8; out.serial = true }
+            "smallserial" | "serial2" => { out.ty = .Int2; out.serial = true }
+            "text" => ()
+            "varchar" | "char" | "character" | "bpchar" | "nchar" => {
+                let var = name == "varchar" || p.eat_kw(src, "VARYING")
+                let mods = p.parse_type_mods(src)?
+                out.decl = if var {
+                    if mods.len() > 0 { "character varying(${mods[0]})" } else { "character varying" }
+                } else if mods.len() > 0 { "character(${mods[0]})" }
+                else if name == "bpchar" { "bpchar" } else { "character(1)" }
+            }
+            "bool" | "boolean" => out.ty = .Bool
+            "real" | "float4" => out.ty = .Float4
+            "float8" => out.ty = .Float8
+            "double" => { let _ = p.eat_kw(src, "PRECISION"); out.ty = .Float8 }
+            "float" => {
+                let mods = p.parse_type_mods(src)?
+                out.ty = if mods.len() > 0 && ((try std.num.parse_i64(mods[0])).ok() ?? 53) < 25 { .Float4 } else { .Float8 }
+            }
+            "numeric" | "decimal" | "dec" => {
+                out.ty = .Numeric
+                let mods = p.parse_type_mods(src)?
+                if mods.len() > 0 { out.decl = "numeric(${mods[0]},${if mods.len() > 1 { mods[1] } else { "0" }})" }
+            }
+            "bytea" => out.ty = .Bytea
+            "date" => out.ty = .Date
+            "timestamp" | "timestamptz" | "time" | "timetz" => {
+                let mods = p.parse_type_mods(src)?
+                let tz = name.ends_with("tz")
+                if p.at_kw(src, "WITH") || p.at_kw(src, "WITHOUT") {
+                    tz = p.at_kw(src, "WITH")
+                    p.pos += 1
+                    p.expect_kw(src, "TIME")?
+                    p.expect_kw(src, "ZONE")?
+                }
+                let is_ts = name.starts_with("timestamp")
+                let prec = if mods.len() > 0 { "(${mods[0]})" } else { "" }
+                let full = "${if is_ts { "timestamp" } else { "time" }}$prec ${if tz { "with" } else { "without" }} time zone"
+                if is_ts { out.ty = if tz { .Timestamptz } else { .Timestamp } }
+                if !is_ts || prec.len() > 0 { out.decl = full }
+            }
+            "interval" => {
+                let d: str = "interval"
+                while p.at_kw(src, "YEAR") || p.at_kw(src, "MONTH") || p.at_kw(src, "DAY") || p.at_kw(src, "HOUR") || p.at_kw(src, "MINUTE") || p.at_kw(src, "SECOND") || p.at_kw(src, "TO") {
+                    d.push(" ${to_ascii_lower(p.tok_text(src, p.cur())?)}")
+                    p.pos += 1
+                }
+                let mods = p.parse_type_mods(src)?
+                if mods.len() > 0 { d.push("(${mods[0]})") }
+                out.decl = d
+            }
+            _ => {
+                let d: str = name.clone()
+                if name == "bit" && p.eat_kw(src, "VARYING") { d.push(" varying") }
+                let mods = p.parse_type_mods(src)?
+                if mods.len() > 0 { d.push("(${std.text.join(mods, ",")})") }
+                out.decl = d
+            }
+        }
     }
-    // Skip optional precision/length e.g. varchar(100), numeric(10, 2), char(84)
-    if p.at(.LParen) {
-        p.pos += 1
-        while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
-        p.expect(.RParen)?
-    }
-    // Consume optional array suffix e.g. int2[], text[]
+    // Arrays are kept in their PostgreSQL text form.
+    let dims: str = ""
     while p.at(.LBracket) {
         p.pos += 1
+        if p.at(.IntLit) { p.pos += 1 }
         p.expect(.RBracket)?
-        ty = .Text
+        dims.push("[]")
     }
-    (ty, is_serial)
+    if p.eat_kw(src, "ARRAY") { dims.push("[]") }
+    if dims.len() > 0 {
+        let base = if out.decl.len() > 0 { out.decl.clone() } else { out.ty.sql_name().clone() }
+        out = SqlType { ty: .Text, decl: "$base$dims" }
+    }
+    out
+}
+
+/// `expr::type`, keeping length and precision (`'1.005'::numeric(4,2)`, `'abc'::varchar(2)`).
+priv fn make_cast(move e: Expr, t: SqlType) -> Expr {
+    let c = ColDef { name: "", ty: t.ty }
+    c.set_decl(t.decl)
+    let base: Expr = .Cast { expr: Box.new(move e), ty: t.ty }
+    if c.sem == SEM_NONE { return base }
+    .Call { name: "__typmod__", args: [move base, .Lit(.Int(c.sem.to_i64())), .Lit(.Int(c.mod_a)), .Lit(.Int(c.mod_b))], distinct: false, star_arg: false }
+}
+
+/// Literal value behind casts and signs (`'x'::text`, `(-1)`, `'0'::numeric(10,2)`), if the expression is one.
+priv fn const_value(e: Expr) -> Option<Value> {
+    match e {
+        .Lit(v) => .Some(v.clone())
+        .Cast { expr, ty } => match const_value(expr.view()) {
+            .Some(v) => (try coerce_value(v, ty)).ok()
+            .None => .None
+        }
+        .Call { name, args, distinct: _, star_arg: _ } if name == "__typmod__" => {
+            let .Some(v) = const_value(args[0]) else { return .None }
+            let sem = (const_value(args[1]) ?? .Int(0)).as_i64() ?? 0
+            let a = (const_value(args[2]) ?? .Int(0)).as_i64() ?? 0
+            let b = (const_value(args[3]) ?? .Int(0)).as_i64() ?? 0
+            (try apply_typmod(v, sem.to_u8(), a, b, true)).ok()
+        }
+        _ => .None
+    }
+}
+
+/// Store a DEFAULT: literals by value, `nextval` as serial, everything else as SQL text evaluated per row.
+priv fn set_col_default(mut col: ColDef, e: Expr, text: str) {
+    match e {
+        .Call { name, args: _, distinct: _, star_arg: _ } if name == "nextval" => { col.is_serial = true; return }
+        _ => ()
+    }
+    match const_value(e) {
+        .Some(v) => match v {
+            .Null => ()
+            .Int(n) => { col.has_default_int = true; col.default_int = n }
+            .Float(f) => { col.has_default_float = true; col.default_float = f }
+            .Bool(b) => { col.has_default_bool = true; col.default_bool = b }
+            _ => { col.has_default_text = true; col.default_text = v.to_owned_str() }
+        }
+        .None => col.default_expr = text.clone()
+    }
 }
 
 priv fn Parser.parse_col_def(mut p: Parser, src: [u8]) -> ColDef fails { PgError } {
     let name = p.parse_ident_lower(src)?
-    let (ty, is_serial) = p.parse_type_name(src)?
+    let st = p.parse_type_name(src)?
     let col = ColDef {
         name,
-        ty,
-        nullable: !is_serial,
+        ty: st.ty,
+        nullable: !st.serial,
         is_pk: false,
         is_unique: false,
-        is_serial,
+        is_serial: st.serial,
     }
+    col.set_decl(st.decl)
     loop {
+        if p.eat_kw(src, "CONSTRAINT") {
+            let _ = p.parse_ident_lower(src)?
+        }
         if p.eat_kw(src, "PRIMARY") {
             p.expect_kw(src, "KEY")?
             col.is_pk = true
@@ -337,36 +493,34 @@ priv fn Parser.parse_col_def(mut p: Parser, src: [u8]) -> ColDef fails { PgError
         } else if p.eat_kw(src, "UNIQUE") {
             col.is_unique = true
         } else if p.eat_kw(src, "DEFAULT") {
+            let from = p.pos
             let e = p.parse_expr(src)?
-            match e {
-                .Lit(.Int(n)) => { col.has_default_int = true; col.default_int = n }
-                .Lit(.Float(f)) => { col.has_default_float = true; col.default_float = f }
-                .Lit(.Text(s)) => { col.has_default_text = true; col.default_text = s }
-                .Lit(.Bool(b)) => { col.has_default_bool = true; col.default_bool = b }
-                .Unary { op: .Neg, expr } => {
-                    if expr.view() is .Lit(.Int(n)) {
-                        col.has_default_int = true
-                        col.default_int = -n
-                    }
-                }
-                _ => ()
+            set_col_default(mut col, e, p.text_between(src, from, p.pos))
+        } else if p.eat_kw(src, "GENERATED") {
+            if !p.eat_kw(src, "ALWAYS") { p.expect_kw(src, "BY")?; p.expect_kw(src, "DEFAULT")? }
+            p.expect_kw(src, "AS")?
+            if !p.eat_kw(src, "IDENTITY") {
+                fail pg_err_owned("0A000", "generated column \"${col.name}\" is not supported by bloodpg")
             }
+            col.is_serial = true
+            col.nullable = false
+            if p.at(.LParen) { p.skip_parens()? }
         } else if p.eat_kw(src, "CHECK") {
-            p.expect(.LParen)?
-            let depth: u64 = 1
-            while depth > 0 && !p.at(.Eof) {
-                if p.at(.LParen) { depth += 1 }
-                else if p.at(.RParen) { depth -= 1 }
-                p.pos += 1
-            }
+            p.skip_parens()?
+            let _ = p.eat_kw(src, "NO") && p.eat_kw(src, "INHERIT")
         } else if p.eat_kw(src, "COLLATE") {
             let _ = p.parse_table_name(src)?
         } else if p.eat_kw(src, "REFERENCES") {
             let _ = p.parse_table_name(src)?
-            if p.at(.LParen) {
-                p.pos += 1
-                while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
-                p.expect(.RParen)?
+            if p.at(.LParen) { p.skip_parens()? }
+            // MATCH / ON DELETE / ON UPDATE / DEFERRABLE ... up to the next column constraint
+            loop {
+                if p.at_kw(src, "MATCH") { p.pos += 2 }
+                else if p.eat_kw(src, "ON") {
+                    p.pos += 1
+                    if p.at_kw(src, "NO") || p.at_kw(src, "SET") { p.pos += 2 } else { p.pos += 1 }
+                } else if p.eat_kw(src, "DEFERRABLE") || p.eat_kw(src, "INITIALLY") || p.eat_kw(src, "DEFERRED") || p.eat_kw(src, "IMMEDIATE") {}
+                else { break }
             }
         } else {
             break
@@ -375,31 +529,52 @@ priv fn Parser.parse_col_def(mut p: Parser, src: [u8]) -> ColDef fails { PgError
     col
 }
 
+/// Column list of a key: `(a, b)` plus the trailing options PostgreSQL allows.
+priv fn Parser.parse_key_cols(mut p: Parser, src: [u8]) -> Vec<str> fails { PgError } {
+    if p.eat_kw(src, "NULLS") {
+        if p.eat_kw(src, "NOT") { fail pg_err("0A000", "UNIQUE NULLS NOT DISTINCT is not supported by bloodpg") }
+        p.expect_kw(src, "DISTINCT")?
+    }
+    p.expect(.LParen)?
+    let cols: Vec<str> = []
+    loop {
+        cols.push(p.parse_ident_lower(src)?)
+        if !p.at(.Comma) { break }
+        p.pos += 1
+    }
+    p.expect(.RParen)?
+    loop {
+        if p.eat_kw(src, "INCLUDE") || p.eat_kw(src, "WITH") { p.skip_parens()? }
+        else if p.eat_kw(src, "NOT") || p.eat_kw(src, "DEFERRABLE") || p.eat_kw(src, "INITIALLY") || p.eat_kw(src, "DEFERRED") || p.eat_kw(src, "IMMEDIATE") {}
+        else { break }
+    }
+    cols
+}
+
 priv fn Parser.parse_create(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
     let is_temp = p.eat_kw(src, "TEMP") || p.eat_kw(src, "TEMPORARY")
-    let unique = p.eat_kw(src, "UNIQUE")
-    if p.eat_kw(src, "INDEX") {
-        let ine = false
-        if p.eat_kw(src, "IF") {
-            p.expect_kw(src, "NOT")?
-            p.expect_kw(src, "EXISTS")?
-            ine = true
-        }
-        let name = p.parse_ident_lower(src)?
-        p.expect_kw(src, "ON")?
-        let table = p.parse_table_name(src)?
-        let kind: IndexKind = .BTree
-        if p.eat_kw(src, "USING") {
-            let kname = p.parse_ident_lower(src)?
-            if kname == "hash" { kind = .Hash }
-        }
-        p.expect(.LParen)?
-        let col_name = p.parse_ident_lower(src)?
-        // Skip ASC/DESC/additional cols
-        while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
-        p.expect(.RParen)?
-        return .CreateIndex { name, if_not_exists: ine, unique, table, col_name, kind }
+    let _ = p.eat_kw(src, "UNLOGGED")
+    let _ = p.eat_kw(src, "OR") && p.eat_kw(src, "REPLACE")
+    if p.at_kw(src, "SEQUENCE") {
+        // Sequences owned by a serial/identity column are part of that column.
+        p.skip_stmt()
+        return .Ignored { tag: "CREATE SEQUENCE", what: "standalone sequence" }
     }
+    for (kw, tag) in [("SCHEMA", "CREATE SCHEMA"), ("EXTENSION", "CREATE EXTENSION"), ("PUBLICATION", "CREATE PUBLICATION"),
+        ("ROLE", "CREATE ROLE"), ("USER", "CREATE ROLE"), ("TYPE", "CREATE TYPE"), ("DOMAIN", "CREATE DOMAIN"), ("STATISTICS", "CREATE STATISTICS")] {
+        if p.at_kw(src, kw) {
+            p.skip_stmt()
+            return .Ignored { tag: tag.clone(), what: tag.clone() }
+        }
+    }
+    for kw in ["VIEW", "MATERIALIZED", "RECURSIVE", "FUNCTION", "PROCEDURE", "AGGREGATE", "TRIGGER", "CONSTRAINT", "POLICY", "RULE", "FOREIGN", "SERVER", "SUBSCRIPTION", "EVENT", "OPERATOR", "CAST", "COLLATION", "TEXT"] {
+        if p.at_kw(src, kw) {
+            p.skip_stmt()
+            return .Unsupported { what: "CREATE $kw" }
+        }
+    }
+    let unique = p.eat_kw(src, "UNIQUE")
+    if p.eat_kw(src, "INDEX") { return p.parse_create_index(src, unique)? }
     p.expect_kw(src, "TABLE")?
     let ine = false
     if p.eat_kw(src, "IF") {
@@ -408,49 +583,134 @@ priv fn Parser.parse_create(mut p: Parser, src: [u8]) -> Stmt fails { PgError } 
         ine = true
     }
     let name = p.parse_table_name(src)?
-    p.expect(.LParen)?
+    if !p.at(.LParen) { fail pg_err("0A000", "this form of CREATE TABLE is not supported by bloodpg") }
+    p.pos += 1
     let cols: Vec<ColDef> = []
+    let keys: Vec<KeyDef> = []
     if !p.at(.RParen) {
         loop {
             // Table-level constraints
+            let cname: str = ""
+            if p.eat_kw(src, "CONSTRAINT") { cname = p.parse_ident_lower(src)? }
             if p.eat_kw(src, "PRIMARY") {
                 p.expect_kw(src, "KEY")?
-                p.expect(.LParen)?
-                let pk_name = p.parse_ident_lower(src)?
-                for i in 0..cols.len() {
-                    if ascii_eq_ci(cols[i].name, pk_name) {
-                        cols[i].is_pk = true
-                        cols[i].is_unique = true
-                        cols[i].nullable = false
-                    }
-                }
-                while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
-                p.expect(.RParen)?
-            } else if p.eat_kw(src, "UNIQUE") || p.eat_kw(src, "CONSTRAINT") || p.eat_kw(src, "CHECK") || p.eat_kw(src, "FOREIGN") {
+                keys.push(KeyDef { name: cname, cols: p.parse_key_cols(src)?, primary: true })
+            } else if p.eat_kw(src, "UNIQUE") {
+                keys.push(KeyDef { name: cname, cols: p.parse_key_cols(src)? })
+            } else if p.eat_kw(src, "CHECK") || p.eat_kw(src, "FOREIGN") || p.eat_kw(src, "EXCLUDE") {
                 let depth: u64 = 0
                 while !p.at(.Eof) && !(depth == 0 && (p.at(.Comma) || p.at(.RParen))) {
                     if p.at(.LParen) { depth += 1 }
                     else if p.at(.RParen) { depth -= 1 }
                     p.pos += 1
                 }
+            } else if p.at_kw(src, "LIKE") {
+                fail pg_err("0A000", "CREATE TABLE ... LIKE is not supported by bloodpg")
             } else {
-                cols.push(p.parse_col_def(src)?)
+                let col = p.parse_col_def(src)?
+                if col.is_unique && !col.is_pk { keys.push(KeyDef { cols: [col.name.clone()] }) }
+                col.is_unique = col.is_pk
+                cols.push(move col)
             }
             if !p.at(.Comma) { break }
             p.pos += 1
         }
     }
     p.expect(.RParen)?
-    // Skip PostgreSQL WITH (...) clause e.g. WITH (fillfactor=100)
-    if p.eat_kw(src, "WITH") && p.at(.LParen) {
-        p.pos += 1
-        while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
-        p.expect(.RParen)?
+    if p.at_kw(src, "INHERITS") || p.at_kw(src, "PARTITION") {
+        fail pg_err("0A000", "table inheritance and partitioning are not supported by bloodpg")
     }
-    .CreateTable { name, if_not_exists: ine, is_temp, cols }
+    // WITH (fillfactor = ..), TABLESPACE, USING heap: storage details without meaning here
+    p.skip_stmt()
+    // A single integer/text primary key lives in the per-shard hash; anything else becomes a unique index.
+    let i: u64 = 0
+    while i < keys.len() {
+        let hit: Option<u64> = .None
+        if keys[i].primary && keys[i].cols.len() == 1 {
+            for ci in 0..cols.len() {
+                if cols[ci].name == keys[i].cols[0] && is_hash_pk_type(cols[ci].ty) { hit = .Some(ci) }
+            }
+        }
+        if hit is .Some(ci) {
+            cols[ci].is_pk = true
+            cols[ci].is_unique = true
+            cols[ci].nullable = false
+            let _ = try keys.remove(i)
+        } else { i += 1 }
+    }
+    for ci in 0..cols.len() {
+        if cols[ci].is_pk && !is_hash_pk_type(cols[ci].ty) {
+            cols[ci].is_pk = false
+            cols[ci].is_unique = false
+            keys.push(KeyDef { cols: [cols[ci].name.clone()], primary: true })
+        }
+    }
+    .CreateTable { name, if_not_exists: ine, is_temp, cols, keys }
+}
+
+/// Primary keys of these types use the per-shard key hash.
+pub fn is_hash_pk_type(ty: TypeId) -> bool {
+    match ty { .Int2 | .Int4 | .Int8 | .Text => true, _ => false }
+}
+
+priv fn Parser.parse_create_index(mut p: Parser, src: [u8], unique: bool) -> Stmt fails { PgError } {
+    let _ = p.eat_kw(src, "CONCURRENTLY")
+    let ine = false
+    if p.eat_kw(src, "IF") {
+        p.expect_kw(src, "NOT")?
+        p.expect_kw(src, "EXISTS")?
+        ine = true
+    }
+    let name: str = if p.at_kw(src, "ON") { "" } else { p.parse_table_name(src)? }
+    p.expect_kw(src, "ON")?
+    let _ = p.eat_kw(src, "ONLY")
+    let table = p.parse_table_name(src)?
+    let kind: IndexKind = .BTree
+    let odd: str = ""
+    if p.eat_kw(src, "USING") {
+        let kname = p.parse_ident_lower(src)?
+        if kname == "hash" { kind = .Hash }
+        else if kname != "btree" { odd = "$kname index" }
+    }
+    p.expect(.LParen)?
+    let cols: Vec<str> = []
+    loop {
+        if !(p.at(.Ident) || p.at(.QuotedIdent)) || p.tokens[p.pos + 1].kind == .LParen { odd = "expression index" }
+        if odd.len() > 0 { break }
+        cols.push(p.parse_ident_lower(src)?)
+        // COLLATE x, operator class, ASC/DESC, NULLS FIRST/LAST
+        while !p.at(.Comma) && !p.at(.RParen) {
+            if p.at(.Eof) { fail pg_err("42601", "syntax error in CREATE INDEX") }
+            if p.at(.LParen) { p.skip_parens()? } else { p.pos += 1 }
+        }
+        if !p.at(.Comma) { break }
+        p.pos += 1
+    }
+    if odd.len() == 0 {
+        p.expect(.RParen)?
+        while !p.at(.Semi) && !p.at(.Eof) {
+            if p.at_kw(src, "WHERE") { odd = "partial index" }
+            if p.at_kw(src, "NULLS") && ascii_eq_ci(p.tok_text(src, p.tokens[p.pos + 1])?, "not") { odd = "NULLS NOT DISTINCT index" }
+            p.pos += 1
+        }
+    }
+    if odd.len() > 0 {
+        p.skip_stmt()
+        // Without uniqueness an index only affects speed, so skipping it cannot change results.
+        if !unique { return .Ignored { tag: "CREATE INDEX", what: "$odd \"$name\"" } }
+        return .Unsupported { what: "unique $odd \"$name\"" }
+    }
+    if name.len() == 0 { name = "${table}_${std.text.join(cols, "_")}_idx" }
+    .CreateIndex { name, if_not_exists: ine, unique, table, cols, kind }
 }
 
 priv fn Parser.parse_drop(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
+    for kw in ["SEQUENCE", "POLICY", "TRIGGER", "EXTENSION", "TYPE", "DOMAIN", "PUBLICATION", "VIEW", "MATERIALIZED", "FUNCTION", "PROCEDURE", "ROLE", "USER", "SCHEMA", "STATISTICS"] {
+        if p.at_kw(src, kw) {
+            p.skip_stmt()
+            return .Ignored { tag: "DROP $kw", what: "DROP $kw" }
+        }
+    }
     if p.eat_kw(src, "INDEX") {
         let ie = false
         if p.eat_kw(src, "IF") { p.expect_kw(src, "EXISTS")?; ie = true }
@@ -483,29 +743,74 @@ priv fn Parser.parse_truncate(mut p: Parser, src: [u8]) -> Stmt fails { PgError 
 }
 
 priv fn Parser.parse_alter(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
-    p.expect_kw(src, "TABLE")?
+    if !p.eat_kw(src, "TABLE") {
+        let what = "ALTER ${p.tok_text(src, p.cur())?}"
+        p.skip_stmt()
+        return .Ignored { tag: what.clone(), what }
+    }
+    if p.eat_kw(src, "IF") { p.expect_kw(src, "EXISTS")? }
     let _ = p.eat_kw(src, "ONLY")
     let table = p.parse_table_name(src)?
+    if p.eat_kw(src, "ALTER") {
+        let _ = p.eat_kw(src, "COLUMN")
+        let col_name = p.parse_ident_lower(src)?
+        if p.eat_kw(src, "SET") {
+            if p.eat_kw(src, "DEFAULT") {
+                let from = p.pos
+                let e = p.parse_expr(src)?
+                let probe = ColDef { name: "", ty: .Text }
+                set_col_default(mut probe, e, p.text_between(src, from, p.pos))
+                let action: AlterColAction = if probe.is_serial { .SetSerial }
+                    else if probe.default_expr.len() > 0 { .SetDefaultExpr(probe.default_expr) }
+                    else if probe.has_default() { .SetDefault(probe.default_value()) }
+                    else { .DropDefault }
+                return .AlterColumnMeta { table, col_name, action }
+            }
+            if p.eat_kw(src, "NOT") {
+                p.expect_kw(src, "NULL")?
+                while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
+                return .AlterColumnMeta { table, col_name, action: .SetNotNull }
+            }
+        } else if p.eat_kw(src, "DROP") {
+            if p.eat_kw(src, "DEFAULT") {
+                while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
+                return .AlterColumnMeta { table, col_name, action: .DropDefault }
+            }
+            if p.eat_kw(src, "NOT") {
+                p.expect_kw(src, "NULL")?
+                while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
+                return .AlterColumnMeta { table, col_name, action: .DropNotNull }
+            }
+        } else if p.eat_kw(src, "ADD") {
+            // pg_dump: ALTER COLUMN id ADD GENERATED .. AS IDENTITY ( SEQUENCE NAME .. )
+            p.expect_kw(src, "GENERATED")?
+            p.skip_stmt()
+            return .AlterColumnMeta { table, col_name, action: .SetSerial }
+        } else if p.at_kw(src, "TYPE") {
+            fail pg_err("0A000", "ALTER COLUMN ... TYPE is not supported by bloodpg")
+        }
+        p.skip_stmt()
+        return .Ignored { tag: "ALTER TABLE", what: "column storage option" }
+    }
     if p.eat_kw(src, "ADD") {
         if p.eat_kw(src, "COLUMN") {
             let col = p.parse_col_def(src)?
             return .AlterAddColumn { table, col }
         }
-        if p.eat_kw(src, "CONSTRAINT") {
-            let _ = p.parse_ident_lower(src)?
+        let cname: str = ""
+        if p.eat_kw(src, "CONSTRAINT") { cname = p.parse_ident_lower(src)? }
+        if p.at_kw(src, "PRIMARY") || p.at_kw(src, "UNIQUE") {
+            let primary = p.eat_kw(src, "PRIMARY")
+            if primary { p.expect_kw(src, "KEY")? } else { p.pos += 1 }
+            if p.at_kw(src, "USING") { fail pg_err("0A000", "ADD CONSTRAINT ... USING INDEX is not supported by bloodpg") }
+            return .AlterAddKey { table, key: KeyDef { name: cname, cols: p.parse_key_cols(src)?, primary } }
         }
-        if p.at_kw(src, "PRIMARY") || p.at_kw(src, "UNIQUE") || p.at_kw(src, "FOREIGN") || p.at_kw(src, "CHECK") {
-            if p.eat_kw(src, "PRIMARY") {
-                p.expect_kw(src, "KEY")?
-                p.expect(.LParen)?
-                let col_name = p.parse_ident_lower(src)?
-                while !p.at(.RParen) && !p.at(.Eof) { p.pos += 1 }
-                p.expect(.RParen)?
-                return .AlterAddPrimaryKey { table, col_name }
-            }
-            while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
-            return .Empty
+        if p.at_kw(src, "FOREIGN") || p.at_kw(src, "CHECK") || p.at_kw(src, "EXCLUDE") {
+            let what = "${p.tok_text(src, p.cur())?} constraint \"$cname\" (not enforced)"
+            p.skip_stmt()
+            return .Ignored { tag: "ALTER TABLE", what }
         }
+        if p.eat_kw(src, "IF") { p.expect_kw(src, "NOT")?; p.expect_kw(src, "EXISTS")? }
         let col = p.parse_col_def(src)?
         return .AlterAddColumn { table, col }
     }
@@ -517,10 +822,21 @@ priv fn Parser.parse_alter(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
             let _ = p.eat_kw(src, "CASCADE") || p.eat_kw(src, "RESTRICT")
             return .AlterDropColumn { table, col_name, if_exists: ie }
         }
-        while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
-        return .Empty
+        if p.eat_kw(src, "CONSTRAINT") {
+            let ie = false
+            if p.eat_kw(src, "IF") { p.expect_kw(src, "EXISTS")?; ie = true }
+            let name = p.parse_ident_lower(src)?
+            p.skip_stmt()
+            return .AlterDropConstraint { table, name, if_exists: ie }
+        }
+        p.skip_stmt()
+        return .Unsupported { what: "this form of ALTER TABLE ... DROP" }
     }
     if p.eat_kw(src, "RENAME") {
+        if p.eat_kw(src, "CONSTRAINT") {
+            p.skip_stmt()
+            return .Ignored { tag: "ALTER TABLE", what: "RENAME CONSTRAINT" }
+        }
         if p.eat_kw(src, "COLUMN") {
             let old_name = p.parse_ident_lower(src)?
             p.expect_kw(src, "TO")?
@@ -536,8 +852,10 @@ priv fn Parser.parse_alter(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
         let new_name = p.parse_ident_lower(src)?
         return .AlterRenameColumn { table, old_name, new_name }
     }
-    while !p.at(.Semi) && !p.at(.Eof) { p.pos += 1 }
-    .Empty
+    let harmless = p.at_kw(src, "OWNER") || p.at_kw(src, "SET") || p.at_kw(src, "CLUSTER") || p.at_kw(src, "REPLICA") || p.at_kw(src, "VALIDATE")
+    let word = p.tok_text(src, p.cur())?
+    p.skip_stmt()
+    if harmless { .Empty } else { .Unsupported { what: "ALTER TABLE ... $word" } }
 }
 
 priv fn Parser.parse_copy(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
@@ -559,24 +877,32 @@ priv fn Parser.parse_copy(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
     let path: Option<str> = if is_std {
         .None
     } else {
-        let t = p.cur()
-        if t.kind != .StrLit { fail pg_err("42601", "expected STDIN/STDOUT or filename in COPY") }
-        p.pos += 1
-        .Some(unescape_sql_str(src[t.start..t.end])?)
+        if !p.at_str() { fail pg_err("42601", "expected STDIN/STDOUT or filename in COPY") }
+        .Some(p.eat_str(src)?)
     }
     let delim: u8 = '\t'
-    // Optional WITH (...) / DELIMITER / FORMAT clauses
+    // WITH (...) / legacy options. Anything that changes how bytes are read must be understood or refused.
+    let _ = p.eat_kw(src, "WITH")
+    let _ = p.eat_kw(src, "WHERE") && { fail pg_err("0A000", "COPY ... WHERE is not supported by bloodpg") }
     while !p.at(.Semi) && !p.at(.Eof) {
+        if p.at(.LParen) || p.at(.RParen) || p.at(.Comma) { p.pos += 1; continue }
         if p.eat_kw(src, "DELIMITER") {
-            let t = p.cur()
-            if t.kind == .StrLit && t.end > t.start {
-                delim = src[t.start]
-            }
-            p.pos += 1
-        } else if p.eat_kw(src, "CSV") {
-            delim = ','
+            let _ = p.eat_kw(src, "AS")
+            let d = p.eat_str(src)?
+            if d.len() != 1 { fail pg_err("0A000", "COPY delimiter must be a single one-byte character") }
+            delim = d.byte(0)
+        } else if p.eat_kw(src, "FORMAT") {
+            if !p.eat_kw(src, "TEXT") { fail pg_err("0A000", "bloodpg supports COPY in text format only") }
+        } else if p.eat_kw(src, "NULL") {
+            let _ = p.eat_kw(src, "AS")
+            if p.eat_str(src)? != "\\N" { fail pg_err("0A000", "bloodpg supports only the default COPY NULL marker") }
+        } else if p.eat_kw(src, "ENCODING") {
+            let enc = p.eat_str(src)?
+            if !ascii_eq_ci(enc, "utf8") && !ascii_eq_ci(enc, "utf-8") { fail pg_err("0A000", "bloodpg supports only UTF8") }
+        } else if p.eat_kw(src, "FREEZE") {
+            let _ = p.eat_kw(src, "ON") || p.eat_kw(src, "TRUE")
         } else {
-            p.pos += 1
+            fail pg_err_owned("0A000", "COPY option \"${p.tok_text(src, p.cur())?}\" is not supported by bloodpg")
         }
     }
     if is_from {
@@ -584,6 +910,20 @@ priv fn Parser.parse_copy(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
     } else {
         .CopyTo { table, cols, to_stdout: is_std, path, delimiter: delim }
     }
+}
+
+priv fn Parser.parse_on_conflict(mut p: Parser, src: [u8]) -> OnConflict fails { PgError } {
+    if !p.eat_kw(src, "ON") { return .None }
+    p.expect_kw(src, "CONFLICT")?
+    if p.at(.LParen) { p.skip_parens()? }
+    else if p.eat_kw(src, "ON") { p.expect_kw(src, "CONSTRAINT")?; let _ = p.parse_ident_lower(src)? }
+    p.expect_kw(src, "DO")?
+    if p.eat_kw(src, "NOTHING") { return .DoNothing }
+    p.expect_kw(src, "UPDATE")?
+    p.expect_kw(src, "SET")?
+    let sets = p.parse_assignments(src)?
+    let where_expr: Option<Expr> = if p.eat_kw(src, "WHERE") { .Some(p.parse_expr(src)?) } else { .None }
+    .DoUpdate { sets, where_expr }
 }
 
 priv fn Parser.parse_insert(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
@@ -602,27 +942,16 @@ priv fn Parser.parse_insert(mut p: Parser, src: [u8]) -> Stmt fails { PgError } 
         p.expect(.RParen)?
         .Some(move cs)
     } else { .None }
+    if p.eat_kw(src, "OVERRIDING") { p.pos += 1; p.expect_kw(src, "VALUE")? }
+    if p.eat_kw(src, "DEFAULT") {
+        p.expect_kw(src, "VALUES")?
+        let on_conflict = p.parse_on_conflict(src)?
+        let returning: Vec<SelectItem> = if p.eat_kw(src, "RETURNING") { p.parse_select_items(src)? } else { [] }
+        return .Insert { table, cols, values: [[]], on_conflict, returning }
+    }
     if p.at_kw(src, "SELECT") || p.at_kw(src, "WITH") {
         let query = p.parse_select(src)?
-        let on_conflict: OnConflict = .None
-        if p.eat_kw(src, "ON") {
-            p.expect_kw(src, "CONFLICT")?
-            let target_col: Option<str> = if p.at(.LParen) {
-                p.pos += 1
-                let cn = p.parse_ident_lower(src)?
-                p.expect(.RParen)?
-                .Some(move cn)
-            } else { .None }
-            p.expect_kw(src, "DO")?
-            if p.eat_kw(src, "NOTHING") {
-                on_conflict = .DoNothing
-            } else {
-                p.expect_kw(src, "UPDATE")?
-                p.expect_kw(src, "SET")?
-                let sets: Vec<(str, Expr)> = p.parse_assignments(src)?
-                on_conflict = .DoUpdate { target_col, sets }
-            }
-        }
+        let on_conflict = p.parse_on_conflict(src)?
         let returning: Vec<SelectItem> = if p.eat_kw(src, "RETURNING") { p.parse_select_items(src)? } else { [] }
         return .InsertSelect { table, cols, query: Box.new(move query), on_conflict, returning }
     }
@@ -643,25 +972,7 @@ priv fn Parser.parse_insert(mut p: Parser, src: [u8]) -> Stmt fails { PgError } 
         if !p.at(.Comma) { break }
         p.pos += 1
     }
-    let on_conflict: OnConflict = .None
-    if p.eat_kw(src, "ON") {
-        p.expect_kw(src, "CONFLICT")?
-        let target_col: Option<str> = if p.at(.LParen) {
-            p.pos += 1
-            let cn = p.parse_ident_lower(src)?
-            p.expect(.RParen)?
-            .Some(move cn)
-        } else { .None }
-        p.expect_kw(src, "DO")?
-        if p.eat_kw(src, "NOTHING") {
-            on_conflict = .DoNothing
-        } else {
-            p.expect_kw(src, "UPDATE")?
-            p.expect_kw(src, "SET")?
-            let sets: Vec<(str, Expr)> = p.parse_assignments(src)?
-            on_conflict = .DoUpdate { target_col, sets }
-        }
-    }
+    let on_conflict = p.parse_on_conflict(src)?
     let returning: Vec<SelectItem> = if p.eat_kw(src, "RETURNING") { p.parse_select_items(src)? } else { [] }
     .Insert { table, cols, values, on_conflict, returning }
 }
@@ -902,7 +1213,25 @@ priv fn Parser.parse_table_ref(mut p: Parser, src: [u8]) -> TableRef fails { PgE
         return .Subquery { query: Box.new(move q), alias }
     }
     let name = p.parse_table_name(src)?
-    // Handle table-valued functions e.g. pg_catalog.generate_series(0, n) s
+    if p.at(.LParen) && (name == "generate_series" || name == "pg_catalog.generate_series") {
+        p.pos += 1
+        let args: Vec<Expr> = []
+        loop {
+            args.push(p.parse_expr(src)?)
+            if !p.at(.Comma) { break }
+            p.pos += 1
+        }
+        p.expect(.RParen)?
+        let alias: str = if p.eat_kw(src, "AS") || p.is_alias_start(src) { p.parse_ident_lower(src)? } else { "generate_series" }
+        let col = alias.clone()
+        if p.at(.LParen) {
+            p.pos += 1
+            col = p.parse_ident_lower(src)?
+            p.expect(.RParen)?
+        }
+        return .Func { name: "generate_series", args, alias, col }
+    }
+    // Other table-valued functions (psql catalog queries)
     if p.at(.LParen) {
         let depth: u64 = 0
         while !p.at(.Eof) {
@@ -1152,7 +1481,12 @@ priv fn Parser.parse_unary(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
         p.pos += 1
         let e = p.parse_unary(src)?
         if e is .Lit(.Int(n)) { return .Lit(.Int(-n)) }
-        if e is .Lit(.Float(f)) { return .Lit(.Float(-f)) }
+        if e is .Lit(.Num(s)) {
+            let d = (Dec.parse(s) ?? Dec {}).negate()
+            // -9223372036854775808 only fits once the sign is applied.
+            if d.scale == 0 && d.to_i64() is .Some(n) { return .Lit(.Int(n)) }
+            return .Lit(.Num(d.to_text()))
+        }
         return .Unary { op: .Neg, expr: Box.new(move e) }
     }
     if p.at(.Plus) {
@@ -1163,8 +1497,16 @@ priv fn Parser.parse_unary(mut p: Parser, src: [u8]) -> Expr fails { PgError } {
     loop {
         if p.at(.ColonColon) {
             p.pos += 1
-            let (ty, _) = p.parse_type_name(src)?
-            expr = .Cast { expr: Box.new(move expr), ty }
+            let next_tok = p.cur()
+            let tname = if next_tok.kind == .Ident {
+                to_ascii_lower(p.tok_text(src, next_tok) ?? "")
+            } else { "" }
+            let st = p.parse_type_name(src)?
+            if (tname == "regclass" || tname == "regtype") && expr is .Lit(.Text(_)) {
+                // Keep text literal intact so pg_catalog.setval('seq'::regclass, ...) works.
+            } else {
+                expr = make_cast(move expr, st)
+            }
         } else if p.at(.LBracket) {
             p.pos += 1
             let idx = p.parse_expr(src)?
@@ -1184,13 +1526,10 @@ priv fn Parser.parse_primary(mut p: Parser, src: [u8]) -> Expr fails { PgError }
         .FloatLit => {
             p.pos += 1
             let s = p.tok_text(src, t)?
-            let f = std.num.parse_f64(s) catch { _ => fail pg_err("22P02", "invalid floating point literal") }
-            .Lit(.Float(f))
+            let .Some(n) = canonical_numeric(s) else { fail pg_err_owned("22P02", "invalid numeric literal \"$s\"") }
+            .Lit(.Num(n))
         }
-        .StrLit => {
-            p.pos += 1
-            .Lit(.Text(unescape_sql_str(src[t.start..t.end])?))
-        }
+        .StrLit | .EscStrLit => .Lit(.Text(p.eat_str(src)?))
         .Param => {
             p.pos += 1
             if t.int_val <= 0 { fail pg_err("42601", "parameter index must be >= 1") }
@@ -1211,7 +1550,7 @@ priv fn Parser.parse_primary(mut p: Parser, src: [u8]) -> Expr fails { PgError }
         }
         .QuotedIdent => {
             p.pos += 1
-            let name = p.tok_text(src, t)?
+            let name = p.tok_text(src, t)?.replace("\"\"", "\"")
             if p.at(.Dot) {
                 p.pos += 1
                 let col = p.parse_ident_lower(src)?
@@ -1311,9 +1650,9 @@ priv fn Parser.parse_primary(mut p: Parser, src: [u8]) -> Expr fails { PgError }
                 p.expect(.LParen)?
                 let inner = p.parse_expr(src)?
                 p.expect_kw(src, "AS")?
-                let (ty, _) = p.parse_type_name(src)?
+                let st = p.parse_type_name(src)?
                 p.expect(.RParen)?
-                return .Cast { expr: Box.new(move inner), ty }
+                return make_cast(move inner, st)
             }
             if p.eat_kw(src, "CASE") {
                 let operand: Option<Box<Expr>> = if !p.at_kw(src, "WHEN") {
@@ -1331,6 +1670,18 @@ priv fn Parser.parse_primary(mut p: Parser, src: [u8]) -> Expr fails { PgError }
                 } else { .None }
                 p.expect_kw(src, "END")?
                 return .Case { operand, whens, else_expr: else_e }
+            }
+            for (kw, ty) in [("DATE", TypeId.Date), ("TIMESTAMP", TypeId.Timestamp), ("TIMESTAMPTZ", TypeId.Timestamptz)] {
+                if p.at_kw(src, kw) && (p.tokens[p.pos + 1].kind == .StrLit) {
+                    p.pos += 1
+                    return .Lit(coerce_value(.Text(p.eat_str(src)?), ty)?)
+                }
+            }
+            if p.at_kw(src, "INTERVAL") && p.tokens[p.pos + 1].kind == .StrLit {
+                p.pos += 1
+                let s = p.eat_str(src)?
+                if parse_interval(s) is .None { fail pg_err_owned("22007", "invalid input syntax for type interval: \"$s\"") }
+                return .Lit(.Text(s))
             }
             let name = p.parse_ident_lower(src)?
             if p.at(.LParen) {

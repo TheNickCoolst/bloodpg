@@ -14,6 +14,7 @@ pub enum TypeId {
     Date
     Timestamp
     Numeric
+    Timestamptz
 }
 
 /// PostgreSQL OIDs matching real pg_type entries.
@@ -29,6 +30,7 @@ pub fn TypeId.oid(t: TypeId) -> u32 {
         .Float8 => 701
         .Date => 1082
         .Timestamp => 1114
+        .Timestamptz => 1184
         .Numeric => 1700
     }
 }
@@ -44,6 +46,7 @@ pub fn TypeId.typlen(t: TypeId) -> i16 {
         .Float8 => 8
         .Date => 4
         .Timestamp => 8
+        .Timestamptz => 8
         .Text => -1
         .Bytea => -1
         .Numeric => -1
@@ -62,6 +65,7 @@ pub fn TypeId.name(t: TypeId) -> str {
         .Bytea => "bytea"
         .Date => "date"
         .Timestamp => "timestamp"
+        .Timestamptz => "timestamptz"
         .Numeric => "numeric"
     }
 }
@@ -78,6 +82,7 @@ pub fn TypeId.sql_name(t: TypeId) -> str {
         .Bytea => "bytea"
         .Date => "date"
         .Timestamp => "timestamp without time zone"
+        .Timestamptz => "timestamp with time zone"
         .Numeric => "numeric"
     }
 }
@@ -95,6 +100,7 @@ pub fn TypeId.tag(t: TypeId) -> u8 {
         .Date => 9
         .Timestamp => 10
         .Numeric => 11
+        .Timestamptz => 12
     }
 }
 
@@ -111,6 +117,7 @@ pub fn type_from_tag(tag: u8) -> Option<TypeId> {
         9 => .Some(.Date)
         10 => .Some(.Timestamp)
         11 => .Some(.Numeric)
+        12 => .Some(.Timestamptz)
         _ => .None
     }
 }
@@ -126,13 +133,15 @@ pub fn type_from_oid(oid: u32) -> TypeId {
         700 => .Float4
         701 => .Float8
         1082 => .Date
-        1114 | 1184 => .Timestamp
+        1114 => .Timestamp
+        1184 => .Timestamptz
         1700 => .Numeric
         _ => .Text
     }
 }
 
-/// Scalar database value. Numeric stores a scaled i64 (default scale 2 or col scale).
+/// Scalar database value. `Num` holds canonical decimal text (exact), `Date` days since
+/// 1970-01-01, `Ts`/`TsTz` microseconds since the Unix epoch (UTC for `TsTz`).
 @derive(Show)
 pub enum Value {
     Null
@@ -141,7 +150,15 @@ pub enum Value {
     Float(f64)
     Text(str)
     Bytes(Vec<u8>)
+    Num(str)
+    Date(i64)
+    Ts(i64)
+    TsTz(i64)
 }
+
+pub const DATE_INF: i64 = 2147483647
+pub const DATE_NEG_INF: i64 = -2147483648
+const MAX_TS_DAYS: i64 = 106751990
 
 pub fn Value.is_null(v: Value) -> bool {
     v is .Null
@@ -153,6 +170,7 @@ pub fn Value.as_i64(v: Value) -> Option<i64> {
         .Float(f) => .Some(f.to_i64())
         .Bool(b) => if b { .Some(1) } else { .Some(0) }
         .Text(s) => (try std.num.parse_i64(s.trim())).ok()
+        .Num(s) => match Dec.parse(s) { .Some(d) => d.to_i64(), .None => .None }
         _ => .None
     }
 }
@@ -161,7 +179,19 @@ pub fn Value.as_f64(v: Value) -> Option<f64> {
     match v {
         .Float(f) => .Some(f)
         .Int(n) => .Some(n.to_f64())
-        .Text(s) => (try std.num.parse_f64(s.trim())).ok()
+        .Text(s) => parse_float_pg(s)
+        .Num(s) => match Dec.parse(s) { .Some(d) => .Some(d.to_f64()), .None => .None }
+        _ => .None
+    }
+}
+
+/// Exact decimal view of a numeric-like value (text only when it is a valid number).
+pub fn Value.as_dec(v: Value) -> Option<Dec> {
+    match v {
+        .Num(s) => Dec.parse(s)
+        .Int(n) => .Some(Dec.from_i64(n))
+        .Float(f) => .Some(Dec.from_f64(f))
+        .Text(s) => Dec.parse(s)
         _ => .None
     }
 }
@@ -172,9 +202,9 @@ pub fn Value.as_bool(v: Value) -> Option<bool> {
         .Int(n) => .Some(n != 0)
         .Text(s) => {
             let t = s.trim()
-            if ascii_eq_ci(t, "true") || t == "t" || t == "1" || ascii_eq_ci(t, "yes") || ascii_eq_ci(t, "on") {
+            if ascii_eq_ci(t, "true") || ascii_eq_ci(t, "t") || t == "1" || ascii_eq_ci(t, "yes") || ascii_eq_ci(t, "y") || ascii_eq_ci(t, "on") {
                 .Some(true)
-            } else if ascii_eq_ci(t, "false") || t == "f" || t == "0" || ascii_eq_ci(t, "no") || ascii_eq_ci(t, "off") {
+            } else if ascii_eq_ci(t, "false") || ascii_eq_ci(t, "f") || t == "0" || ascii_eq_ci(t, "no") || ascii_eq_ci(t, "n") || ascii_eq_ci(t, "off") {
                 .Some(false)
             } else {
                 .None
@@ -184,80 +214,122 @@ pub fn Value.as_bool(v: Value) -> Option<bool> {
     }
 }
 
-pub fn Value.to_owned_str(v: Value) -> str {
+/// Append PostgreSQL text output of a non-null value.
+pub fn Value.push_text(v: Value, mut out: std.bytes.Bytes) {
     match v {
-        .Null => ""
-        .Bool(b) => if b { "t" } else { "f" }
-        .Int(n) => {
-            let b = std.bytes.Bytes.with_capacity(24)
-            push_i64_fast(mut b, n)
-            b.to_str() ?? ""
-        }
-        .Float(f) => std.text.show(f)
-        .Text(s) => s.clone()
+        .Null => ()
+        .Bool(b) => out.push_byte(if b { 't' } else { 'f' })
+        .Int(n) => push_i64_fast(mut out, n)
+        .Float(f) => push_f64_pg(f, mut out)
+        .Text(s) => out.push_str(s)
+        .Num(s) => out.push_str(s)
         .Bytes(raw) => {
-            let b = std.bytes.Bytes.with_capacity(raw.len() * 2 + 2)
-            b.push_str("\\x")
-            push_hex_lower(mut b, raw.view_of())
-            b.to_str() ?? "\\x"
+            out.push_str("\\x")
+            push_hex_lower(mut out, raw.view_of())
         }
+        .Date(d) => push_date_text(d, mut out)
+        .Ts(us) => push_ts_text(us, false, mut out)
+        .TsTz(us) => push_ts_text(us, true, mut out)
     }
+}
+
+pub fn Value.to_owned_str(v: Value) -> str {
+    if v is .Text(s) { return s.clone() }
+    if v is .Num(s) { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(32)
+    v.push_text(mut b)
+    b.to_str() ?? ""
 }
 
 pub fn Value.eq_val(a: Value, b: Value) -> bool {
-    match a {
-        .Null => b is .Null
-        .Bool(x) => match b { .Bool(y) => x == y, _ => false }
-        .Int(x) => match b {
-            .Int(y) => x == y
-            .Float(y) => x.to_f64() == y
-            _ => false
-        }
-        .Float(x) => match b {
-            .Float(y) => x == y
-            .Int(y) => x == y.to_f64()
-            _ => false
-        }
-        .Text(x) => match b { .Text(y) => x == y, _ => false }
-        .Bytes(x) => match b { .Bytes(y) => x.view_of() == y.view_of(), _ => false }
+    if a is .Null || b is .Null { return a is .Null && b is .Null }
+    if a is .Text(x) && b is .Text(y) { return x == y }
+    if a is .Int(x) && b is .Int(y) { return x == y }
+    value_cmp_sql(a, b) is .Some(.Equal)
+}
+
+/// Date/timestamp as microseconds; infinities map to the i64 extremes.
+priv fn temporal_us(v: Value) -> Option<i64> {
+    match v {
+        .Date(d) => .Some(if d >= DATE_INF || d > MAX_TS_DAYS { std.i64.MAX } else if d <= DATE_NEG_INF || d < -MAX_TS_DAYS { std.i64.MIN } else { d * 86_400_000_000 })
+        .Ts(us) => .Some(us)
+        .TsTz(us) => .Some(us)
+        _ => .None
     }
 }
 
-/// Three-valued SQL comparison; returns None if either operand is NULL.
+priv fn is_numeric_value(v: Value) -> bool {
+    match v { .Int(_) | .Float(_) | .Num(_) => true, _ => false }
+}
+
+/// Three-valued SQL comparison; returns None if either operand is NULL or the types are not comparable.
+/// Untyped text literals are read as the other operand's type, as PostgreSQL does.
 pub fn value_cmp_sql(a: Value, b: Value) -> Option<Ordering> {
     match a {
-        .Null => .None
-        .Bool(x) => match b {
-            .Null => .None
-            .Bool(y) => .Some(x.cmp(y))
-            _ => .None
+        .Null => return .None
+        .Int(x) => {
+            if b is .Int(y) { return .Some(x.cmp(y)) }
         }
-        .Int(x) => match b {
-            .Null => .None
-            .Int(y) => .Some(x.cmp(y))
-            .Float(y) => .Some(f64_cmp(x.to_f64(), y))
-            _ => .None
+        .Text(x) => {
+            if b is .Text(y) { return .Some(std.bytes.cmp(x, y)) }
         }
-        .Float(x) => match b {
-            .Null => .None
-            .Float(y) => .Some(f64_cmp(x, y))
-            .Int(y) => .Some(f64_cmp(x, y.to_f64()))
-            _ => .None
+        .Bool(x) => {
+            return match b.as_bool() {
+                .Some(y) if b is .Bool(_) || b is .Text(_) => .Some(x.cmp(y))
+                _ => .None
+            }
         }
-        .Text(x) => match b {
-            .Null => .None
-            .Text(y) => .Some(std.bytes.cmp(x, y))
-            _ => .None
+        .Bytes(x) => {
+            if b is .Bytes(y) { return .Some(std.bytes.cmp(x.view_of(), y.view_of())) }
+            if b is .Text(_) {
+                let r: Option<Value> = (try coerce_value(b, .Bytea)).ok()
+                if r is .Some(.Bytes(y)) { return .Some(std.bytes.cmp(x.view_of(), y.view_of())) }
+            }
+            return .None
         }
-        .Bytes(x) => match b {
-            .Null => .None
-            .Bytes(y) => .Some(std.bytes.cmp(x.view_of(), y.view_of()))
-            _ => .None
+        _ => ()
+    }
+    if b is .Null { return .None }
+    if temporal_us(a) is .Some(x) {
+        if a is .Date(da) && b is .Date(db) { return .Some(da.cmp(db)) }
+        if temporal_us(b) is .Some(y) { return .Some(x.cmp(y)) }
+        if b is .Text(s) {
+            if a is .Date(da) {
+                if parse_date_text(s) is .Some(db) { return .Some(da.cmp(db)) }
+                return .None
+            }
+            if parse_ts_text(s, a is .TsTz(_)) is .Some(y) { return .Some(x.cmp(y)) }
+        }
+        return .None
+    }
+    if a is .Text(_) || is_numeric_value(a) {
+        if a is .Text(_) && !is_numeric_value(b) {
+            // text on the left: mirror the comparison
+            return match value_cmp_sql(b, a) {
+                .Some(.Less) => .Some(.Greater)
+                .Some(.Greater) => .Some(.Less)
+                o => o
+            }
+        }
+        if a is .Float(_) || b is .Float(_) {
+            let .Some(x) = a.as_f64() else { return .None }
+            let .Some(y) = b.as_f64() else { return .None }
+            return .Some(f64_cmp(x, y))
+        }
+        if is_numeric_value(b) || b is .Text(_) {
+            let .Some(x) = a.as_dec() else { return .None }
+            let .Some(y) = b.as_dec() else { return .None }
+            return .Some(x.cmp(y))
         }
     }
+    .None
 }
 
+/// Total order with NaN above every other value (PostgreSQL float ordering).
 pub fn f64_cmp(a: f64, b: f64) -> Ordering {
+    let an = std.f64.is_nan(a)
+    let bn = std.f64.is_nan(b)
+    if an || bn { return if an && bn { .Equal } else if an { .Greater } else { .Less } }
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
@@ -271,100 +343,463 @@ pub fn value_cmp_sort(a: Value, b: Value, nulls_first: bool) -> Ordering {
     value_cmp_sql(a, b) ?? .Equal
 }
 
+/// Hash consistent with `eq_val`: numerically equal Int/Float/Num values share one hash.
 pub fn hash_value(v: Value) -> u64 {
     match v {
         .Null => 0x9e3779b97f4a7c15
         .Bool(b) => if b { 0x100000001b3 } else { 0x200000001b3 }
         .Int(n) => hash_i64(n)
-        .Float(f) => hash_u64(f64_to_bits(f))
+        .Float(f) => hash_f64_num(f)
         .Text(s) => hash_bytes(s)
         .Bytes(raw) => hash_bytes(raw.view_of())
+        .Num(s) => {
+            let d = Dec.parse(s) ?? Dec {}
+            if d.special == 0 && d.trunc(0).cmp(d) is .Equal && d.to_i64() is .Some(n) { return hash_i64(n) }
+            hash_f64_num(d.to_f64())
+        }
+        .Date(d) => hash_i64(temporal_us(v) ?? d)
+        .Ts(us) => hash_i64(us)
+        .TsTz(us) => hash_i64(us)
     }
+}
+
+priv fn hash_f64_num(f: f64) -> u64 {
+    if f > -9.0e15 && f < 9.0e15 && f.trunc() == f { return hash_i64(f.to_i64()) }
+    hash_u64(f64_to_bits(f))
 }
 
 pub fn f64_to_bits(f: f64) -> u64 {
     if f == 0.0 { 0 } else { f.to_bits() }
 }
 
-priv fn parse_iso_digits(s: [u8], pos: u64, count: u64) -> i64 {
-    let acc: i64 = 0
-    for i in 0..count {
-        if pos + i >= s.len() { return acc }
-        let b = s[pos + i]
-        if b < '0' || b > '9' { return acc }
-        acc = acc * 10 + (b - '0').to_i64()
-    }
-    acc
+priv fn div_floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r < 0 { q - 1 } else { q }
 }
 
-/// Parse ISO date/timestamp `YYYY-MM-DD[ HH:MM:SS]` to Unix epoch microseconds.
-pub fn parse_iso_timestamp_us(s: str) -> i64 {
-    let b = s.trim()
-    if b.len() < 10 { return 0 }
-    let y = parse_iso_digits(b, 0, 4)
-    let m = parse_iso_digits(b, 5, 2)
-    let d = parse_iso_digits(b, 8, 2)
-    let yr = if m <= 2 { y - 1 } else { y }
-    let era = if yr >= 0 { yr / 400 } else { (yr - 399) / 400 }
-    let yoe = yr - era * 400
+priv fn push_pad2(mut out: std.bytes.Bytes, v: i64) {
+    let u = if v < 0 { 0 } else { v }
+    out.push_byte('0' + ((u / 10) % 10).to_u8())
+    out.push_byte('0' + (u % 10).to_u8())
+}
+
+priv fn push_pad4(mut out: std.bytes.Bytes, v: i64) {
+    let y = if v < 0 { out.push_byte('-'); -v } else { v }
+    if y >= 10000 {
+        push_i64_fast(mut out, y)
+    } else {
+        out.push_byte('0' + ((y / 1000) % 10).to_u8())
+        out.push_byte('0' + ((y / 100) % 10).to_u8())
+        out.push_byte('0' + ((y / 10) % 10).to_u8())
+        out.push_byte('0' + (y % 10).to_u8())
+    }
+}
+
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468
+    let era = div_floor(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    (yr, m, d)
+}
+
+/// Append `YYYY-MM-DD[ BC]` / `infinity` for days since the Unix epoch.
+pub fn push_date_text(days: i64, mut out: std.bytes.Bytes) {
+    if days >= DATE_INF { out.push_str("infinity"); return }
+    if days <= DATE_NEG_INF { out.push_str("-infinity"); return }
+    let (y, m, d) = civil_from_days(days)
+    push_pad4(mut out, if y <= 0 { 1 - y } else { y })
+    out.push_byte('-')
+    push_pad2(mut out, m)
+    out.push_byte('-')
+    push_pad2(mut out, d)
+    if y <= 0 { out.push_str(" BC") }
+}
+
+/// Append `YYYY-MM-DD HH:MM:SS[.ffffff][+00][ BC]` / `infinity` for Unix epoch microseconds.
+pub fn push_ts_text(us: i64, tz: bool, mut out: std.bytes.Bytes) {
+    if us == std.i64.MAX { out.push_str("infinity"); return }
+    if us == std.i64.MIN { out.push_str("-infinity"); return }
+    let secs = div_floor(us, 1_000_000)
+    let rem_us = us - secs * 1_000_000
+    let days = div_floor(secs, 86400)
+    let sod = secs - days * 86400
+    let (y, m, d) = civil_from_days(days)
+    push_pad4(mut out, if y <= 0 { 1 - y } else { y })
+    out.push_byte('-')
+    push_pad2(mut out, m)
+    out.push_byte('-')
+    push_pad2(mut out, d)
+    out.push_byte(' ')
+    push_pad2(mut out, sod / 3600)
+    out.push_byte(':')
+    push_pad2(mut out, (sod % 3600) / 60)
+    out.push_byte(':')
+    push_pad2(mut out, sod % 60)
+    if rem_us > 0 {
+        let frac: [u8; 6] = [0; 6]
+        let v = rem_us
+        let k: u64 = 6
+        while k > 0 {
+            k -= 1
+            frac[k] = '0' + (v % 10).to_u8()
+            v /= 10
+        }
+        let end: u64 = 6
+        while end > 1 && frac[end - 1] == '0' { end -= 1 }
+        out.push_byte('.')
+        out.push_bytes(frac[0..end])
+    }
+    if tz { out.push_str("+00") }
+    if y <= 0 { out.push_str(" BC") }
+}
+
+pub fn days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = div_floor(y, 400)
+    let yoe = y - era * 400
     let mp = if m > 2 { m - 3 } else { m + 9 }
     let doy = (153 * mp + 2) / 5 + d - 1
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-    let days = era * 146097 + doe - 719468
-    let secs = days * 86400
-    if b.len() >= 19 {
-        let hh = parse_iso_digits(b, 11, 2)
-        let mm = parse_iso_digits(b, 14, 2)
-        let ss = parse_iso_digits(b, 17, 2)
-        secs += hh * 3600 + mm * 60 + ss
-    }
-    secs * 1_000_000
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
 }
 
-/// Coerce a Value into the target column TypeId.
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        4 | 6 | 9 | 11 => 30
+        2 => if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 { 29 } else { 28 }
+        _ => 31
+    }
+}
+
+/// Parsed ISO date/time text: days, microseconds in the day, and the UTC offset in seconds if given.
+@derive(Copy)
+priv struct IsoParts {
+    pub days: i64 = 0
+    pub us: i64 = 0
+    pub offset: i64 = 0
+    pub inf: i64 = 0
+}
+
+priv fn iso_num(b: [u8], mut pos: u64, min_len: u64, max_len: u64) -> Option<i64> {
+    let start = pos
+    let acc: i64 = 0
+    while pos < b.len() && pos - start < max_len && is_ascii_digit(b[pos]) {
+        acc = acc * 10 + (b[pos] - '0').to_i64()
+        pos += 1
+    }
+    if pos - start < min_len { .None } else { .Some(acc) }
+}
+
+/// Strict ISO 8601 / PostgreSQL ISO-style input. Unknown forms return None, never a guess.
+priv fn parse_iso_parts(raw: [u8]) -> Option<IsoParts> {
+    let start: u64 = 0
+    let end: u64 = raw.len()
+    while start < end && (raw[start] == ' ' || raw[start] == '\t') { start += 1 }
+    while end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t') { end -= 1 }
+    let b = raw[start..end]
+    if ascii_eq_ci(b, "infinity") || ascii_eq_ci(b, "+infinity") { return .Some(IsoParts { inf: 1 }) }
+    if ascii_eq_ci(b, "-infinity") { return .Some(IsoParts { inf: -1 }) }
+    if ascii_eq_ci(b, "epoch") { return .Some(IsoParts {}) }
+    let bc = b.len() > 3 && b[b.len() - 3] == ' ' && ascii_eq_ci(b[b.len() - 2..], "bc")
+    if bc { b = b[..b.len() - 3] }
+    let pos: u64 = 0
+    let .Some(y) = iso_num(b, mut pos, 4, 7) else { return .None }
+    if pos >= b.len() || b[pos] != '-' { return .None }
+    pos += 1
+    let .Some(m) = iso_num(b, mut pos, 1, 2) else { return .None }
+    if pos >= b.len() || b[pos] != '-' { return .None }
+    pos += 1
+    let .Some(d) = iso_num(b, mut pos, 1, 2) else { return .None }
+    if y < 1 { return .None }
+    if bc { y = 1 - y }
+    if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) { return .None }
+    let out = IsoParts { days: days_from_civil(y, m, d) }
+    if pos == b.len() { return .Some(out) }
+    if b[pos] != ' ' && b[pos] != 'T' && b[pos] != 't' { return .None }
+    pos += 1
+    let .Some(hh) = iso_num(b, mut pos, 1, 2) else { return .None }
+    if pos >= b.len() || b[pos] != ':' { return .None }
+    pos += 1
+    let .Some(mi) = iso_num(b, mut pos, 2, 2) else { return .None }
+    let ss: i64 = 0
+    let frac: i64 = 0
+    if pos < b.len() && b[pos] == ':' {
+        pos += 1
+        let .Some(sv) = iso_num(b, mut pos, 2, 2) else { return .None }
+        ss = sv
+        if pos < b.len() && b[pos] == '.' {
+            pos += 1
+            let scale: i64 = 100_000
+            let fstart = pos
+            while pos < b.len() && is_ascii_digit(b[pos]) {
+                let dv = (b[pos] - '0').to_i64()
+                if scale > 0 { frac += dv * scale; scale /= 10 }
+                else if pos - fstart == 6 && dv >= 5 { frac += 1 }
+                pos += 1
+            }
+        }
+    }
+    if hh > 24 || mi > 59 || ss > 60 || (hh == 24 && (mi > 0 || ss > 0 || frac > 0)) { return .None }
+    out.us = (hh * 3600 + mi * 60 + ss) * 1_000_000 + frac
+    if pos < b.len() && b[pos] == ' ' && pos + 1 < b.len() { pos += 1 }
+    if pos == b.len() { return .Some(out) }
+    let rest = b[pos..]
+    if ascii_eq_ci(rest, "z") || ascii_eq_ci(rest, "utc") || ascii_eq_ci(rest, "gmt") { return .Some(out) }
+    if b[pos] != '+' && b[pos] != '-' { return .None }
+    let sign: i64 = if b[pos] == '+' { 1 } else { -1 }
+    pos += 1
+    let .Some(zh) = iso_num(b, mut pos, 2, 2) else { return .None }
+    let zm: i64 = 0
+    let zs: i64 = 0
+    if pos < b.len() {
+        if b[pos] == ':' { pos += 1 }
+        let .Some(v) = iso_num(b, mut pos, 2, 2) else { return .None }
+        zm = v
+        if pos < b.len() && b[pos] == ':' {
+            pos += 1
+            let .Some(w) = iso_num(b, mut pos, 2, 2) else { return .None }
+            zs = w
+        }
+    }
+    if pos != b.len() || zh > 15 || zm > 59 || zs > 59 { return .None }
+    out.offset = sign * (zh * 3600 + zm * 60 + zs)
+    .Some(out)
+}
+
+/// A PostgreSQL interval: months and days stay separate because their length varies.
+@derive(Copy)
+pub struct Interval {
+    pub months: i64 = 0
+    pub days: i64 = 0
+    pub us: i64 = 0
+}
+
+/// `1 year 2 mons -3 days 04:05:06.7 [ago]`. None for anything not understood.
+pub fn parse_interval(s: str) -> Option<Interval> {
+    let words: Vec<str> = []
+    for w in s.trim().clone().split(" ") { if w.len() > 0 { words.push(to_ascii_lower(w)) } }
+    let out = Interval {}
+    let i: u64 = 0
+    if words.len() > 0 && words[0] == "@" { i = 1 }
+    let any = false
+    while i < words.len() {
+        let w = words[i]
+        if w == "ago" {
+            if i + 1 != words.len() || !any { return .None }
+            return .Some(Interval { months: -out.months, days: -out.days, us: -out.us })
+        }
+        any = true
+        if w.contains(":") {
+            let neg = w.starts_with("-")
+            let t = if neg || w.starts_with("+") { w[1..].clone() } else { w.clone() }
+            let parts = t.split(":")
+            if parts.len() < 2 || parts.len() > 3 { return .None }
+            let .Some(h) = (try std.num.parse_i64(parts[0])).ok() else { return .None }
+            let .Some(m) = (try std.num.parse_i64(parts[1])).ok() else { return .None }
+            let sec = Dec.parse(if parts.len() == 3 { parts[2] } else { "0" }) ?? Dec { special: 1 }
+            if sec.special != 0 || h < 0 || h > 100000000 || m < 0 || m > 59 { return .None }
+            let us = (h * 3600 + m * 60) * 1_000_000 + (sec.mul(Dec.from_i64(1_000_000)).to_i64() ?? 0)
+            out.us += if neg { -us } else { us }
+            i += 1
+            continue
+        }
+        // "7 days" or "7days"
+        let k: u64 = 0
+        while k < w.len() && !(w.byte(k) >= 'a' && w.byte(k) <= 'z') { k += 1 }
+        let .Some(n) = Dec.parse(w[..k].clone()) else { return .None }
+        if n.special != 0 { return .None }
+        let unit: str = w[k..].clone()
+        i += 1
+        if unit.len() == 0 {
+            if i >= words.len() { return .None }
+            unit = words[i].clone()
+            i += 1
+        }
+        let per: (i64, i64, i64) = match unit {
+            "year" | "years" | "y" | "yr" | "yrs" => (12, 0, 0)
+            "mon" | "mons" | "month" | "months" => (1, 0, 0)
+            "week" | "weeks" | "w" => (0, 7, 0)
+            "day" | "days" | "d" => (0, 1, 0)
+            "hour" | "hours" | "h" | "hr" | "hrs" => (0, 0, 3_600_000_000)
+            "minute" | "minutes" | "m" | "min" | "mins" => (0, 0, 60_000_000)
+            "second" | "seconds" | "s" | "sec" | "secs" => (0, 0, 1_000_000)
+            "millisecond" | "milliseconds" | "ms" => (0, 0, 1000)
+            _ => return .None
+        }
+        if per.2 != 0 {
+            let .Some(us) = n.mul(Dec.from_i64(per.2)).to_i64() else { return .None }
+            out.us += us
+        } else {
+            if n.trunc(0).cmp(n) is .Less || n.trunc(0).cmp(n) is .Greater { return .None }
+            let .Some(c) = n.to_i64() else { return .None }
+            if c > 1000000000 || c < -1000000000 { return .None }
+            out.months += c * per.0
+            out.days += c * per.1
+        }
+    }
+    if any { .Some(out) } else { .None }
+}
+
+/// Timestamp plus interval; the day is clamped to the target month as in PostgreSQL. None if out of range.
+pub fn add_interval(us: i64, iv: Interval, negate: bool) -> Option<i64> {
+    if us == std.i64.MAX || us == std.i64.MIN { return .Some(us) }
+    let sg: i64 = if negate { -1 } else { 1 }
+    let days = div_floor(us, 86_400_000_000)
+    let tod = us - days * 86_400_000_000
+    if iv.months != 0 {
+        let (y, m, d) = civil_from_days(days)
+        let total = y * 12 + (m - 1) + sg * iv.months
+        let ny = div_floor(total, 12)
+        let nm = total - ny * 12 + 1
+        let dim = days_in_month(ny, nm)
+        days = days_from_civil(ny, nm, if d > dim { dim } else { d })
+    }
+    days += sg * iv.days
+    days += div_floor(tod + sg * iv.us, 86_400_000_000)
+    tod = (tod + sg * iv.us) - div_floor(tod + sg * iv.us, 86_400_000_000) * 86_400_000_000
+    if days > MAX_TS_DAYS || days < -MAX_TS_DAYS { return .None }
+    .Some(days * 86_400_000_000 + tod)
+}
+
+/// Difference of two timestamps in PostgreSQL's interval notation.
+pub fn interval_text(us: i64) -> str {
+    let days = us / 86_400_000_000
+    let rest = us - days * 86_400_000_000
+    let out = std.bytes.Bytes.with_capacity(32)
+    if days != 0 {
+        out.push_i64(days)
+        out.push_str(if days == 1 || days == -1 { " day" } else { " days" })
+    }
+    if rest != 0 || days == 0 {
+        if days != 0 { out.push_byte(' ') }
+        if rest < 0 { out.push_byte('-') }
+        let a = if rest < 0 { -rest } else { rest }
+        let t = std.bytes.Bytes.new()
+        push_ts_text(a, false, mut t)
+        out.push_bytes(t.view_of()[11..])
+    }
+    out.to_str() ?? "00:00:00"
+}
+
+pub fn parse_date_text(raw: [u8]) -> Option<i64> {
+    let .Some(p) = parse_iso_parts(raw) else { return .None }
+    if p.inf != 0 { return .Some(if p.inf > 0 { DATE_INF } else { DATE_NEG_INF }) }
+    if p.days >= DATE_INF || p.days <= DATE_NEG_INF { return .None }
+    .Some(p.days)
+}
+
+/// Unix microseconds. `timestamp` ignores a written offset, `timestamptz` applies it (default UTC).
+pub fn parse_ts_text(raw: [u8], tz: bool) -> Option<i64> {
+    let .Some(p) = parse_iso_parts(raw) else { return .None }
+    if p.inf != 0 { return .Some(if p.inf > 0 { std.i64.MAX } else { std.i64.MIN }) }
+    if p.days > MAX_TS_DAYS || p.days < -MAX_TS_DAYS { return .None }
+    let us = p.days * 86_400_000_000 + p.us
+    .Some(if tz { us - p.offset * 1_000_000 } else { us })
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// Parse an ISO date/timestamp to Unix epoch microseconds (0 when malformed).
+pub fn parse_iso_timestamp_us(s: str) -> i64 {
+    parse_ts_text(s, true) ?? 0
+}
+
+priv fn int_from_value(v: Value, ty_name: str) -> i64 fails { PgError } {
+    match v {
+        .Int(n) => return n
+        .Bool(b) => return if b { 1 } else { 0 }
+        .Text(s) => {
+            if (try std.num.parse_i64(s.trim())).ok() is .Some(n) { return n }
+            if Dec.parse(s) is .Some(d) && d.scale == 0 && d.special == 0 { fail pg_err_owned("22003", "value \"$s\" is out of range for type $ty_name") }
+            fail pg_err_owned("22P02", "invalid input syntax for type $ty_name: \"$s\"")
+        }
+        .Num(s) => {
+            if (Dec.parse(s) ?? Dec { special: 1 }).to_i64() is .Some(n) { return n }
+            fail pg_err_owned("22003", "$ty_name out of range")
+        }
+        .Float(f) => {
+            if f > -9.2233720368547e18 && f < 9.2233720368547e18 {
+                // Round half to even, like rint() in PostgreSQL.
+                let r = f.floor()
+                let diff = f - r
+                let n = r.to_i64()
+                return if diff > 0.5 || (diff == 0.5 && n % 2 != 0) { n + 1 } else { n }
+            }
+            fail pg_err_owned("22003", "$ty_name out of range")
+        }
+        _ => fail pg_err_owned("42804", "cannot convert value to type $ty_name")
+    }
+}
+
+/// Coerce a Value into the target column TypeId. Never drops information silently.
 pub fn coerce_value(v: Value, ty: TypeId) -> Value fails { PgError } {
     if v is .Null { return .Null }
     match ty {
         .Bool => {
-            let .Some(b) = v.as_bool() else { fail pg_err("22P02", "invalid input syntax for type boolean") }
+            let .Some(b) = v.as_bool() else { fail pg_err_owned("22P02", "invalid input syntax for type boolean: \"${v.to_owned_str()}\"") }
             .Bool(b)
         }
         .Int2 => {
-            let .Some(n) = v.as_i64() else { fail pg_err("22P02", "invalid input syntax for type smallint") }
+            let n = int_from_value(v, "smallint")?
             if n < -32768 || n > 32767 { fail pg_err("22003", "smallint out of range") }
             .Int(n)
         }
         .Int4 => {
-            let .Some(n) = v.as_i64() else { fail pg_err("22P02", "invalid input syntax for type integer") }
+            let n = int_from_value(v, "integer")?
             if n < -2147483648 || n > 2147483647 { fail pg_err("22003", "integer out of range") }
             .Int(n)
         }
-        .Int8 => {
-            let .Some(n) = v.as_i64() else { fail pg_err("22P02", "invalid input syntax for type bigint") }
-            .Int(n)
-        }
-        .Date | .Timestamp => {
-            if v.as_i64() is .Some(n) {
-                .Int(n)
-            } else if v is .Text(s) {
-                .Int(parse_iso_timestamp_us(s))
-            } else {
-                fail pg_err("22P02", "invalid input syntax for type timestamp")
+        .Int8 => .Int(int_from_value(v, "bigint")?)
+        .Date => match v {
+            .Date(_) => v.clone()
+            .Ts(us) | .TsTz(us) => .Date(if us == std.i64.MAX { DATE_INF } else if us == std.i64.MIN { DATE_NEG_INF } else { div_floor(us, 86_400_000_000) })
+            .Text(s) => {
+                let .Some(d) = parse_date_text(s) else { fail pg_err_owned("22007", "invalid input syntax for type date: \"$s\"") }
+                .Date(d)
             }
+            _ => fail pg_err("42804", "cannot convert value to type date")
+        }
+        .Timestamp | .Timestamptz => {
+            let tz = ty is .Timestamptz
+            let us: i64 = match v {
+                .Ts(u) | .TsTz(u) => u
+                .Date(d) => {
+                    if d != DATE_INF && d != DATE_NEG_INF && (d > MAX_TS_DAYS || d < -MAX_TS_DAYS) { fail pg_err("22008", "date out of range for timestamp") }
+                    temporal_us(v) ?? 0
+                }
+                .Text(s) => {
+                    let .Some(u) = parse_ts_text(s, tz) else { fail pg_err_owned("22007", "invalid input syntax for type ${ty.sql_name()}: \"$s\"") }
+                    u
+                }
+                _ => fail pg_err_owned("42804", "cannot convert value to type ${ty.sql_name()}")
+            }
+            if tz { .TsTz(us) } else { .Ts(us) }
         }
         .Float4 | .Float8 => {
-            let .Some(f) = v.as_f64() else { fail pg_err("22P02", "invalid input syntax for type double precision") }
-            .Float(f)
+            let .Some(f) = v.as_f64() else { fail pg_err_owned("22P02", "invalid input syntax for type ${ty.sql_name()}: \"${v.to_owned_str()}\"") }
+            if ty is .Float8 { return .Float(f) }
+            let g = f.to_f32().to_f64()
+            if (std.f64.is_infinite(g) && !std.f64.is_infinite(f)) || (g == 0.0 && f != 0.0) { fail pg_err("22003", "value out of range for type real") }
+            .Float(g)
         }
         .Text => match v {
             .Text(_) => v.clone()
+            .Bool(b) => .Text(if b { "true" } else { "false" })
             _ => .Text(v.to_owned_str())
         }
-        .Numeric => match v {
-            .Text(_) => v.clone()
-            .Int(_) => v.clone()
-            .Float(_) => v.clone()
-            _ => .Text(v.to_owned_str())
+        .Numeric => {
+            if v is .Num(_) { return v.clone() }
+            let .Some(d) = v.as_dec() else { fail pg_err_owned("22P02", "invalid input syntax for type numeric: \"${v.to_owned_str()}\"") }
+            .Num(d.to_text())
         }
         .Bytea => match v {
             .Bytes(_) => v.clone()
@@ -372,12 +807,122 @@ pub fn coerce_value(v: Value, ty: TypeId) -> Value fails { PgError } {
                 if s.starts_with("\\x") || s.starts_with("\\X") {
                     .Bytes(decode_hex(s[2..])?)
                 } else {
-                    .Bytes(std.bytes.of_str(s))
+                    // Traditional escape format: \\ and \ooo.
+                    let raw: [u8] = s
+                    let out = std.bytes.Bytes.with_capacity(raw.len())
+                    let i: u64 = 0
+                    while i < raw.len() {
+                        if raw[i] != '\\' { out.push_byte(raw[i]); i += 1; continue }
+                        if i + 1 < raw.len() && raw[i + 1] == '\\' { out.push_byte('\\'); i += 2; continue }
+                        if i + 3 < raw.len() && raw[i + 1] >= '0' && raw[i + 1] <= '3' && raw[i + 2] >= '0' && raw[i + 2] <= '7' && raw[i + 3] >= '0' && raw[i + 3] <= '7' {
+                            out.push_byte(((raw[i + 1] - '0') << 6) | ((raw[i + 2] - '0') << 3) | (raw[i + 3] - '0'))
+                            i += 4
+                            continue
+                        }
+                        fail pg_err("22P02", "invalid input syntax for type bytea")
+                    }
+                    .Bytes(std.bytes.Bytes.into_vec(move out))
                 }
             }
             _ => fail pg_err("22P02", "invalid input syntax for type bytea")
         }
     }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    let raw: [u8] = s
+    for b in raw { if (b & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+/// Byte offset after the first `n` characters.
+priv fn char_prefix_len(s: str, n: u64) -> u64 {
+    let raw: [u8] = s
+    let seen: u64 = 0
+    for i in 0..raw.len() {
+        if (raw[i] & 0xC0) != 0x80 {
+            if seen == n { return i }
+            seen += 1
+        }
+    }
+    raw.len()
+}
+
+priv fn trim_trailing_spaces(s: str) -> str {
+    let e = s.len()
+    while e > 0 && s.byte(e - 1) == ' ' { e -= 1 }
+    s[..e].clone()
+}
+
+/// Enforce declared length/precision (`varchar(n)`, `char(n)`, `numeric(p,s)`, `uuid`, `json`, `timestamp(p)`).
+/// `explicit_cast` truncates over-long strings the way `'abc'::varchar(2)` does.
+pub fn apply_typmod(v: Value, sem: u8, a: i64, b: i64, explicit_cast: bool) -> Value fails { PgError } {
+    if v is .Null || sem == SEM_NONE { return v.clone() }
+    match v {
+        .Text(s) => {
+            if sem == SEM_VARCHAR || sem == SEM_BPCHAR {
+                let n = a.to_u64()
+                let body = if sem == SEM_BPCHAR { trim_trailing_spaces(s) } else { s.clone() }
+                if char_count(body) <= n { return .Text(body) }
+                let cut = char_prefix_len(body, n)
+                // Over-length input is only accepted when the excess is blank.
+                if !explicit_cast {
+                    let raw: [u8] = body
+                    for x in raw[cut..] { if x != ' ' {
+                        fail pg_err_owned("22001", "value too long for type ${if sem == SEM_BPCHAR { "character" } else { "character varying" }}($a)")
+                    } }
+                }
+                return .Text(body[..cut].clone())
+            }
+            if sem == SEM_UUID {
+                let hex = std.bytes.Bytes.with_capacity(36)
+                let raw: [u8] = s.trim()
+                let lo: u64 = 0
+                let hi = raw.len()
+                if hi >= 2 && raw[0] == '{' && raw[hi - 1] == '}' { lo = 1; hi -= 1 }
+                let nd: u64 = 0
+                for c in raw[lo..hi] {
+                    if c == '-' { if nd == 0 || nd % 4 != 0 { nd = 99 } ; continue }
+                    let l = if c >= 'A' && c <= 'F' { c + 32 } else { c }
+                    if !((l >= '0' && l <= '9') || (l >= 'a' && l <= 'f')) || nd >= 32 { nd = 99; break }
+                    if nd == 8 || nd == 12 || nd == 16 || nd == 20 { hex.push_byte('-') }
+                    hex.push_byte(l)
+                    nd += 1
+                }
+                if nd != 32 { fail pg_err_owned("22P02", "invalid input syntax for type uuid: \"$s\"") }
+                return .Text(hex.to_str() ?? "")
+            }
+            if sem == SEM_JSON {
+                let r = try std.json.format_pretty(s)
+                if r.is_err() { fail pg_err("22P02", "invalid input syntax for type json") }
+            }
+            v.clone()
+        }
+        .Num(s) => {
+            if sem != SEM_NUMERIC { return v.clone() }
+            let d = Dec.parse(s) ?? Dec { special: 1 }
+            if d.special == 1 { return v.clone() }
+            if d.special == 2 { fail pg_err("22003", "numeric field overflow") }
+            let r = d.round(b)
+            if r.digits.len().to_i64() - r.scale.to_i64() > a - b { fail pg_err("22003", "numeric field overflow") }
+            .Num(r.to_text())
+        }
+        .Ts(us) | .TsTz(us) => {
+            if sem != SEM_TSPREC || us == std.i64.MAX || us == std.i64.MIN || a >= 6 { return v.clone() }
+            let unit: i64 = 1
+            for _ in 0..((6 - a).to_u64()) { unit *= 10 }
+            let r = div_floor(us + unit / 2, unit) * unit
+            if v is .Ts(_) { .Ts(r) } else { .TsTz(r) }
+        }
+        _ => v.clone()
+    }
+}
+
+/// Column assignment: type coercion followed by the declared length/precision rules.
+pub fn coerce_col(v: Value, c: ColDef) -> Value fails { PgError } {
+    if c.sem == SEM_NONE { return coerce_value(v, c.ty)? }
+    apply_typmod(coerce_value(v, c.ty)?, c.sem, c.mod_a, c.mod_b, false)?
 }
 
 /// PostgreSQL error with 5-char SQLSTATE code and message.
@@ -417,6 +962,72 @@ pub struct ColDef {
     pub default_float: f64 = 0.0
     pub has_default_bool: bool = false
     pub default_bool: bool = false
+    /// Declared SQL type when it says more than `ty` (e.g. `character varying(20)`, `uuid`, `public.mood`).
+    pub decl: str = ""
+    /// Non-literal DEFAULT expression as SQL text (e.g. `now()`), evaluated for every inserted row.
+    pub default_expr: str = ""
+    /// Derived from `decl`: SEM_* kind and its two modifiers.
+    pub sem: u8 = 0
+    pub mod_a: i64 = 0
+    pub mod_b: i64 = 0
+}
+
+pub const SEM_NONE: u8 = 0
+pub const SEM_VARCHAR: u8 = 1
+pub const SEM_BPCHAR: u8 = 2
+pub const SEM_NUMERIC: u8 = 3
+pub const SEM_UUID: u8 = 4
+pub const SEM_JSON: u8 = 5
+pub const SEM_TSPREC: u8 = 6
+
+/// First parenthesised integers of a type declaration: `numeric(10,2)` -> (10, 2).
+priv fn decl_mods(d: str) -> (i64, i64, bool) {
+    let .Some(lo) = (try d.find("(")).ok() else { return (0, 0, false) }
+    let .Some(hi) = (try d.find(")")).ok() else { return (0, 0, false) }
+    let parts = d[lo + 1..hi].clone().split(",")
+    let a = (try std.num.parse_i64(parts[0].trim())).ok() ?? 0
+    let b = if parts.len() > 1 { (try std.num.parse_i64(parts[1].trim())).ok() ?? 0 } else { 0 }
+    (a, b, true)
+}
+
+/// Set the declared type and derive its enforcement rule.
+pub fn ColDef.set_decl(mut c: ColDef, decl: str) {
+    c.decl = decl.clone()
+    c.sem = SEM_NONE
+    c.mod_a = 0
+    c.mod_b = 0
+    if decl.len() == 0 || decl.ends_with("]") { return }
+    let (a, b, has) = decl_mods(decl)
+    if decl.starts_with("character varying(") { c.sem = SEM_VARCHAR }
+    else if decl.starts_with("character(") { c.sem = SEM_BPCHAR }
+    else if decl.starts_with("numeric(") { c.sem = SEM_NUMERIC }
+    else if decl == "uuid" { c.sem = SEM_UUID }
+    else if decl == "json" || decl == "jsonb" { c.sem = SEM_JSON }
+    else if decl.starts_with("timestamp(") { c.sem = SEM_TSPREC }
+    if has { c.mod_a = a; c.mod_b = b }
+}
+
+pub fn ColDef.type_text(c: ColDef) -> str {
+    if c.decl.len() > 0 { c.decl.clone() } else { c.ty.sql_name().clone() }
+}
+
+/// Catalog type OID (falls back to the storage type for types bloodpg keeps as text).
+pub fn ColDef.catalog_oid(c: ColDef) -> u32 {
+    if c.decl.starts_with("character varying") { 1043 }
+    else if c.sem == SEM_BPCHAR { 1042 }
+    else if c.decl == "uuid" { 2950 }
+    else if c.decl == "json" { 114 }
+    else if c.decl == "jsonb" { 3802 }
+    else { c.ty.oid() }
+}
+
+pub fn ColDef.typmod(c: ColDef) -> i64 {
+    match c.sem {
+        SEM_VARCHAR | SEM_BPCHAR => c.mod_a + 4
+        SEM_NUMERIC => ((c.mod_a << 16) | (c.mod_b & 0x7ff)) + 4
+        SEM_TSPREC => c.mod_a
+        _ => -1
+    }
 }
 
 pub fn ColDef.default_value(c: ColDef) -> Value {
@@ -428,14 +1039,15 @@ pub fn ColDef.default_value(c: ColDef) -> Value {
 }
 
 pub fn ColDef.has_default(c: ColDef) -> bool {
-    c.is_serial || c.has_default_int || c.has_default_text || c.has_default_float || c.has_default_bool
+    c.is_serial || c.has_default_int || c.has_default_text || c.has_default_float || c.has_default_bool || c.default_expr.len() > 0
 }
 
 pub fn ColDef.default_expr_text(c: ColDef, table_name: str) -> str {
     if c.is_serial { "nextval('${table_name}_${c.name}_seq'::regclass)" }
+    else if c.default_expr.len() > 0 { c.default_expr.clone() }
     else if c.has_default_int { "${c.default_int}" }
-    else if c.has_default_text { "'${c.default_text}'::text" }
-    else if c.has_default_float { "${c.default_float}" }
+    else if c.has_default_text { "'${c.default_text.replace("'", "''")}'::${c.type_text()}" }
+    else if c.has_default_float { f64_text(c.default_float) }
     else if c.has_default_bool { if c.default_bool { "true" } else { "false" } }
     else { "" }
 }
@@ -449,9 +1061,11 @@ pub struct TableSchema {
 }
 
 pub fn TableSchema.find_col(s: TableSchema, name: str) -> Option<u64> {
-    let lower = to_ascii_lower(name)
     for i in 0..s.cols.len() {
-        if ascii_eq_ci(s.cols[i].name, lower) { return .Some(i) }
+        if s.cols[i].name == name { return .Some(i) }
+    }
+    for i in 0..s.cols.len() {
+        if ascii_eq_ci(s.cols[i].name, name) { return .Some(i) }
     }
     .None
 }
@@ -467,9 +1081,17 @@ pub struct IndexSchema {
     pub name: str
     pub table_id: u32
     pub table_name: str
-    pub col_idx: u64
+    pub cols: Vec<u64>
     pub unique: bool
     pub kind: IndexKind
+    /// PRIMARY KEY that the per-shard key hash cannot hold (several columns or a type other than integer/text).
+    pub primary: bool = false
+}
+
+pub fn IndexSchema.col_names(ix: IndexSchema, s: TableSchema) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in ix.cols { if c < s.cols.len() { out.push(s.cols[c].name.clone()) } }
+    out
 }
 
 /// Encode a Value into a binary buffer (used by WAL and checkpoint persistence).
@@ -498,6 +1120,14 @@ pub fn encode_value(v: Value, mut out: std.bytes.Bytes) {
             out.push_u32_le(raw.len().to_u32())
             out.push_bytes(raw.view_of())
         }
+        .Num(s) => {
+            out.push_byte(6)
+            out.push_u32_le(s.len().to_u32())
+            out.push_str(s)
+        }
+        .Date(d) => { out.push_byte(7); out.push_u64_le(d.to_u64()) }
+        .Ts(us) => { out.push_byte(8); out.push_u64_le(us.to_u64()) }
+        .TsTz(us) => { out.push_byte(9); out.push_u64_le(us.to_u64()) }
     }
 }
 
@@ -538,6 +1168,10 @@ pub fn decode_value(src: [u8], mut pos: u64) -> Value fails { PgError } {
             pos += n
             .Bytes(std.bytes.Bytes.into_vec(move buf))
         }
+        6 => .Num(read_str_u32(src, mut pos)?)
+        7 => .Date(read_u64_le(src, mut pos)?.to_i64())
+        8 => .Ts(read_u64_le(src, mut pos)?.to_i64())
+        9 => .TsTz(read_u64_le(src, mut pos)?.to_i64())
         _ => fail pg_err("XX000", "unknown WAL value tag")
     }
 }
@@ -545,7 +1179,9 @@ pub fn decode_value(src: [u8], mut pos: u64) -> Value fails { PgError } {
 pub fn encode_col_def(c: ColDef, mut out: std.bytes.Bytes) {
     out.push_u32_le(c.name.len().to_u32())
     out.push_str(c.name)
-    out.push_byte(c.ty.tag())
+    // The high bit of the type tag announces the extension block (declared type + default expression).
+    let ext = c.decl.len() > 0 || c.default_expr.len() > 0
+    out.push_byte(if ext { c.ty.tag() | 0x80 } else { c.ty.tag() })
     let flags: u8 = (if c.nullable { 1 } else { 0 })
         | (if c.is_pk { 2 } else { 0 })
         | (if c.is_unique { 4 } else { 0 })
@@ -562,6 +1198,12 @@ pub fn encode_col_def(c: ColDef, mut out: std.bytes.Bytes) {
     }
     if c.has_default_float { out.push_u64_le(c.default_float.to_bits()) }
     if c.has_default_bool { out.push_byte(if c.default_bool { 1 } else { 0 }) }
+    if ext {
+        out.push_u32_le(c.decl.len().to_u32())
+        out.push_str(c.decl)
+        out.push_u32_le(c.default_expr.len().to_u32())
+        out.push_str(c.default_expr)
+    }
 }
 
 pub fn decode_col_def(src: [u8], mut pos: u64) -> ColDef fails { PgError } {
@@ -570,7 +1212,7 @@ pub fn decode_col_def(src: [u8], mut pos: u64) -> ColDef fails { PgError } {
     let ty_tag = src[pos]
     let flags = src[pos + 1]
     pos += 2
-    let .Some(ty) = type_from_tag(ty_tag) else { fail pg_err("XX000", "bad column type tag") }
+    let .Some(ty) = type_from_tag(ty_tag & 0x7f) else { fail pg_err("XX000", "bad column type tag") }
     let has_di = (flags & 16) != 0
     let has_dt = (flags & 32) != 0
     let has_df = (flags & 64) != 0
@@ -584,7 +1226,10 @@ pub fn decode_col_def(src: [u8], mut pos: u64) -> ColDef fails { PgError } {
         pos += 1
         v
     } else { false }
-    ColDef {
+    let has_ext = (ty_tag & 0x80) != 0
+    let decl: str = if has_ext { read_str_u32(src, mut pos)? } else { "" }
+    let dexpr: str = if has_ext { read_str_u32(src, mut pos)? } else { "" }
+    let col = ColDef {
         name,
         ty,
         nullable: (flags & 1) != 0,
@@ -599,7 +1244,10 @@ pub fn decode_col_def(src: [u8], mut pos: u64) -> ColDef fails { PgError } {
         default_float: df,
         has_default_bool: has_db,
         default_bool: db,
+        default_expr: dexpr,
     }
+    col.set_decl(decl)
+    col
 }
 
 pub fn encode_schema(s: TableSchema, mut out: std.bytes.Bytes) {

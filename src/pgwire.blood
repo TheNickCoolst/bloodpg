@@ -150,8 +150,8 @@ pub fn encode_data_row(mut out: std.bytes.Bytes, row: [Value], col_oids: [(str, 
         } else if i < result_formats.len() {
             result_formats[i]
         } else { 0 }
+        let oid: u32 = if i < col_oids.len() { col_oids[i].1 } else { 0 }
         if fmt == 1 && i < col_oids.len() {
-            let oid = col_oids[i].1
             match oid {
                 16 => {
                     out.push_u32_be(1)
@@ -161,11 +161,34 @@ pub fn encode_data_row(mut out: std.bytes.Bytes, row: [Value], col_oids: [(str, 
                     out.push_u32_be(2)
                     out.push_u16_be((v.as_i64() ?? 0).to_u16())
                 }
-                23 | 1082 => {
+                1082 => {
+                    // Binary dates count days from 2000-01-01; infinities are the i32 extremes.
+                    let d = match v { .Date(x) => x, _ => 0 }
+                    out.push_u32_be(4)
+                    out.push_u32_be((if d >= DATE_INF || d <= DATE_NEG_INF { d } else { d - 10957 }).to_i32().to_u32())
+                }
+                1114 | 1184 => {
+                    let us = match v { .Ts(x) | .TsTz(x) => x, _ => 0 }
+                    out.push_u32_be(8)
+                    out.push_u64_be((if us == std.i64.MAX || us == std.i64.MIN { us } else { us - 946_684_800_000_000 }).to_u64())
+                }
+                1700 => {
+                    cell_buf.clear()
+                    (v.as_dec() ?? Dec {}).push_pg_binary(mut cell_buf)
+                    out.push_u32_be(cell_buf.len().to_u32())
+                    out.push_bytes(cell_buf.view_of())
+                }
+                17 => {
+                    cell_buf.clear()
+                    if v is .Bytes(raw) { cell_buf.push_bytes(raw.view_of()) }
+                    out.push_u32_be(cell_buf.len().to_u32())
+                    out.push_bytes(cell_buf.view_of())
+                }
+                23 => {
                     out.push_u32_be(4)
                     out.push_u32_be((v.as_i64() ?? 0).to_u32())
                 }
-                20 | 1114 | 1184 => {
+                20 => {
                     out.push_u32_be(8)
                     out.push_u64_be((v.as_i64() ?? 0).to_u64())
                 }
@@ -186,7 +209,7 @@ pub fn encode_data_row(mut out: std.bytes.Bytes, row: [Value], col_oids: [(str, 
             }
         } else {
             cell_buf.clear()
-            push_value_text(v, mut cell_buf)
+            push_value_text_oid(v, oid, mut cell_buf)
             out.push_u32_be(cell_buf.len().to_u32())
             out.push_bytes(cell_buf.view_of())
         }
@@ -218,14 +241,30 @@ priv fn encode_query_result_ex(
     emit_row_desc: bool,
 ) {
     if res.has_copy_out {
-        encode_copy_out_response(mut out, 0)
-        let la = push_msg_hdr(mut out, 'd')
-        out.push_bytes(res.copy_out.view_of())
-        finish_msg(mut out, la)
+        encode_copy_out_response(mut out, res.copy_ncols)
+        let data = res.copy_out.view_of()
+        let off: u64 = 0
+        while off < data.len() {
+            let chunk_end = if off + 65536 < data.len() { off + 65536 } else { data.len() }
+            let la = push_msg_hdr(mut out, 'd')
+            out.push_bytes(data[off..chunk_end])
+            finish_msg(mut out, la)
+            off = chunk_end
+        }
         let ca = push_msg_hdr(mut out, 'c')
         finish_msg(mut out, ca)
         encode_command_complete(mut out, res.tag)
         return
+    }
+    if res.notice.len() > 0 {
+        let la = push_msg_hdr(mut out, 'N')
+        let fields: [(u8, str); 4] = [('S', "WARNING"), ('V', "WARNING"), ('C', "0A000"), ('M', res.notice.clone())]
+        for (k, v) in fields {
+            out.push_byte(k)
+            push_cstr(mut out, v)
+        }
+        out.push_byte(0)
+        finish_msg(mut out, la)
     }
     if res.cols.len() > 0 {
         if emit_row_desc {
@@ -298,9 +337,9 @@ priv fn encode_describe_stmt(mut out: std.bytes.Bytes, ps: PreparedStmt, result_
     encode_describe_portal(mut out, ps, result_formats)
 }
 
-priv fn abort_copy_opt(move cs_opt: Option<CopyStreamState>) {
+priv fn abort_copy_opt(move cs_opt: Option<CopyStreamState>, db: Database, mut sess: SessionState) needs { std.sys.Fs } {
     match move cs_opt {
-        .Some(cs) => CopyStreamState.abort(move cs)
+        .Some(cs) => CopyStreamState.abort(move cs, db, mut sess)
         .None => ()
     }
 }
@@ -310,8 +349,9 @@ priv fn cleanup_conn_state(
     mut sess: SessionState,
     move tcache: ConnTableCache,
     move cs_opt: Option<CopyStreamState>,
-) {
-    abort_copy_opt(move cs_opt)
+) needs { std.sys.Fs } {
+    abort_copy_opt(move cs_opt, db, mut sess)
+    rollback_tx(db, mut sess)
     flush_local_queries(db, mut sess)
     ConnTableCache.release(move tcache)
     let _ = s_atomic_add_u64(db.active_conns, 0u64.wrapping_sub(1), .Relaxed)
@@ -323,7 +363,7 @@ pub fn handle_connection(
     fd: std.os.Fd,
     pid: i32,
     default_sync: bool,
-) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
     let rx = std.bytes.Bytes.with_capacity(4096)
     let tx = std.bytes.Bytes.with_capacity(4096)
     let cell_buf = std.bytes.Bytes.with_capacity(256)
@@ -377,7 +417,7 @@ pub fn handle_connection(
         started = true
     }
     if !ok {
-        abort_copy_opt(move copy_stream)
+        abort_copy_opt(move copy_stream, db, mut sess)
         ConnTableCache.release(move tcache)
         return
     }
@@ -394,7 +434,7 @@ pub fn handle_connection(
     encode_backend_key(mut tx, pid, 1234567)
     encode_ready(mut tx, sess.tx)
     if (try send_all_buf(fd, mut tx)) is .Err(_) {
-        abort_copy_opt(move copy_stream)
+        abort_copy_opt(move copy_stream, db, mut sess)
         ConnTableCache.release(move tcache)
         return
     }
@@ -423,12 +463,12 @@ pub fn handle_connection(
                     let prev_cs = std.mem.replace(mut copy_stream, .None)
                     match move prev_cs {
                         .Some(cs) => {
-                            let fr = try cs.feed(db, rx.view_range(5, total))
+                            let fr = try cs.feed(db, mut sess, rx.view_range(5, total))
                             if fr is .Err(e) {
                                 copy_failed_err = .Some(move e)
                             }
                             let leftover = std.mem.replace(mut copy_stream, .Some(move cs))
-                            abort_copy_opt(move leftover)
+                            abort_copy_opt(move leftover, db, mut sess)
                         }
                         .None => ()
                     }
@@ -441,7 +481,7 @@ pub fn handle_connection(
                 let prev_cs = std.mem.replace(mut copy_stream, .None)
                 let fe_opt = std.mem.replace(mut copy_failed_err, .None)
                 if fe_opt is .Some(fe) {
-                    abort_copy_opt(move prev_cs)
+                    abort_copy_opt(move prev_cs, db, mut sess)
                     if sess.tx.active { sess.tx.aborted = true }
                     encode_error(mut tx, fe.code, fe.message)
                 } else {
@@ -467,7 +507,7 @@ pub fn handle_connection(
                 in_copy_in = false
                 copy_failed_err = .None
                 let prev_cs = std.mem.replace(mut copy_stream, .None)
-                abort_copy_opt(move prev_cs)
+                abort_copy_opt(move prev_cs, db, mut sess)
                 encode_error(mut tx, "57014", "COPY aborted by client")
                 encode_ready(mut tx, sess.tx)
                 if (try send_all_buf(fd, mut tx)) is .Err(_) { break }
@@ -494,9 +534,16 @@ pub fn handle_connection(
                         break
                     }
                 }
+                let sent_before = tx.len()
+                let fast: Result<bool, PgError> = if only_ws { .Ok(false) } else { try try_exec_sql_wire(db, mut sess, mut tcache, sql_slice, mut tx, no_fmts) }
                 if only_ws {
                     encode_empty_query(mut tx)
-                } else if (try_exec_sql_wire(db, mut sess, mut tcache, sql_slice, mut tx, no_fmts) catch { PgError { .. } => false }) {
+                } else if fast is .Err(e) {
+                    // The statement ran and failed; running it again could hide a failed COMMIT.
+                    if sess.tx.active { sess.tx.aborted = true }
+                    tx.truncate(sent_before)
+                    encode_error(mut tx, e.code, e.message)
+                } else if fast is .Ok(true) {
                     // Direct wire fast path completed the query and wrote all frames.
                 } else {
                     let qres = try exec_sql(db, mut sess, sql_slice, no_params)
@@ -504,14 +551,15 @@ pub fn handle_connection(
                         .Ok(results) => {
                             for r in results {
                                 if r.is_copy_in {
-                                    let cs_res = try CopyStreamState.start(db, mut sess, r.copy_table, r.copy_delim)
+                                    let ncols_wire = r.copy_ncols
+                                    let cs_res = try CopyStreamState.start(db, mut sess, r.copy_table, r.copy_cols, r.copy_delim)
                                     match move cs_res {
                                         .Ok(cs) => {
                                             let old_cs = std.mem.replace(mut copy_stream, .Some(move cs))
-                                            abort_copy_opt(move old_cs)
+                                            abort_copy_opt(move old_cs, db, mut sess)
                                             copy_failed_err = .None
                                             in_copy_in = true
-                                            encode_copy_in_response(mut tx, 0)
+                                            encode_copy_in_response(mut tx, ncols_wire)
                                             let _ = try send_all_buf(fd, mut tx)
                                         }
                                         .Err(e) => {
@@ -758,16 +806,23 @@ pub fn handle_connection(
                         } else {
                             let cur_schema_ver = s_atomic_load_u64(db.tx_mgr.schema_version, .Acquire)
                             let wire_done = false
+                            let sent_before = tx.len()
+                            let wire_err: Option<PgError> = .None
                             if ps.cached_schema_ver == cur_schema_ver {
                                 if ps.compiled is .Some(plan) && !sess.tx.aborted {
-                                    wire_done = exec_prepared_wire(db, mut sess, mut tcache, plan, ps.cached_schema_ver, pt_params, mut tx, pt_fmts, false) catch { PgError { .. } => false }
+                                    match try exec_prepared_wire(db, mut sess, mut tcache, plan, ps.cached_schema_ver, pt_params, mut tx, pt_fmts, false) { .Ok(d) => wire_done = d, .Err(e) => wire_err = .Some(e) }
                                 }
                             } else if ps.stmts.len() == 1 {
                                 if compile_prepared_plan(db, ps.stmts[0]) is .Some(plan) && !sess.tx.aborted {
-                                    wire_done = exec_prepared_wire(db, mut sess, mut tcache, plan, cur_schema_ver, pt_params, mut tx, pt_fmts, false) catch { PgError { .. } => false }
+                                    match try exec_prepared_wire(db, mut sess, mut tcache, plan, cur_schema_ver, pt_params, mut tx, pt_fmts, false) { .Ok(d) => wire_done = d, .Err(e) => wire_err = .Some(e) }
                                 }
                             }
-                            if !wire_done {
+                            if wire_err is .Some(e) {
+                                if sess.tx.active { sess.tx.aborted = true }
+                                tx.truncate(sent_before)
+                                encode_error(mut tx, e.code, e.message)
+                                ignore_until_sync = true
+                            } else if !wire_done {
                                 if ps.stmts.len() == 1 && !sess.tx.aborted && ps.stmts[0] is .Commit {
                                     let cr = try commit_tx_cached(db, mut sess, mut tcache)
                                     match cr {
@@ -840,21 +895,31 @@ pub fn handle_connection(
             }
         }
     }
-    if sess.tx.active {
-        rollback_tx(db, mut sess, 0)
-    }
     cleanup_conn_state(db, mut sess, move tcache, move copy_stream)
 }
 
 priv fn decode_wire_param(raw: [u8], fmt: i16, oid: u32) -> Value fails { PgError } {
     if fmt == 1 {
-        if (oid == 23 || oid == 1082) && raw.len() == 4 {
+        if oid == 1082 && raw.len() == 4 {
+            let d = read_u32_be(raw, 0).to_i32().to_i64()
+            return .Date(if d == DATE_INF || d == DATE_NEG_INF { d } else { d + 10957 })
+        }
+        if (oid == 1114 || oid == 1184) && raw.len() == 8 {
+            let w = ((read_u32_be(raw, 0).to_u64() << 32) | read_u32_be(raw, 4).to_u64()).to_i64()
+            let us = if w == std.i64.MAX || w == std.i64.MIN { w } else { w + 946_684_800_000_000 }
+            return if oid == 1114 { .Ts(us) } else { .TsTz(us) }
+        }
+        if oid == 1700 {
+            let .Some(d) = Dec.from_pg_binary(raw) else { fail pg_err("22P03", "invalid binary numeric") }
+            return .Num(d.to_text())
+        }
+        if oid == 23 && raw.len() == 4 {
             return .Int(read_u32_be(raw, 0).to_i32().to_i64())
         }
         if oid == 21 && raw.len() == 2 {
             return .Int(read_u16_be(raw, 0).to_i16().to_i64())
         }
-        if (oid == 20 || oid == 1114 || oid == 1184) && raw.len() == 8 {
+        if oid == 20 && raw.len() == 8 {
             let hi = read_u32_be(raw, 0).to_u64()
             let lo = read_u32_be(raw, 4).to_u64()
             return .Int(((hi << 32) | lo).to_i64())
@@ -893,7 +958,7 @@ pub fn serve_tcp(
     host: str,
     port: u16,
     default_sync: bool,
-) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let ip = parse_ipv4(host)
     let addr = std.sys.SocketAddr.V4 { ip, port }
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024 }

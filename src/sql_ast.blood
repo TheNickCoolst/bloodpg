@@ -39,6 +39,8 @@ pub enum Expr {
     IsNull { expr: Box<Expr>, negated: bool }
     Between { expr: Box<Expr>, lo: Box<Expr>, hi: Box<Expr>, negated: bool }
     InList { expr: Box<Expr>, items: Vec<Expr>, negated: bool }
+    /// `x IN (subquery)` after the subquery ran once: `keys` holds row_hash_key of every value.
+    InSet { expr: Box<Expr>, items: Vec<Value>, keys: Set<str>, oid: u32, has_null: bool, negated: bool }
     InSubquery { expr: Box<Expr>, query: Box<SelectStmt>, negated: bool }
     Like { expr: Box<Expr>, pat: Box<Expr>, ci: bool, negated: bool }
     Cast { expr: Box<Expr>, ty: TypeId }
@@ -75,6 +77,8 @@ pub enum SetOp {
 pub enum TableRef {
     Name { name: str, alias: Option<str> }
     Subquery { query: Box<SelectStmt>, alias: str }
+    /// Set-returning function; `alias` names the table and, without `col`, also its column.
+    Func { name: str, args: Vec<Expr>, alias: str, col: str }
 }
 
 pub struct JoinClause {
@@ -115,20 +119,38 @@ pub struct SelectStmt {
 pub enum OnConflict {
     None
     DoNothing
-    DoUpdate { target_col: Option<str>, sets: Vec<(str, Expr)> }
+    DoUpdate { sets: Vec<(str, Expr)>, where_expr: Option<Expr> }
+}
+
+pub enum AlterColAction {
+    SetSerial
+    SetNotNull
+    DropNotNull
+    DropDefault
+    SetDefault(Value)
+    SetDefaultExpr(str)
+}
+
+/// PRIMARY KEY / UNIQUE constraint. An empty name means "derive the PostgreSQL default name".
+pub struct KeyDef {
+    pub name: str = ""
+    pub cols: Vec<str>
+    pub primary: bool = false
 }
 
 pub enum Stmt {
     Select(SelectStmt)
-    CreateTable { name: str, if_not_exists: bool, is_temp: bool, cols: Vec<ColDef> }
+    CreateTable { name: str, if_not_exists: bool, is_temp: bool, cols: Vec<ColDef>, keys: Vec<KeyDef> }
     DropTable { names: Vec<str>, if_exists: bool }
     TruncateTable { names: Vec<str> }
     AlterAddColumn { table: str, col: ColDef }
-    AlterAddPrimaryKey { table: str, col_name: str }
+    AlterAddKey { table: str, key: KeyDef }
+    AlterDropConstraint { table: str, name: str, if_exists: bool }
     AlterDropColumn { table: str, col_name: str, if_exists: bool }
     AlterRenameColumn { table: str, old_name: str, new_name: str }
     AlterRenameTable { table: str, new_name: str }
-    CreateIndex { name: str, if_not_exists: bool, unique: bool, table: str, col_name: str, kind: IndexKind }
+    AlterColumnMeta { table: str, col_name: str, action: AlterColAction }
+    CreateIndex { name: str, if_not_exists: bool, unique: bool, table: str, cols: Vec<str>, kind: IndexKind }
     DropIndex { name: str, if_exists: bool }
     Insert { table: str, cols: Option<Vec<str>>, values: Vec<Vec<Expr>>, on_conflict: OnConflict, returning: Vec<SelectItem> }
     InsertSelect { table: str, cols: Option<Vec<str>>, query: Box<SelectStmt>, on_conflict: OnConflict, returning: Vec<SelectItem> }
@@ -153,4 +175,8 @@ pub enum Stmt {
     Discard
     Shutdown
     Empty
+    /// Accepted without effect; the client gets a WARNING so nothing disappears silently.
+    Ignored { tag: str, what: str }
+    /// Refused: pretending to support it would change results or lose protection.
+    Unsupported { what: str }
 }

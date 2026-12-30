@@ -6,9 +6,13 @@ pub struct QueryResult {
     pub tag: str = ""
     pub is_copy_in: bool = false
     pub copy_table: str = ""
+    pub copy_cols: Option<Vec<str>> = .None
+    pub copy_ncols: u16 = 0
     pub copy_delim: u8 = '\t'
     pub copy_out: std.bytes.Bytes
     pub has_copy_out: bool = false
+    /// Non-empty: sent to the client as a WARNING before the command tag.
+    pub notice: str = ""
 }
 
 pub fn QueryResult.empty(tag: str) -> QueryResult {
@@ -49,6 +53,8 @@ pub struct SessionState {
     pub l1_plans: Vec<L1PlanEntry> = []
     pub local_queries: u64 = 0
     pub gucs: Map<str, str> = Map.new()
+    /// This session is inside the write gate (see TxManager.enter_write).
+    pub gated: bool = false
 }
 
 pub fn SessionState.new(sync_commit: bool, pid: i32, db_name: str) -> SessionState {
@@ -247,13 +253,65 @@ pub fn ConnTableCache.ensure_table(mut tc: ConnTableCache, db: Database, table_i
     .Some(idx)
 }
 
+/// Hold off checkpoints and DDL while memory and WAL change together. Returns false if already held.
+pub fn gate_enter(db: Database, mut sess: SessionState) -> bool {
+    if sess.gated { return false }
+    db.tx_mgr.enter_write()
+    sess.gated = true
+    true
+}
+
+pub fn gate_leave(db: Database, mut sess: SessionState, own: bool) {
+    if !own { return }
+    db.tx_mgr.leave_write()
+    sess.gated = false
+}
+
+/// Wait for another transaction to finish with a row. The gate is released meanwhile, otherwise that
+/// transaction could never commit behind a waiting checkpoint.
+priv fn wait_for_row(db: Database, mut sess: SessionState, mut spins: u64) needs { std.tasks.Tasks } fails { PgError } {
+    if sess.gated { db.tx_mgr.leave_write() }
+    spins += 1
+    if spins >= 16 {
+        let _ = try std.tasks.sleep(std.time.Duration { ns: 100_000 })
+    }
+    if sess.gated { db.tx_mgr.enter_write() }
+    if spins > 50000 { fail pg_err("40P01", "lock timeout waiting for a row held by another transaction") }
+}
+
+pub fn begin_tx(db: Database, mut sess: SessionState, isolation: IsolationLevel, implicit: bool) needs { std.sys.Clock } {
+    sess.tx.reset()
+    sess.tx.active = true
+    sess.tx.implicit = implicit
+    sess.tx.tx_id = db.tx_mgr.alloc_tx()
+    sess.tx.snap_ts = db.tx_mgr.snapshot_ts()
+    sess.tx.isolation = isolation
+    sess.tx.start_us = std.time.wall_ns() / 1000
+    if !(isolation is .ReadCommitted) { db.tx_mgr.enter_rr() }
+}
+
+/// Autocommit statements run in their own transaction, so they apply completely or not at all.
+priv fn begin_implicit(db: Database, mut sess: SessionState) -> bool needs { std.sys.Clock } {
+    if sess.tx.active { return false }
+    begin_tx(db, mut sess, .ReadCommitted, true)
+    true
+}
+
+priv fn end_implicit(db: Database, mut sess: SessionState, own: bool, ok: bool) needs { std.sys.Fs } fails { PgError } {
+    if !own {
+        if !ok { sess.tx.aborted = true }
+        return
+    }
+    if ok { commit_tx(db, mut sess)? } else { rollback_tx(db, mut sess) }
+}
+
 /// Top-level SQL execution entry point with automatic plan caching & OLTP fast paths.
 pub fn exec_sql(
     db: Database,
     mut sess: SessionState,
     sql_bytes: [u8],
     params: [Value],
-) -> Vec<QueryResult> needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> Vec<QueryResult> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     bump_local_queries(db, mut sess)
     // Ultra-fast path: single-statement literal-template plan cache hit (only when no explicit params)
     if params.len() == 0 && parameterize_sql_template(sql_bytes, mut sess.tpl_buf, mut sess.tpl_params) {
@@ -298,7 +356,7 @@ pub fn exec_sql(
                             return [move res] }
                         }
                     }
-                    .PointUpdateAdd { table_id, pk_col, target_col, val_param_idx, has_val_const, val_const, pk_param_idx, has_pk_const, pk_const, is_add, is_sub } => {
+                    .PointUpdateAdd { table_id, pk_col: _, target_col, val_param_idx, has_val_const, val_const, pk_param_idx, has_pk_const, pk_const, is_add, is_sub } => {
                         if !sess.tx.aborted {
                             let dv_opt: Option<i64> = if has_val_const { .Some(val_const) } else if val_param_idx < sess.tpl_params.len() { match sess.tpl_params[val_param_idx] { .Int(n) => .Some(n), _ => .None } } else { .None }
                             let pk_opt: Option<i64> = if has_pk_const { .Some(pk_const) } else if pk_param_idx < sess.tpl_params.len() { match sess.tpl_params[pk_param_idx] { .Int(n) => .Some(n), _ => .None } } else { .None }
@@ -307,7 +365,7 @@ pub fn exec_sql(
                             let pk_v = pk_opt ?? 0
                             let delta = if is_add { dv } else if is_sub { -dv } else { dv }
                             let updated = exec_cached_point_update_add(
-                                db, mut sess, table_id, pk_col, target_col, delta, pk_v, is_add || is_sub,
+                                db, mut sess, table_id, target_col, delta, pk_v, is_add || is_sub,
                             )?
                             return [QueryResult.empty(if updated == 1 { "UPDATE 1" } else { "UPDATE 0" })] }
                         }
@@ -343,10 +401,20 @@ pub fn exec_sql(
             }
         }
     }
-    for stmt in stmts {
-        let r = exec_stmt(db, mut sess, stmt, params)?
-        results.push(move r)
+    // Several plain statements in one message form one transaction, as in PostgreSQL.
+    let batch = stmts.len() > 1 && !sess.tx.active
+    for st in stmts {
+        match st {
+            .Select(_) | .Insert { .. } | .InsertSelect { .. } | .Update { .. } | .Delete { .. } | .Values(_) | .Set { .. } | .Show(_) | .Empty => ()
+            _ => batch = false
+        }
     }
+    let own = batch && begin_implicit(db, mut sess)
+    let run: Result<(), PgError> = try {
+        for stmt in stmts { results.push(exec_stmt(db, mut sess, stmt, params)?) }
+    }
+    if own { end_implicit(db, mut sess, true, run.is_ok())? }
+    run?
     results
 }
 
@@ -420,16 +488,15 @@ priv fn exec_cached_point_update_add(
     db: Database,
     mut sess: SessionState,
     table_id: u32,
-    pk_col: u64,
     target_col: u64,
     delta: i64,
     pk_val: i64,
     is_delta: bool,
-) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let .Some(t) = db.get_table_by_id(table_id) else {
         fail pg_err("42P01", "relation no longer exists")
     }
-    let res = try exec_cached_point_update_add_tbl(db, mut sess, t, table_id, pk_col, target_col, delta, pk_val, is_delta)
+    let res = try exec_cached_point_update_add_tbl(db, mut sess, t, table_id, target_col, delta, pk_val, is_delta)
     Table.release(move t)
     res?
 }
@@ -439,106 +506,96 @@ priv fn exec_cached_point_update_add_tbl(
     mut sess: SessionState,
     t: Table,
     table_id: u32,
-    pk_col: u64,
     target_col: u64,
     delta: i64,
     pk_val: i64,
     is_delta: bool,
-) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let own = gate_enter(db, mut sess)
+    let settle_lsn: u64 = 0
+    let res = try point_update_locked(db, mut sess, t, table_id, target_col, delta, pk_val, is_delta, mut settle_lsn)
+    gate_leave(db, mut sess, own)
+    if settle_lsn != 0 {
+        // The record is already ordered in the WAL; only durability is still outstanding.
+        db.wal.settle(settle_lsn, .Some(sess.sync_commit)) catch { _ => fail pg_err("58030", "could not write WAL; the outcome of this UPDATE is unknown") }
+    }
+    res?
+}
+
+priv fn point_update_locked(
+    db: Database,
+    mut sess: SessionState,
+    t: Table,
+    table_id: u32,
+    target_col: u64,
+    delta: i64,
+    pk_val: i64,
+    is_delta: bool,
+    mut settle_lsn: u64,
+) -> u64 needs { std.tasks.Tasks } fails { PgError } {
     let is_temp = t.is_temp
     let si = pk_shard_for_int(pk_val)
     let autocommit = !sess.tx.active
     let my_tx = if autocommit { 0 } else { sess.tx.tx_id }
     let updated: u64 = 0
-    let local_row_out: u64 = NO_ROW
-    let new_val_i64: i64 = 0
-    let old_val: Value = .Null
     let spins: u64 = 0
-    let _ = pk_col
     loop {
-        let retry = false
-        let conflict_err = false
-        let commit_ts: u64 = 0
+        // 0 done, 1 row held by another transaction, 2 serialization conflict, 3 overflow
+        let state: u8 = 0
         Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
             if sh.pk_int.get(pk_val) is .Some(lr) {
                 let bi = row_block(lr)
                 let sl = row_slot(lr)
                 let f = sh.blocks[bi].flags[sl]
                 let owner = sh.blocks[bi].get_owner(sl)
-                if ((f & ROW_LOCKED) != 0 && owner != my_tx)
-                    || (!autocommit && !(sess.tx.isolation is .ReadCommitted) && (f & ROW_COMMITTED) != 0 && sh.blocks[bi].get_xmin(sl) > sess.tx.snap_ts) {
-                    if !autocommit && !(sess.tx.isolation is .ReadCommitted) {
-                        conflict_err = true
-                        return
-                    }
-                    retry = true
+                let rr = !autocommit && !(sess.tx.isolation is .ReadCommitted)
+                if (f & ROW_LOCKED) != 0 && owner != my_tx {
+                    state = if rr { 2 } else { 1 }
+                    return
+                }
+                if rr && (f & ROW_COMMITTED) != 0 && sh.blocks[bi].get_xmin(sl) > sess.tx.snap_ts {
+                    state = 2
                     return
                 }
                 if (f & ROW_DELETED) != 0 { return }
-                local_row_out = lr
-                old_val = sh.blocks[bi].cols[target_col].get_value(sl)
-                if autocommit {
-                    commit_ts = db.tx_mgr.alloc_commit_ts()
-                    let keep_undo = db.tx_mgr.has_rr_txs()
-                    let next = if is_delta {
-                        if !keep_undo {
-                            sh.add_i64_autocommit(lr, target_col, delta, commit_ts)
-                        } else {
-                            let cur = sh.blocks[bi].cols[target_col].get_i64_fast(sl)
-                            let nv = cur + delta
-                            let _ = sh.update_col_inplace_ex(lr, target_col, .Int(nv), 0, commit_ts, true)
-                            nv
-                        }
-                    } else {
-                        let _ = sh.update_col_inplace_ex(lr, target_col, .Int(delta), 0, commit_ts, keep_undo)
-                        delta
-                    }
-                    new_val_i64 = next
-                } else {
+                let next = delta
+                if is_delta {
+                    if sh.blocks[bi].cols[target_col].is_null(sl) { updated = 1; return }
                     let cur = sh.blocks[bi].cols[target_col].get_i64_fast(sl)
-                    let next = if is_delta { cur + delta } else { delta }
+                    if (delta > 0 && cur > std.i64.MAX - delta) || (delta < 0 && cur < std.i64.MIN - delta) { state = 3; return }
+                    next = cur + delta
+                }
+                let (lo, hi): (i64, i64) = match sh.blocks[bi].cols[target_col].ty {
+                    .Int2 => (-32768, 32767)
+                    .Int4 => (-2147483648, 2147483647)
+                    _ => (std.i64.MIN, std.i64.MAX)
+                }
+                if next < lo || next > hi { state = 3; return }
+                if autocommit {
+                    let commit_ts = db.tx_mgr.alloc_commit_ts()
+                    let _ = sh.update_col_inplace_ex(lr, target_col, .Int(next), 0, commit_ts, db.tx_mgr.has_rr_txs())
+                    if !is_temp {
+                        // Append while the row is locked: WAL order must equal update order.
+                        let wb = std.bytes.Bytes.with_capacity(160)
+                        let wtx = db.tx_mgr.alloc_tx()
+                        append_point_update_wal(mut wb, wtx, table_id, si, lr, target_col, next)
+                        let _ = frame_wal_record(mut wb, wtx, WAL_COMMIT, b"")
+                        settle_lsn = db.wal.append_buffered(mut wb)
+                    }
+                } else {
+                    let undo_mark = sh.blocks[bi].get_undo(sl)
                     let _ = sh.update_col_inplace_ex(lr, target_col, .Int(next), my_tx, 0, false)
-                    new_val_i64 = next
+                    if !is_temp { append_point_update_wal(mut sess.tx.wal_buf, my_tx, table_id, si, lr, target_col, next) }
+                    sess.tx.touched.push(TxTouchedRow { table_id, shard_idx: si, local_row: lr, undo_mark })
                 }
                 updated = 1
             }
         }
-        if conflict_err {
-            sess.tx.aborted = true
-            fail pg_err("40001", "could not serialize access due to concurrent update")
-        }
-        if !retry { break }
-        spins += 1
-        if spins >= 16 {
-            let _ = try std.tasks.sleep(std.time.Duration { ns: 100_000 })
-        }
-        if spins > 50000 {
-            if !autocommit { sess.tx.aborted = true }
-            fail pg_err("40P01", "lock timeout waiting for row update")
-        }
-    }
-    if updated == 1 && !is_temp {
-        if autocommit {
-            let wb = std.bytes.Bytes.with_capacity(160)
-            let wtx = db.tx_mgr.alloc_tx()
-            append_point_update_wal(mut wb, wtx, table_id, si, local_row_out, target_col, new_val_i64)
-            let _ = frame_wal_record(mut wb, wtx, WAL_COMMIT, b"")
-            let _ = db.wal.append(mut wb, .Some(sess.sync_commit)) catch {
-                _ => {
-                    Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
-                        let _ = sh.update_col_inplace_ex(local_row_out, target_col, old_val.clone(), 0, db.tx_mgr.alloc_commit_ts(), false)
-                    }
-                    fail pg_err("XX000", "failed to flush WAL")
-                }
-            }
-        } else {
-            append_point_update_wal(mut sess.tx.wal_buf, my_tx, table_id, si, local_row_out, target_col, new_val_i64)
-            sess.tx.touched.push(TxTouchedRow {
-                table_id,
-                shard_idx: si,
-                local_row: local_row_out,
-                savepoint_depth: sess.tx.savepoints.len().to_u32(),
-            })
+        match state {
+            0 => break
+            2 => fail pg_err("40001", "could not serialize access due to concurrent update")
+            3 => fail pg_err("22003", "integer out of range")
+            _ => wait_for_row(db, mut sess, mut spins)?
         }
     }
     updated
@@ -565,7 +622,7 @@ pub fn exec_cached_fast_insert(
     slot_param: Vec<i64>,
     slot_const: Vec<Value>,
     tpl_params: [Value],
-) -> bool needs { std.sys.Fs } fails { PgError } {
+) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let .Some(t) = db.get_table_by_id(table_id) else {
         fail pg_err("42P01", "relation no longer exists")
     }
@@ -573,6 +630,9 @@ pub fn exec_cached_fast_insert(
     Table.release(move t)
     res?
 }
+
+/// `slot_param` value for a CURRENT_TIMESTAMP / now() slot.
+const SLOT_NOW: i64 = -2
 
 priv fn exec_cached_fast_insert_tbl(
     db: Database,
@@ -582,21 +642,33 @@ priv fn exec_cached_fast_insert_tbl(
     slot_param: Vec<i64>,
     slot_const: Vec<Value>,
     tpl_params: [Value],
-) -> bool needs { std.sys.Fs } fails { PgError } {
+) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let schema = t.schema_copy()
-    let row: Vec<Value> = Vec.with_capacity(col_count)
-    for c in 0..col_count {
-        let pidx = slot_param[c]
-        let v: Value = if pidx >= 0 && pidx.to_u64() < tpl_params.len() {
-            coerce_value(tpl_params[pidx.to_u64()], schema.cols[c].ty)?
-        } else if schema.cols[c].is_serial && slot_const[c] is .Null {
-            .Int(t.next_serial())
-        } else {
-            slot_const[c].clone()
+    let own = begin_implicit(db, mut sess)
+    let res: Result<(), PgError> = try {
+        let row: Vec<Value> = Vec.with_capacity(col_count)
+        for c in 0..col_count {
+            let pidx = slot_param[c]
+            let v: Value = if pidx >= 0 && pidx.to_u64() < tpl_params.len() {
+                coerce_col(tpl_params[pidx.to_u64()], schema.cols[c])?
+            } else if pidx == SLOT_NOW {
+                coerce_col(.TsTz(sess.tx.start_us), schema.cols[c])?
+            } else if schema.cols[c].is_serial && slot_const[c] is .Null {
+                .Int(t.next_serial())
+            } else {
+                coerce_col(slot_const[c], schema.cols[c])?
+            }
+            if schema.cols[c].is_serial && v is .Int(sv) { t.bump_serial_if_below(sv) }
+            row.push(move v)
         }
-        row.push(move v)
+        let conflict: u64 = NO_ROW
+        let g = gate_enter(db, mut sess)
+        let ir = try insert_row_into_table(db, mut sess, t, schema, row.view_of(), mut conflict)
+        gate_leave(db, mut sess, g)
+        let _ = ir?
     }
-    let _ = insert_row_into_table(db, mut sess, t, schema, row.view_of())?
+    end_implicit(db, mut sess, own, res.is_ok())?
+    res?
     true
 }
 
@@ -673,7 +745,7 @@ priv fn try_build_cached_plan(db: Database, stmt: Stmt, tpl_params: [Value]) -> 
                 }
             }
             let is_int = match schema.cols[pk_c].ty {
-                .Int2 | .Int4 | .Int8 | .Date | .Timestamp => true
+                .Int2 | .Int4 | .Int8 => true
                 _ => false
             }
             .Some(.PointSelectPk {
@@ -835,6 +907,9 @@ priv fn try_build_cached_plan(db: Database, stmt: Stmt, tpl_params: [Value]) -> 
             let slots: Vec<i64> = Vec.filled(schema.cols.len(), -1)
             let consts: Vec<Value> = Vec.with_capacity(schema.cols.len())
             for c in 0..schema.cols.len() { consts.push(schema.cols[c].default_value()) }
+            for c in 0..schema.cols.len() {
+                if schema.cols[c].default_expr.len() > 0 && !col_map.contains(c) { return .None }
+            }
             let next_tpl_param: i64 = 0
             for i in 0..values[0].len() {
                 let ci = col_map[i]
@@ -858,9 +933,10 @@ priv fn try_build_cached_plan(db: Database, stmt: Stmt, tpl_params: [Value]) -> 
                         }
                     }
                     .Call { name, args, distinct: _, star_arg: _ } if (ascii_eq_ci(name, "current_timestamp") || ascii_eq_ci(name, "now")) && args.len() == 0 => {
-                        consts[ci] = .Text("2026-12-29 00:00:00+00")
+                        slots[ci] = SLOT_NOW
                     }
-                    .Default => (),
+                    .Default => if schema.cols[ci].default_expr.len() > 0 { return .None }
+                    .Col { table: .None, name } if name == "current_timestamp" => slots[ci] = SLOT_NOW
                     _ => return .None
                 }
             }
@@ -932,39 +1008,18 @@ priv fn wire_text_formats(formats: [i16]) -> bool {
     true
 }
 
-priv fn write_value_text_wire(mut out: std.bytes.Bytes, v: Value) {
-    match v {
-        .Null => out.push_u32_be(0xffffffff),
-        .Int(n) => {
-            let clen_at = out.len()
-            out.push_u32_be(0)
-            let vstart = out.len()
-            out.push_i64(n)
-            out.put_u32_be(clen_at, (out.len() - vstart).to_u32())
-        }
-        .Text(t) => { out.push_u32_be(t.len().to_u32()); out.push_str(t) }
-        .Bool(b) => { out.push_u32_be(1); out.push_byte(if b { 't' } else { 'f' }) }
-        .Float(x) => { let t = "${x}"; out.push_u32_be(t.len().to_u32()); out.push_str(t) }
-        .Bytes(b) => { out.push_u32_be(b.len().to_u32()); out.push_bytes(b.view_of()) }
-    }
+/// One text-format result cell. `oid` 700 selects float4 digits.
+pub fn push_value_text_oid(v: Value, oid: u32, mut out: std.bytes.Bytes) {
+    if oid == 700 && v is .Float(f) { push_f32_pg(f, mut out) } else { v.push_text(mut out) }
 }
 
-priv fn write_queryresult_wire(mut out: std.bytes.Bytes, r: QueryResult) {
-    if r.cols.len() > 0 {
-        let names: Vec<str> = []
-        let oids: Vec<u32> = []
-        for (n, o) in r.cols { names.push(n.clone()); oids.push(o) }
-        write_pg_row_desc_fast(mut out, names.view_of(), oids.view_of())
-        for row in r.rows {
-            out.push_byte('D')
-            let len_at = out.len()
-            out.push_u32_be(0)
-            out.push_u16_be(row.len().to_u16())
-            for v in row { write_value_text_wire(mut out, v) }
-            out.put_u32_be(len_at, (out.len() - len_at).to_u32())
-        }
-    }
-    write_pg_cmd_complete_fast(mut out, r.tag)
+priv fn write_value_text_wire(mut out: std.bytes.Bytes, v: Value, oid: u32) {
+    if v is .Null { out.push_u32_be(0xffffffff); return }
+    let clen_at = out.len()
+    out.push_u32_be(0)
+    let vstart = out.len()
+    push_value_text_oid(v, oid, mut out)
+    out.put_u32_be(clen_at, (out.len() - vstart).to_u32())
 }
 
 priv fn write_point_select_wire_tbl(
@@ -1006,21 +1061,22 @@ priv fn write_point_select_wire_tbl(
                     let f = b.flags[sl]
                     let owner = b.get_owner(sl)
                     let direct_vis = (owner == my_tx && my_tx != 0) || ((f & ROW_LOCKED) == 0 && (f & ROW_COMMITTED) != 0 && b.get_xmin(sl) <= snap)
-                    for ci in proj_cols {
+                    for pi in 0..proj_cols.len() {
+                        let ci = proj_cols[pi]
                         if direct_vis {
                             let cb = b.cols[ci]
                             if cb.is_null(sl) {
                                 out.push_u32_be(0xffffffff)
                             } else {
                                 match cb.kind {
-                                    .I32 => {
+                                    .I32 if !(cb.ty is .Date) => {
                                         let clen_at = out.len()
                                         out.push_u32_be(0)
                                         let vstart = out.len()
                                         out.push_i64(cb.i32s[sl].to_i64())
                                         out.put_u32_be(clen_at, (out.len() - vstart).to_u32())
                                     }
-                                    .I64 => {
+                                    .I64 if cb.ty is .Int8 => {
                                         let clen_at = out.len()
                                         out.push_u32_be(0)
                                         let vstart = out.len()
@@ -1034,13 +1090,13 @@ priv fn write_point_select_wire_tbl(
                                     }
                                     _ => {
                                         let v = cb.get_value(sl)
-                                        write_value_text_wire(mut out, v)
+                                        write_value_text_wire(mut out, v, out_oids[pi])
                                     }
                                 }
                             }
                         } else {
                             let v = sh.read_col_mvcc(bi, sl, ci, my_tx, snap)
-                            write_value_text_wire(mut out, v)
+                            write_value_text_wire(mut out, v, out_oids[pi])
                         }
                     }
                     out.put_u32_be(len_at, (out.len() - len_at).to_u32())
@@ -1059,9 +1115,9 @@ priv fn write_point_select_wire_tbl(
                     let len_at = out.len()
                     out.push_u32_be(0)
                     out.push_u16_be(proj_cols.len().to_u16())
-                    for ci in proj_cols {
-                        let v = sh.read_col_mvcc(bi, sl, ci, my_tx, snap)
-                        write_value_text_wire(mut out, v)
+                    for pi in 0..proj_cols.len() {
+                        let v = sh.read_col_mvcc(bi, sl, proj_cols[pi], my_tx, snap)
+                        write_value_text_wire(mut out, v, out_oids[pi])
                     }
                     out.put_u32_be(len_at, (out.len() - len_at).to_u32())
                 }
@@ -1081,7 +1137,7 @@ priv fn exec_plan_wire(
     params: [Value],
     mut out: std.bytes.Bytes,
     emit_row_desc: bool,
-) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     if sess.tx.aborted { return false }
     match plan {
         .PointSelectPk { table_id, pk_col: _, pk_param_idx, proj_cols, out_names, out_oids, is_int_pk } => {
@@ -1093,7 +1149,7 @@ priv fn exec_plan_wire(
             write_point_select_wire_tbl(db, mut sess, tcache.tables.view_linear()[tidx], params[pk_param_idx], proj_cols.view_of(), out_names.view_of(), out_oids.view_of(), is_int_pk, mut out, emit_row_desc)?
             true
         }
-        .PointUpdateAdd { table_id, pk_col, target_col, val_param_idx, has_val_const, val_const, pk_param_idx, has_pk_const, pk_const, is_add, is_sub } => {
+        .PointUpdateAdd { table_id, pk_col: _, target_col, val_param_idx, has_val_const, val_const, pk_param_idx, has_pk_const, pk_const, is_add, is_sub } => {
             let dv_opt: Option<i64> = if has_val_const { .Some(val_const) } else if val_param_idx < params.len() { match params[val_param_idx] { .Int(n) => .Some(n), _ => .None } } else { .None }
             let pk_opt: Option<i64> = if has_pk_const { .Some(pk_const) } else if pk_param_idx < params.len() { match params[pk_param_idx] { .Int(n) => .Some(n), _ => .None } } else { .None }
             let .Some(dv) = dv_opt else { return false }
@@ -1102,7 +1158,7 @@ priv fn exec_plan_wire(
             let .Some(tidx) = tcache.ensure_table(db, table_id, cur_ver) else {
                 fail pg_err("42P01", "relation no longer exists")
             }
-            let updated = exec_cached_point_update_add_tbl(db, mut sess, tcache.tables.view_linear()[tidx], table_id, pk_col, target_col, d, pk, is_add || is_sub)?
+            let updated = exec_cached_point_update_add_tbl(db, mut sess, tcache.tables.view_linear()[tidx], table_id, target_col, d, pk, is_add || is_sub)?
             write_pg_cmd_complete_fast(mut out, if updated == 1 { "UPDATE 1" } else { "UPDATE 0" })
             true
         }
@@ -1144,20 +1200,11 @@ pub fn try_exec_sql_wire(
     sql_bytes: [u8],
     mut out: std.bytes.Bytes,
     result_formats: [i16],
-) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     if sess.tx.aborted || !wire_text_formats(result_formats) { return false }
     let tx_kw = match_tx_keyword(sql_bytes)
     if tx_kw == 1 {
-        if !sess.tx.active {
-            sess.tx.reset()
-            sess.tx.active = true
-            sess.tx.tx_id = db.tx_mgr.alloc_tx()
-            sess.tx.snap_ts = db.tx_mgr.snapshot_ts()
-            sess.tx.isolation = sess.isolation
-            if !(sess.tx.isolation is .ReadCommitted) {
-                db.tx_mgr.enter_rr()
-            }
-        }
+        if !sess.tx.active { begin_tx(db, mut sess, sess.isolation, false) }
         bump_local_queries(db, mut sess)
         write_pg_cmd_complete_fast(mut out, "BEGIN")
         return true
@@ -1208,7 +1255,7 @@ pub fn exec_prepared_wire(
     mut out: std.bytes.Bytes,
     result_formats: [i16],
     emit_row_desc: bool,
-) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let cur_ver = s_atomic_load_u64(db.tx_mgr.schema_version, .Acquire)
     if sess.tx.aborted || !wire_text_formats(result_formats) || schema_ver != cur_ver { return false }
     bump_local_queries(db, mut sess)
@@ -1220,7 +1267,7 @@ pub fn exec_stmts_prepared(
     mut sess: SessionState,
     stmts: [Stmt],
     params: [Value],
-) -> Vec<QueryResult> needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> Vec<QueryResult> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let out: Vec<QueryResult> = Vec.with_capacity(stmts.len())
     for stmt in stmts { out.push(exec_stmt(db, mut sess, stmt, params)?) }
     out
@@ -1232,7 +1279,188 @@ pub fn exec_stmt(
     mut sess: SessionState,
     stmt: Stmt,
     params: [Value],
-) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    // now() must be stable within a transaction: evaluation reads it from one extra trailing parameter.
+    let full: Vec<Value> = Vec.with_capacity(params.len() + 1)
+    for v in params { full.push(v.clone()) }
+    full.push(.TsTz(if sess.tx.active { sess.tx.start_us } else { std.time.wall_ns() / 1000 }))
+    exec_stmt_inner(db, mut sess, stmt, full.view_of())?
+}
+
+/// Tables a DDL statement rewrites or removes; it must not run into uncommitted rows there.
+priv fn ddl_rewrites(stmt: Stmt) -> Vec<str> {
+    match stmt {
+        .DropTable { names, if_exists: _ } => names.clone()
+        .TruncateTable { names } => names.clone()
+        .AlterAddColumn { table, col: _ } => [table.clone()]
+        .AlterAddKey { table, key: _ } => [table.clone()]
+        .AlterDropColumn { table, col_name: _, if_exists: _ } => [table.clone()]
+        _ => []
+    }
+}
+
+/// Run DDL alone: every writer is outside its critical section and the touched tables are quiet.
+priv fn exec_ddl(db: Database, mut sess: SessionState, stmt: Stmt, params: [Value]) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let my_tx = if sess.tx.active { sess.tx.tx_id } else { 0 }
+    let explicit = sess.tx.active && !sess.tx.implicit
+    let names = ddl_rewrites(stmt)
+    let waits: u64 = 0
+    loop {
+        let busy = false
+        let res: Result<QueryResult, PgError> = .Ok(QueryResult.empty(""))
+        Shared.with_mutex(db.tx_mgr.ckpt_lock) { mut l =>
+            l = 1
+            s_atomic_store_u64(db.tx_mgr.ckpt_closed, 1, .SeqCst)
+            db.tx_mgr.wait_writers()
+            sess.gated = true
+            let own_err = false
+            let has_rows = false
+            for n in names {
+                if db.get_table(n) is .Some(t) {
+                    let st = t.dirty_state(my_tx)
+                    if st == 2 { busy = true }
+                    if st == 1 { own_err = true }
+                    if !t.is_empty() { has_rows = true }
+                    Table.release(move t)
+                }
+            }
+            if !busy {
+                let destroys = match stmt { .DropTable { .. } | .AlterDropColumn { .. } => true, _ => false }
+                res = if own_err {
+                    .Err(pg_err("0A000", "bloodpg cannot rewrite a table that this transaction has already modified; COMMIT first"))
+                } else if explicit && destroys && has_rows {
+                    // DDL takes effect immediately and cannot be rolled back, so never destroy rows here.
+                    .Err(pg_err("25001", "bloodpg cannot roll back DROP; run it outside a transaction block"))
+                } else { try run_ddl(db, mut sess, stmt, params) }
+            }
+            sess.gated = false
+            s_atomic_store_u64(db.tx_mgr.ckpt_closed, 0, .SeqCst)
+        }
+        if !busy { return res? }
+        waits += 1
+        if waits > 3000 { fail pg_err("55P03", "table is in use by another transaction") }
+        let _ = try std.tasks.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
+priv fn run_ddl(db: Database, mut sess: SessionState, stmt: Stmt, params: [Value]) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    match stmt {
+        .CreateTable { name, if_not_exists, is_temp, cols, keys } => {
+            let tid = db.create_table(name, cols.view_of(), if_not_exists, is_temp)?
+            if tid != 0 {
+                for k in keys {
+                    let kr = try add_table_key(db, name, k)
+                    if kr is .Err(e) {
+                        let _ = try db.drop_table(name, true)
+                        fail e
+                    }
+                }
+            }
+            QueryResult.empty("CREATE TABLE")
+        }
+        .DropTable { names, if_exists } => {
+            for name in names { db.drop_table(name, if_exists)? }
+            QueryResult.empty("DROP TABLE")
+        }
+        .TruncateTable { names } => {
+            for name in names { db.truncate_table(name)? }
+            QueryResult.empty("TRUNCATE TABLE")
+        }
+        .AlterAddColumn { table, col } => {
+            exec_alter_add_col(db, mut sess, table, col, params)?
+            QueryResult.empty("ALTER TABLE")
+        }
+        .AlterAddKey { table, key } => {
+            add_table_key(db, table, key)?
+            QueryResult.empty("ALTER TABLE")
+        }
+        .AlterDropConstraint { table, name, if_exists } => {
+            if name == "${table}_pkey" && table_has_hash_pk(db, table) {
+                fail pg_err("0A000", "dropping an integer or text primary key is not supported by bloodpg")
+            }
+            db.drop_index(name, if_exists)?
+            QueryResult.empty("ALTER TABLE")
+        }
+        .AlterDropColumn { table, col_name, if_exists } => {
+            db.drop_column(table, col_name, if_exists)?
+            QueryResult.empty("ALTER TABLE")
+        }
+        .AlterRenameColumn { table, old_name, new_name } => {
+            db.rename_column(table, old_name, new_name)?
+            QueryResult.empty("ALTER TABLE")
+        }
+        .AlterRenameTable { table, new_name } => {
+            db.rename_table(table, new_name)?
+            QueryResult.empty("ALTER TABLE")
+        }
+        .AlterColumnMeta { table, col_name, action } => {
+            db.alter_column_meta(table, col_name, action)?
+            QueryResult.empty("ALTER TABLE")
+        }
+        .CreateIndex { name, if_not_exists, unique, table, cols, kind } => {
+            db.create_index(name, table, cols, unique, kind, if_not_exists, false)?
+            QueryResult.empty("CREATE INDEX")
+        }
+        .DropIndex { name, if_exists } => {
+            db.drop_index(name, if_exists)?
+            QueryResult.empty("DROP INDEX")
+        }
+        _ => fail pg_err("XX000", "not a DDL statement")
+    }
+}
+
+priv fn table_has_hash_pk(db: Database, table: str) -> bool {
+    let .Some(t) = db.get_table(table) else { return false }
+    let s = t.schema_copy()
+    Table.release(move t)
+    s.pk_col.is_some()
+}
+
+/// PRIMARY KEY / UNIQUE: a single integer or text primary key uses the key hash, the rest a unique index.
+priv fn add_table_key(db: Database, table: str, k: KeyDef) needs { std.sys.Fs } fails { PgError } {
+    if k.primary && k.cols.len() == 1 && db.get_table(table) is .Some(t) {
+        let s = t.schema_copy()
+        Table.release(move t)
+        if s.find_col(k.cols[0]) is .Some(ci) && is_hash_pk_type(s.cols[ci].ty) {
+            exec_alter_add_pk(db, table, k.cols[0])?
+            return
+        }
+    }
+    let name = if k.name.len() > 0 { k.name.clone() } else if k.primary { "${table}_pkey" } else { "${table}_${std.text.join(k.cols, "_")}_key" }
+    db.create_index(name, table, k.cols, true, .BTree, false, k.primary)?
+}
+
+/// Run one writing statement inside the gate and its own transaction if none is open.
+priv fn exec_dml(db: Database, mut sess: SessionState, stmt: Stmt, params: [Value]) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let own = begin_implicit(db, mut sess)
+    let res: Result<QueryResult, PgError> = try {
+        match stmt {
+            .Insert { table, cols, values, on_conflict, returning } => exec_insert(db, mut sess, table, cols, values, on_conflict, returning, params)?
+            .InsertSelect { table, cols, query, on_conflict, returning } => {
+                let sr = exec_select(db, mut sess, query.view().clone(), params)?
+                let src: Vec<Vec<Option<Value>>> = Vec.with_capacity(sr.rows.len())
+                for r in sr.rows {
+                    let o: Vec<Option<Value>> = Vec.with_capacity(r.len())
+                    for v in r { o.push(.Some(v.clone())) }
+                    src.push(move o)
+                }
+                insert_rows(db, mut sess, table, cols, src, on_conflict, returning, params)?
+            }
+            .Update { table, sets, where_expr, returning } => exec_row_changes(db, mut sess, table, .Some(sets.clone()), where_expr, returning, params)?
+            .Delete { table, where_expr, returning } => exec_row_changes(db, mut sess, table, .None, where_expr, returning, params)?
+            _ => fail pg_err("XX000", "not a DML statement")
+        }
+    }
+    end_implicit(db, mut sess, own, res.is_ok())?
+    res?
+}
+
+priv fn exec_stmt_inner(
+    db: Database,
+    mut sess: SessionState,
+    stmt: Stmt,
+    params: [Value],
+) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     // Inside aborted transaction, reject everything except ROLLBACK / ROLLBACK TO
     if sess.tx.aborted {
         match stmt {
@@ -1243,16 +1471,7 @@ pub fn exec_stmt(
     match stmt {
         .Empty => QueryResult.empty("")
         .Begin { isolation } => {
-            if !sess.tx.active {
-                sess.tx.reset()
-                sess.tx.active = true
-                sess.tx.tx_id = db.tx_mgr.alloc_tx()
-                sess.tx.snap_ts = db.tx_mgr.snapshot_ts()
-                sess.tx.isolation = isolation ?? sess.isolation
-                if !(sess.tx.isolation is .ReadCommitted) {
-                    db.tx_mgr.enter_rr()
-                }
-            }
+            if !sess.tx.active { begin_tx(db, mut sess, isolation ?? sess.isolation, false) }
             QueryResult.empty("BEGIN")
         }
         .Commit => {
@@ -1262,9 +1481,7 @@ pub fn exec_stmt(
             QueryResult.empty("COMMIT")
         }
         .Rollback => {
-            if sess.tx.active {
-                rollback_tx(db, mut sess, 0)
-            }
+            if sess.tx.active { rollback_tx(db, mut sess) }
             QueryResult.empty("ROLLBACK")
         }
         .Savepoint(name) => {
@@ -1290,7 +1507,7 @@ pub fn exec_stmt(
                 let target_touched = sess.tx.savepoints[idx].1
                 let target_wal = sess.tx.savepoints[idx].2
                 let target_ranges = sess.tx.savepoints[idx].3
-                rollback_tx_ranges(db, mut sess, target_touched, target_ranges)
+                undo_touched(db, mut sess, target_touched, target_ranges)
                 sess.tx.wal_buf.truncate(target_wal)
                 sess.tx.savepoints.truncate(idx + 1)
                 sess.tx.aborted = false
@@ -1344,57 +1561,33 @@ pub fn exec_stmt(
             else { sess.reset_guc(name) }
             QueryResult.empty("RESET")
         }
-        .CreateTable { name, if_not_exists, is_temp, cols } => {
-            let _ = db.create_table(name, cols.view_of(), if_not_exists, is_temp)?
-            QueryResult.empty("CREATE TABLE")
-        }
-        .DropTable { names, if_exists } => {
-            for name in names {
-                db.drop_table(name, if_exists)?
+        .TruncateTable { names } if sess.tx.active && !sess.tx.implicit => {
+            // Inside a transaction block TRUNCATE must be able to roll back, so it deletes the rows.
+            let empty = true
+            for n in names {
+                if db.get_table(n) is .Some(t) {
+                    if !t.is_empty() { empty = false }
+                    Table.release(move t)
+                } else { fail pg_err_owned("42P01", "relation \"$n\" does not exist") }
             }
-            QueryResult.empty("DROP TABLE")
-        }
-        .TruncateTable { names } => {
-            for name in names {
-                db.truncate_table(name)?
+            if !empty {
+                for n in names { let _ = exec_dml(db, mut sess, .Delete { table: n.clone(), where_expr: .None, returning: [] }, params)? }
             }
             QueryResult.empty("TRUNCATE TABLE")
         }
-        .AlterAddColumn { table, col } => {
-            exec_alter_add_col(db, table, col)?
-            QueryResult.empty("ALTER TABLE")
+        .CreateTable { .. } | .DropTable { .. } | .TruncateTable { .. } | .AlterAddColumn { .. } | .AlterAddKey { .. } | .AlterDropConstraint { .. }
+        | .AlterDropColumn { .. } | .AlterRenameColumn { .. } | .AlterRenameTable { .. } | .AlterColumnMeta { .. } | .CreateIndex { .. } | .DropIndex { .. } => {
+            let r = try exec_ddl(db, mut sess, stmt, params)
+            if r.is_err() && sess.tx.active { sess.tx.aborted = true }
+            r?
         }
-        .AlterAddPrimaryKey { table, col_name } => {
-            exec_alter_add_pk(db, table, col_name)?
-            QueryResult.empty("ALTER TABLE")
+        .Insert { .. } | .InsertSelect { .. } | .Update { .. } | .Delete { .. } => exec_dml(db, mut sess, stmt, params)?
+        .Ignored { tag, what } => {
+            let r = QueryResult.empty(tag)
+            r.notice = "$what is accepted but has no effect in bloodpg"
+            r
         }
-        .AlterDropColumn { table, col_name, if_exists } => {
-            db.drop_column(table, col_name, if_exists)?
-            QueryResult.empty("ALTER TABLE")
-        }
-        .AlterRenameColumn { table, old_name, new_name } => {
-            db.rename_column(table, old_name, new_name)?
-            QueryResult.empty("ALTER TABLE")
-        }
-        .AlterRenameTable { table, new_name } => {
-            db.rename_table(table, new_name)?
-            QueryResult.empty("ALTER TABLE")
-        }
-        .CreateIndex { name, if_not_exists, unique, table, col_name, kind } => {
-            db.create_index(name, table, col_name, unique, kind, if_not_exists)?
-            QueryResult.empty("CREATE INDEX")
-        }
-        .DropIndex { name, if_exists } => {
-            db.drop_index(name, if_exists)?
-            QueryResult.empty("DROP INDEX")
-        }
-        .Insert { table, cols, values, on_conflict, returning } => {
-            exec_insert(db, mut sess, table, cols, values, on_conflict, returning, params)?
-        }
-        .InsertSelect { table, cols, query, on_conflict, returning } => {
-            let sr = exec_select(db, mut sess, query.view().clone(), params)?
-            exec_insert_values(db, mut sess, table, cols, sr.rows, on_conflict, returning, params)?
-        }
+        .Unsupported { what } => fail pg_err_owned("0A000", "$what is not supported by bloodpg")
         .Values(raw_rows) => {
             let empty_env = RowEnv { col_names: [], col_tables: [], col_oids: [] }
             let empty_row: [Value] = []
@@ -1407,13 +1600,7 @@ pub fn exec_stmt(
                 }
                 if cols.len() == 0 {
                     for ci in 0..rv.len() {
-                        let oid: u32 = match rv[ci] {
-                            .Bool(_) => 16
-                            .Int(_) => 20
-                            .Float(_) => 701
-                            .Bytes(_) => 17
-                            _ => 25
-                        }
+                        let oid = value_oid(rv[ci])
                         cols.push(("column${ci + 1}", oid))
                     }
                 }
@@ -1422,21 +1609,23 @@ pub fn exec_stmt(
             let n = rows.len()
             QueryResult { cols, rows, tag: "SELECT $n", copy_out: std.bytes.Bytes.new() }
         }
-        .Update { table, sets, where_expr, returning } => {
-            exec_update(db, mut sess, table, sets, where_expr, returning, params)?
-        }
-        .Delete { table, where_expr, returning } => {
-            exec_delete(db, mut sess, table, where_expr, returning, params)?
-        }
         .Select(sel) => exec_select(db, mut sess, sel, params)?
         .CopyFrom { table, cols, from_stdin, path, delimiter } => {
             if from_stdin {
+                let cn: u16 = if cols is .Some(cs) { cs.len().to_u16() } else {
+                    match db.get_table(table) {
+                        .Some(t) => { let sc = t.schema_copy(); Table.release(move t); sc.cols.len().to_u16() }
+                        .None => 0
+                    }
+                }
                 QueryResult {
                     cols: [],
                     rows: [],
                     tag: "",
                     is_copy_in: true,
                     copy_table: table.clone(),
+                    copy_cols: cols.clone(),
+                    copy_ncols: cn,
                     copy_delim: delimiter,
                     copy_out: std.bytes.Bytes.new(),
                 }
@@ -1451,6 +1640,12 @@ pub fn exec_stmt(
             }
         }
         .CopyTo { table, cols, to_stdout, path, delimiter } => {
+            let cn: u16 = if cols is .Some(cs) { cs.len().to_u16() } else {
+                match db.get_table(table) {
+                    .Some(t) => { let sc = t.schema_copy(); Table.release(move t); sc.cols.len().to_u16() }
+                    .None => 0
+                }
+            }
             let data = exec_copy_to_bytes(db, mut sess, table, cols, delimiter)?
             let rows_n = count_lines(data.view_of())
             if to_stdout {
@@ -1458,6 +1653,7 @@ pub fn exec_stmt(
                     cols: [],
                     rows: [],
                     tag: "COPY $rows_n",
+                    copy_ncols: cn,
                     copy_out: data,
                     has_copy_out: true,
                 }
@@ -1471,11 +1667,13 @@ pub fn exec_stmt(
             }
         }
         .Vacuum { table: _ } => {
+            let g = gate_enter(db, mut sess)
             db.gc_all_undo()
+            gate_leave(db, mut sess, g)
             QueryResult.empty("VACUUM")
         }
         .Checkpoint => {
-            db.checkpoint() catch { _ => fail pg_err("XX000", "checkpoint failed") }
+            db.checkpoint() catch { _ => fail pg_err("58030", "checkpoint failed") }
             QueryResult.empty("CHECKPOINT")
         }
         .Analyze => QueryResult.empty("ANALYZE")
@@ -1523,17 +1721,24 @@ priv fn count_lines(d: [u8]) -> u64 {
 
 pub fn commit_tx_cached(db: Database, mut sess: SessionState, mut tcache: ConnTableCache) needs { std.sys.Fs } fails { PgError } {
     if !sess.tx.active { return }
+    if sess.tx.aborted {
+        // COMMIT of a failed transaction block rolls back.
+        rollback_tx(db, mut sess)
+        return
+    }
+    let own = gate_enter(db, mut sess)
     let tx_id = sess.tx.tx_id
-    let commit_ts = db.tx_mgr.alloc_commit_ts()
     if sess.tx.wal_buf.len() > 0 || sess.tx.has_streamed_wal {
         let _ = frame_wal_record(mut sess.tx.wal_buf, tx_id, WAL_COMMIT, b"")
         let _ = db.wal.append(mut sess.tx.wal_buf, .Some(sess.sync_commit)) catch {
             _ => {
-                rollback_tx(db, mut sess, 0)
-                fail pg_err("XX000", "failed to flush WAL on COMMIT")
+                rollback_tx(db, mut sess)
+                gate_leave(db, mut sess, own)
+                fail pg_err("58030", "could not write WAL during COMMIT; transaction rolled back")
             }
         }
     }
+    let commit_ts = db.tx_mgr.alloc_commit_ts()
     let keep_undo = db.tx_mgr.has_rr_txs()
     let cur_ver = s_atomic_load_u64(db.tx_mgr.schema_version, .Acquire)
     for rg in sess.tx.touched_ranges {
@@ -1559,14 +1764,24 @@ pub fn commit_tx_cached(db: Database, mut sess: SessionState, mut tcache: ConnTa
                 Shared.with_mutex(tv[tidx].shards.view_linear()[tr.shard_idx]) { mut sh =>
                     sh.commit_deleted_pk(s, tr.local_row)
                 }
+                let _ = s_atomic_add_u64(tv[tidx].row_count, 0u64.wrapping_sub(1), .Relaxed)
             }
         }
     }
+    end_streaming(db, mut sess)
     if !(sess.tx.isolation is .ReadCommitted) {
         db.tx_mgr.leave_rr()
         db.gc_all_undo()
     }
     sess.tx.reset()
+    gate_leave(db, mut sess, own)
+}
+
+/// The commit (or abort) decision for bulk rows that went to the WAL early has been made.
+priv fn end_streaming(db: Database, mut sess: SessionState) {
+    if !sess.tx.has_streamed_wal { return }
+    sess.tx.has_streamed_wal = false
+    let _ = s_atomic_add_u64(db.tx_mgr.streaming, 0u64.wrapping_sub(1), .SeqCst)
 }
 
 pub fn commit_tx(db: Database, mut sess: SessionState) needs { std.sys.Fs } fails { PgError } {
@@ -1576,8 +1791,23 @@ pub fn commit_tx(db: Database, mut sess: SessionState) needs { std.sys.Fs } fail
     r?
 }
 
-pub fn rollback_tx_ranges(db: Database, mut sess: SessionState, keep_count: u64, keep_ranges: u64) {
+/// Undo everything the transaction did after the given marks (savepoints, failed statements).
+priv fn undo_touched(db: Database, mut sess: SessionState, keep_count: u64, keep_ranges: u64) {
     let tx_id = sess.tx.tx_id
+    // Single-row changes first, newest first; a row changed before the mark keeps that earlier change.
+    let i = sess.tx.touched.len()
+    while i > keep_count {
+        i -= 1
+        let tr = sess.tx.touched[i]
+        if db.get_table_by_id(tr.table_id) is .Some(t) {
+            let s = t.schema_copy()
+            Shared.with_mutex(t.shards.view_linear()[tr.shard_idx]) { mut sh =>
+                sh.rollback_row(s, tr.local_row, tx_id, tr.undo_mark)
+            }
+            Table.release(move t)
+        }
+    }
+    sess.tx.touched.truncate(keep_count)
     let ri = sess.tx.touched_ranges.len()
     while ri > keep_ranges {
         ri -= 1
@@ -1586,7 +1816,7 @@ pub fn rollback_tx_ranges(db: Database, mut sess: SessionState, keep_count: u64,
             let s = t.schema_copy()
             Shared.with_mutex(t.shards.view_linear()[rg.shard_idx]) { mut sh =>
                 for off in 0..rg.count {
-                    sh.rollback_row(s, pack_local_row(rg.block_idx, rg.start_slot + off), tx_id)
+                    sh.rollback_bulk_row(s, pack_local_row(rg.block_idx, rg.start_slot + off), tx_id)
                 }
             }
             s_atomic_add_u64(t.row_count, 0u64.wrapping_sub(rg.count), .Relaxed)
@@ -1594,137 +1824,171 @@ pub fn rollback_tx_ranges(db: Database, mut sess: SessionState, keep_count: u64,
         }
     }
     sess.tx.touched_ranges.truncate(keep_ranges)
-    // Touched rows are unwound in reverse savepoint order. storage.rollback_row stops
-    // at the previous transaction owner, so consecutive entries for one row are safe.
-    let i = sess.tx.touched.len()
-    while i > keep_count {
-        i -= 1
-        let tr = sess.tx.touched[i]
-        if db.get_table_by_id(tr.table_id) is .Some(t) {
-            let s = t.schema_copy()
-            Shared.with_mutex(t.shards.view_linear()[tr.shard_idx]) { mut sh =>
-                sh.rollback_row(s, tr.local_row, tx_id)
-            }
-            Table.release(move t)
-        }
-    }
-    sess.tx.touched.truncate(keep_count)
-    if keep_count == 0 && keep_ranges == 0 {
-        if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) {
-            db.tx_mgr.leave_rr()
-        }
-        sess.tx.reset()
-    }
 }
 
-pub fn rollback_tx(db: Database, mut sess: SessionState, keep_count: u64) {
-    let keep_ranges: u64 = if keep_count == 0 { 0 } else { sess.tx.touched_ranges.len() }
-    rollback_tx_ranges(db, mut sess, keep_count, keep_ranges)
+pub fn rollback_tx(db: Database, mut sess: SessionState) {
+    if !sess.tx.active { return }
+    let own = gate_enter(db, mut sess)
+    undo_touched(db, mut sess, 0, 0)
+    end_streaming(db, mut sess)
+    if !(sess.tx.isolation is .ReadCommitted) { db.tx_mgr.leave_rr() }
+    sess.tx.reset()
+    gate_leave(db, mut sess, own)
 }
 
+/// Insert one row inside the open transaction and the write gate.
+/// On a duplicate key the row is taken back, `conflict` names the existing row, and 23505 is raised.
 priv fn insert_row_into_table(
     db: Database,
     mut sess: SessionState,
     t: Table,
     schema: TableSchema,
     vals: [Value],
-) -> u64 needs { std.sys.Fs } fails { PgError } {
-    // Check NOT NULL constraints
+    mut conflict: u64,
+) -> u64 needs { std.tasks.Tasks } fails { PgError } {
     for c in 0..schema.cols.len() {
         if !schema.cols[c].nullable && vals[c] is .Null {
-            fail pg_err_owned("23502", "null value in column \"${schema.cols[c].name}\" violates not-null constraint")
+            fail pg_err_owned("23502", "null value in column \"${schema.cols[c].name}\" of relation \"${schema.name}\" violates not-null constraint")
         }
     }
-    let autocommit = !sess.tx.active
-    let my_tx = if autocommit { 0 } else { sess.tx.tx_id }
-    let commit_ts = if autocommit { db.tx_mgr.alloc_commit_ts() } else { 0 }
+    let my_tx = sess.tx.tx_id
     let si = choose_insert_shard(schema, vals, s_atomic_load_u64(t.row_count, .Relaxed))
-    let dup = false
     let local_row: u64 = 0
-    Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
-        if schema.pk_col is .Some(pk_c) {
-            match schema.cols[pk_c].ty {
-                .Int2 | .Int4 | .Int8 | .Date | .Timestamp => {
-                    if vals[pk_c] is .Int(k) {
-                        if sh.pk_int.get(k) is .Some(existing_lr) {
-                            let bi = row_block(existing_lr)
-                            let sl = row_slot(existing_lr)
-                            if (sh.blocks[bi].flags[sl] & ROW_DELETED) == 0 {
-                                dup = true
-                                return
-                            }
-                        }
-                    }
-                }
-                .Text => {
-                    if vals[pk_c] is .Text(txt) {
-                        if sh.pk_text.lookup(txt) is .Some(existing_lr) {
-                            let bi = row_block(existing_lr)
-                            let sl = row_slot(existing_lr)
-                            if (sh.blocks[bi].flags[sl] & ROW_DELETED) == 0 {
-                                dup = true
-                                return
-                            }
-                        }
-                    }
-                }
-                _ => ()
+    let spins: u64 = 0
+    loop {
+        // 0 inserted, 1 duplicate, 2 key held by another transaction
+        let state: u8 = 0
+        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+            if schema.pk_col is .Some(pk_c) && pk_lookup_in_shard(sh, vals[pk_c]) is .Some(lr) {
+                let bi = row_block(lr)
+                let sl = row_slot(lr)
+                let f = sh.blocks[bi].flags[sl]
+                if (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != my_tx { state = 2; return }
+                if (f & ROW_DELETED) == 0 { state = 1; conflict = pack_global_row(si, lr); return }
             }
+            local_row = sh.insert_row(schema, vals, my_tx, 0)
         }
-        local_row = sh.insert_row(schema, vals, my_tx, commit_ts)
+        if state == 0 { break }
+        if state == 1 { fail pg_err_owned("23505", "duplicate key value violates unique constraint \"${schema.name}_pkey\"") }
+        wait_for_row(db, mut sess, mut spins)?
     }
-    if dup {
-        fail pg_err("23505", "duplicate key value violates unique constraint")
-    }
-    let _ = s_atomic_add_u64(t.row_count, 1, .Relaxed)
-    // Maintain secondary indexes
     let gid = pack_global_row(si, local_row)
-    let iv = t.indexes.view_linear()
-    for i in 0..iv.len() {
-        Shared.with_mutex(iv[i]) { mut idx =>
-            let k = match vals[idx.schema.col_idx] {
-                .Int(n) => n
-                .Text(txt) => hash_bytes(txt).to_i64()
-                _ => 0
-            }
-            match idx.schema.kind {
-                .BTree => idx.btree.insert(k, gid)
-                .Hash => { let _ = idx.hash.insert(k, gid) }
-            }
-        }
-    }
-    // WAL logging
+    let mark = sess.tx.touched.len()
+    let wal_mark = sess.tx.wal_buf.len()
+    sess.tx.touched.push(TxTouchedRow { table_id: t.id, shard_idx: si, local_row })
+    let _ = s_atomic_add_u64(t.row_count, 1, .Relaxed)
     if !schema.is_temp {
-        let p = std.bytes.Bytes.with_capacity(64)
-        p.push_u32_le(t.id)
-        p.push_u64_le(si)
-        p.push_u32_le(vals.len().to_u32())
-        for v in vals { encode_value(v, mut p) }
-        if autocommit {
-            let wb = std.bytes.Bytes.with_capacity(p.len() + 80)
-            let wtx = db.tx_mgr.alloc_tx()
-            let _ = frame_wal_record(mut wb, wtx, WAL_INSERT, p.view_of())
-            let _ = frame_wal_record(mut wb, wtx, WAL_COMMIT, b"")
-            let _ = db.wal.append(mut wb, .Some(sess.sync_commit)) catch {
-                _ => {
-                    Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
-                        sh.delete_row(schema, local_row, 0, db.tx_mgr.alloc_commit_ts())
-                    }
-                    s_atomic_add_u64(t.row_count, 0u64.wrapping_sub(1), .Relaxed)
-                    fail pg_err("XX000", "failed to flush WAL on INSERT")
-                }
-            }
-        } else {
-            let _ = frame_wal_record(mut sess.tx.wal_buf, my_tx, WAL_INSERT, p.view_of())
-            sess.tx.touched.push(TxTouchedRow {
-                table_id: t.id,
-                shard_idx: si,
-                local_row,
-                savepoint_depth: sess.tx.savepoints.len().to_u32(),
-            })
+        let start = frame_wal_record(mut sess.tx.wal_buf, my_tx, WAL_INSERT_AT, b"")
+        sess.tx.wal_buf.push_u32_le(t.id)
+        sess.tx.wal_buf.push_u64_le(gid)
+        sess.tx.wal_buf.push_u32_le(vals.len().to_u32())
+        for v in vals { encode_value(v, mut sess.tx.wal_buf) }
+        sess.tx.wal_buf.put_u32_le(start + 21, (sess.tx.wal_buf.len() - start - WAL_HDR_LEN).to_u32())
+    }
+    if t.has_indexes() {
+        let ir = try add_index_entries(db, mut sess, t, gid, vals, [], mut conflict)
+        if ir is .Err(e) {
+            undo_touched(db, mut sess, mark, sess.tx.touched_ranges.len())
+            sess.tx.wal_buf.truncate(wal_mark)
+            let _ = s_atomic_add_u64(t.row_count, 0u64.wrapping_sub(1), .Relaxed)
+            fail e
         }
     }
     gid
+}
+
+priv fn index_affected(ix: IndexSchema, changed: Vec<u64>) -> bool {
+    if changed.len() == 0 { return true }
+    for c in ix.cols { if changed.contains(c) { return true } }
+    false
+}
+
+/// Enforce uniqueness for the new version of a row and index it. `changed` empty means every column is new.
+priv fn add_index_entries(
+    db: Database,
+    mut sess: SessionState,
+    t: Table,
+    gid: u64,
+    row: [Value],
+    changed: Vec<u64>,
+    mut conflict: u64,
+) needs { std.tasks.Tasks } fails { PgError } {
+    let my_tx = sess.tx.tx_id
+    let spins: u64 = 0
+    let other: Vec<Value> = []
+    loop {
+        // 0 done, 1 duplicate, 2 a candidate row is still undecided
+        let state: u8 = 0
+        let cname: str = ""
+        Shared.with_mutex(t.indexes) { mut set =>
+            for i in 0..set.list.len() {
+                if !set.list[i].schema.unique || !index_affected(set.list[i].schema, changed) { continue }
+                let .Some(k) = set.list[i].key_of(row) else { continue }
+                let cands: Vec<u64> = []
+                set.list[i].btree.range_scan_ex(k, true, true, k, true, true, mut cands)
+                for g in cands {
+                    if g == gid { continue }
+                    let lr = global_local(g)
+                    let bi = row_block(lr)
+                    let sl = row_slot(lr)
+                    Shared.with_mutex(t.shards.view_linear()[global_shard(g)]) { mut sh =>
+                        if bi >= sh.blocks.len() || sl >= sh.blocks[bi].row_count { return }
+                        let f = sh.blocks[bi].flags[sl]
+                        let foreign = (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != my_tx
+                        if !foreign && (f & ROW_DELETED) != 0 { return }
+                        sh.read_row_current(bi, sl, row.len(), mut other)
+                        let same = set.list[i].same_key(row, other.view_of())
+                        if foreign && !same {
+                            // The committed version may still hold the key if that transaction rolls back.
+                            sh.read_row_mvcc(bi, sl, row.len(), 0, std.u64.MAX - 1, mut other)
+                            same = set.list[i].same_key(row, other.view_of())
+                        }
+                        if same { state = if foreign { 2 } else { 1 } }
+                    }
+                    if state != 0 {
+                        conflict = g
+                        cname = set.list[i].schema.name.clone()
+                        return
+                    }
+                }
+            }
+            let may_rebuild = !db.tx_mgr.has_rr_txs()
+            for i in 0..set.list.len() {
+                if !index_affected(set.list[i].schema, changed) { continue }
+                if set.list[i].key_of(row) is .Some(k) { t.index_add(mut set.list[i], k, gid, may_rebuild) }
+            }
+        }
+        if state == 0 { return }
+        if state == 1 { fail pg_err_owned("23505", "duplicate key value violates unique constraint \"$cname\"") }
+        wait_for_row(db, mut sess, mut spins)?
+    }
+}
+
+priv fn parse_default_expr(text: str) -> Expr fails { PgError } {
+    let stmts = parse_sql("SELECT $text")?
+    if stmts.len() == 1 && stmts[0] is .Select(sel) && sel.items.len() == 1 && sel.items[0] is .Expr { expr, alias: _ } {
+        return expr.clone()
+    }
+    fail pg_err_owned("0A000", "cannot evaluate DEFAULT expression: $text")
+}
+
+/// Parsed DEFAULT expressions per column (None for literals, serials and columns without default).
+priv fn default_exprs(schema: TableSchema) -> Vec<Option<Expr>> fails { PgError } {
+    let out: Vec<Option<Expr>> = []
+    for c in schema.cols {
+        out.push(if c.default_expr.len() > 0 { .Some(parse_default_expr(c.default_expr)?) } else { .None })
+    }
+    out
+}
+
+priv fn column_default(db: Database, mut sess: SessionState, t: Table, c: ColDef, e: Option<Expr>, params: [Value]) -> Value needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if c.is_serial { return .Int(t.next_serial()) }
+    if e is .Some(ex) {
+        let env = RowEnv { col_names: [], col_tables: [], col_oids: [] }
+        let none: [Value] = []
+        return coerce_col(eval_expr_with_db(db, mut sess, ex, none, env, params)?, c)?
+    }
+    coerce_col(c.default_value(), c)?
 }
 
 priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { std.sys.Fs } fails { PgError } {
@@ -1737,8 +2001,12 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
         fail pg_err_owned("42703", "column \"$col_name\" does not exist")
     }
     let estimated_rows = s_atomic_load_u64(t.row_count, .Relaxed)
+    if old_schema.pk_col.is_some() {
+        Table.release(move t)
+        fail pg_err_owned("42P16", "multiple primary keys for table \"$table_name\" are not allowed")
+    }
     let pk_is_int = match old_schema.cols[pk_c].ty {
-        .Int2 | .Int4 | .Int8 | .Date | .Timestamp => true
+        .Int2 | .Int4 | .Int8 => true
         _ => false
     }
     let pk_is_text = old_schema.cols[pk_c].ty is .Text
@@ -1823,6 +2091,7 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
             }
         }
         s_atomic_store_u64(t.row_count, count, .Release)
+        t.rebuild_indexes()
         Table.release(move t)
         let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
         return
@@ -1913,131 +2182,61 @@ priv fn exec_alter_add_pk(db: Database, table_name: str, col_name: str) needs { 
     }
     Vec.drain_with(move fresh) { move sh => Shared.release_mutex(move sh) }
     s_atomic_store_u64(t.row_count, count, .Release)
+    t.rebuild_indexes()
     Table.release(move t)
     let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
 }
 
-priv fn exec_alter_add_col(db: Database, table_name: str, col: ColDef) needs { std.sys.Fs } fails { PgError } {
+/// Add a column and fill existing rows with its default, evaluated once as PostgreSQL does.
+priv fn exec_alter_add_col(db: Database, mut sess: SessionState, table_name: str, col: ColDef, params: [Value]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if col.is_pk { fail pg_err("0A000", "ADD COLUMN ... PRIMARY KEY is not supported by bloodpg; add the column and the key separately") }
     let .Some(t) = db.get_table(table_name) else {
         fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
     }
-    let def_val = col.default_value()
-    let ty = col.ty
     let old_schema = t.schema_copy()
-    if !old_schema.is_temp {
-        let payload = std.bytes.Bytes.with_capacity(64)
-        payload.push_u32_le(t.id)
-        encode_col_def(col, mut payload)
-        let wb = std.bytes.Bytes.with_capacity(payload.len() + 32)
-        let _ = frame_wal_record(mut wb, 0, WAL_ADD_COLUMN, payload.view_of())
-        let _ = db.wal.append(mut wb, .Some(true)) catch { _ => {
-            Table.release(move t)
-            fail pg_err("XX000", "failed to write WAL for ADD COLUMN")
-        } }
-    }
-    Shared.with_mutex(t.meta) { mut m =>
-        m.schema.cols.push(col.clone())
-    }
-    let sv = t.shards.view_linear()
-    for si in 0..sv.len() {
-        Shared.with_mutex(sv[si]) { mut sh =>
-            for bi in 0..sh.blocks.len() {
-                let rc = sh.blocks[bi].row_count
-                let cb = ColumnBlock.new(ty, rc)
-                for _ in 0..rc { cb.push_value(def_val) }
-                sh.blocks[bi].cols.push(move cb)
-            }
-        }
-    }
-    Table.release(move t)
-    let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
-}
-
-priv fn exec_insert_values(
-    db: Database,
-    mut sess: SessionState,
-    table_name: str,
-    col_names: Option<Vec<str>>,
-    src_rows: Vec<Vec<Value>>,
-    on_conflict: OnConflict,
-    returning: Vec<SelectItem>,
-    params: [Value],
-) -> QueryResult needs { std.sys.Fs } fails { PgError } {
-    let .Some(t) = db.get_table(table_name) else {
-        fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
-    }
-    let schema = t.schema_copy()
-    let ncols = schema.cols.len()
-    let col_map: Vec<u64> = []
-    if col_names is .Some(names) {
-        for n in names {
-            let .Some(ci) = schema.find_col(n) else {
-                Table.release(move t)
-                fail pg_err_owned("42703", "column \"$n\" of relation \"$table_name\" does not exist")
-            }
-            col_map.push(ci)
-        }
-    } else {
-        for c in 0..ncols { col_map.push(c) }
-    }
-    let inserted: u64 = 0
-    let ret_rows: Vec<Vec<Value>> = []
-    let row_vals: Vec<Value> = Vec.with_capacity(ncols)
     let res: Result<(), PgError> = try {
-        for srow in src_rows {
-            if srow.len() > col_map.len() {
-                fail pg_err("42601", "INSERT has more expressions than target columns")
-            }
-            row_vals.clear()
-            for c in 0..ncols {
-                if schema.cols[c].is_serial {
-                    row_vals.push(.Int(t.next_serial()))
-                } else {
-                    row_vals.push(schema.cols[c].default_value())
-                }
-            }
-            for i in 0..srow.len() {
-                let ci = col_map[i]
-                let v = srow[i].clone()
-                if schema.cols[ci].is_serial && v is .Int(sv) {
-                    t.bump_serial_if_below(sv)
-                }
-                row_vals[ci] = coerce_value(v, schema.cols[ci].ty)?
-            }
-            let ins_res = try insert_row_into_table(db, mut sess, t, schema, row_vals.view_of())
-            match move ins_res {
-                .Ok(_) => {
-                    inserted += 1
-                    if returning.len() > 0 {
-                        ret_rows.push(eval_returning_row(returning, schema, row_vals.view_of(), params)?)
-                    }
-                }
-                .Err(e) => {
-                    if e.code == "23505" {
-                        match on_conflict {
-                            .DoNothing => ()
-                            .DoUpdate { target_col: _, sets } => {
-                                if schema.pk_col is .Some(pk_c) {
-                                    let _ = upsert_existing_row(db, mut sess, t, schema, pk_c, row_vals[pk_c], sets, params)?
-                                    inserted += 1
-                                    if returning.len() > 0 {
-                                        ret_rows.push(eval_returning_row(returning, schema, row_vals.view_of(), params)?)
-                                    }
-                                }
-                            }
-                            .None => fail e
-                        }
-                    } else {
-                        fail e
-                    }
-                }
-            }
+        if old_schema.find_col(col.name) is .Some(ci) && old_schema.cols[ci].name == col.name {
+            fail pg_err_owned("42701", "column \"${col.name}\" of relation \"$table_name\" already exists")
         }
+        let c = col.clone()
+        c.is_unique = false
+        let ex: Option<Expr> = if c.default_expr.len() > 0 { .Some(parse_default_expr(c.default_expr)?) } else { .None }
+        let fill: Value = if c.is_serial { .Null } else { column_default(db, mut sess, t, c, ex, params)? }
+        if !c.nullable && !c.is_serial && fill is .Null && !t.is_empty() {
+            fail pg_err_owned("23502", "column \"${c.name}\" of relation \"$table_name\" contains null values")
+        }
+        if !old_schema.is_temp {
+            let payload = std.bytes.Bytes.with_capacity(64)
+            payload.push_u32_le(t.id)
+            encode_col_def(c, mut payload)
+            encode_value(fill, mut payload)
+            let wb = std.bytes.Bytes.with_capacity(payload.len() + 32)
+            let _ = frame_wal_record(mut wb, 0, WAL_ADD_COLUMN, payload.view_of())
+            let _ = db.wal.append(mut wb, .Some(true)) catch { _ => fail pg_err("58030", "failed to write WAL for ADD COLUMN") }
+        }
+        apply_add_column(t, c, fill)
     }
     Table.release(move t)
     res?
-    let cols = if returning.len() > 0 { build_returning_cols(returning, schema) } else { [] }
-    QueryResult { cols, rows: ret_rows, tag: "INSERT 0 $inserted", copy_out: std.bytes.Bytes.new() }
+    let _ = s_atomic_add_u64(db.tx_mgr.schema_version, 1, .Release)
+    if col.is_unique { add_table_key(db, table_name, KeyDef { cols: [col.name.clone()] })? }
+}
+
+/// Resolve an INSERT/COPY column list to column positions.
+priv fn resolve_columns(schema: TableSchema, names: Option<Vec<str>>) -> Vec<u64> fails { PgError } {
+    let out: Vec<u64> = []
+    if names is .Some(ns) {
+        for n in ns {
+            let .Some(ci) = schema.find_col(n) else {
+                fail pg_err_owned("42703", "column \"$n\" of relation \"${schema.name}\" does not exist")
+            }
+            if out.contains(ci) { fail pg_err_owned("42701", "column \"$n\" specified more than once") }
+            out.push(ci)
+        }
+    } else {
+        for c in 0..schema.cols.len() { out.push(c) }
+    }
+    out
 }
 
 priv fn exec_insert(
@@ -2049,154 +2248,375 @@ priv fn exec_insert(
     on_conflict: OnConflict,
     returning: Vec<SelectItem>,
     params: [Value],
-) -> QueryResult needs { std.sys.Fs } fails { PgError } {
+) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let env = RowEnv { col_names: [], col_tables: [], col_oids: [] }
+    let none: [Value] = []
+    let src: Vec<Vec<Option<Value>>> = Vec.with_capacity(values.len())
+    for exprs in values {
+        let row: Vec<Option<Value>> = Vec.with_capacity(exprs.len())
+        for e in exprs {
+            row.push(if e is .Default { .None } else { .Some(eval_expr_with_db(db, mut sess, e, none, env, params)?) })
+        }
+        src.push(move row)
+    }
+    insert_rows(db, mut sess, table_name, col_names, src, on_conflict, returning, params)?
+}
+
+/// Insert prepared rows; a missing value (`None`) means DEFAULT.
+priv fn insert_rows(
+    db: Database,
+    mut sess: SessionState,
+    table_name: str,
+    col_names: Option<Vec<str>>,
+    src: Vec<Vec<Option<Value>>>,
+    on_conflict: OnConflict,
+    returning: Vec<SelectItem>,
+    params: [Value],
+) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let .Some(t) = db.get_table(table_name) else {
         fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
     }
+    let r = try insert_rows_into(db, mut sess, t, col_names, src, on_conflict, returning, params)
+    Table.release(move t)
+    r?
+}
+
+priv fn insert_rows_into(
+    db: Database,
+    mut sess: SessionState,
+    t: Table,
+    col_names: Option<Vec<str>>,
+    src: Vec<Vec<Option<Value>>>,
+    on_conflict: OnConflict,
+    returning: Vec<SelectItem>,
+    params: [Value],
+) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let schema = t.schema_copy()
     let ncols = schema.cols.len()
-    let col_map: Vec<u64> = []
-    if col_names is .Some(names) {
-        for n in names {
-            let .Some(ci) = schema.find_col(n) else {
-                Table.release(move t)
-                fail pg_err_owned("42703", "column \"$n\" of relation \"$table_name\" does not exist")
-            }
-            col_map.push(ci)
-        }
-    } else {
-        for c in 0..ncols { col_map.push(c) }
-    }
+    let col_map = resolve_columns(schema, col_names)?
+    let defaults = default_exprs(schema)?
+    let slot_of: Vec<i64> = Vec.filled(ncols, -1)
+    for i in 0..col_map.len() { slot_of[col_map[i]] = i.to_i64() }
     let inserted: u64 = 0
     let ret_rows: Vec<Vec<Value>> = []
-    let row_vals: Vec<Value> = Vec.with_capacity(ncols)
-    let empty_row: [Value] = []
-    let res: Result<(), PgError> = try {
-        for exprs in values {
-            if exprs.len() > col_map.len() {
-                fail pg_err("42601", "INSERT has more expressions than target columns")
+    for srow in src {
+        if srow.len() > col_map.len() { fail pg_err("42601", "INSERT has more expressions than target columns") }
+        if srow.len() > 0 && srow.len() < col_map.len() && col_names.is_some() { fail pg_err("42601", "INSERT has more target columns than expressions") }
+        let row: Vec<Value> = Vec.with_capacity(ncols)
+        for c in 0..ncols {
+            let given: Option<Value> = if slot_of[c] >= 0 && slot_of[c].to_u64() < srow.len() { srow[slot_of[c].to_u64()].clone() } else { .None }
+            let v: Value = match given {
+                .Some(gv) => coerce_col(gv, schema.cols[c])?
+                .None => column_default(db, mut sess, t, schema.cols[c], defaults[c], params)?
             }
-            row_vals.clear()
-            for c in 0..ncols {
-                if schema.cols[c].is_serial {
-                    row_vals.push(.Int(t.next_serial()))
-                } else {
-                    row_vals.push(schema.cols[c].default_value())
-                }
-            }
-            for i in 0..exprs.len() {
-                if exprs[i] is .Default { continue }
-                let ci = col_map[i]
-                let v = eval_expr_simple(exprs[i], empty_row, schema, params)?
-                if schema.cols[ci].is_serial && v is .Int(sv) {
-                    t.bump_serial_if_below(sv)
-                }
-                row_vals[ci] = coerce_value(v, schema.cols[ci].ty)?
-            }
-            let ins_res = try insert_row_into_table(db, mut sess, t, schema, row_vals.view_of())
-            match move ins_res {
+            if schema.cols[c].is_serial && v is .Int(sv) { t.bump_serial_if_below(sv) }
+            row.push(move v)
+        }
+        let tries: u64 = 0
+        loop {
+            let conflict: u64 = NO_ROW
+            let g = gate_enter(db, mut sess)
+            let ir = try insert_row_into_table(db, mut sess, t, schema, row.view_of(), mut conflict)
+            gate_leave(db, mut sess, g)
+            match ir {
                 .Ok(_) => {
                     inserted += 1
-                    if returning.len() > 0 {
-                        ret_rows.push(eval_returning_row(returning, schema, row_vals.view_of(), params)?)
-                    }
+                    if returning.len() > 0 { ret_rows.push(eval_returning_row(db, mut sess, returning, schema, row.view_of(), params)?) }
+                    break
                 }
                 .Err(e) => {
-                    if e.code == "23505" {
-                        match on_conflict {
-                            .DoNothing => ()
-                            .DoUpdate { target_col: _, sets } => {
-                                if schema.pk_col is .Some(pk_c) {
-                                    let _ = upsert_existing_row(db, mut sess, t, schema, pk_c, row_vals[pk_c], sets, params)?
-                                    inserted += 1
-                                    if returning.len() > 0 {
-                                        ret_rows.push(eval_returning_row(returning, schema, row_vals.view_of(), params)?)
-                                    }
-                                }
+                    if e.code != "23505" { fail e }
+                    match on_conflict {
+                        .None => fail e
+                        .DoNothing => break
+                        .DoUpdate { sets, where_expr } => {
+                            let changed: Vec<Value> = []
+                            let done = upsert_row(db, mut sess, t, schema, conflict, sets, where_expr, row, defaults, params, mut changed)?
+                            if done == 1 {
+                                inserted += 1
+                                if returning.len() > 0 { ret_rows.push(eval_returning_row(db, mut sess, returning, schema, changed.view_of(), params)?) }
                             }
-                            .None => fail e
+                            if done != 2 { break }
+                            // The conflicting row vanished meanwhile: try the insert again.
+                            tries += 1
+                            if tries > 100 { fail e }
                         }
-                    } else {
-                        fail e
                     }
                 }
             }
         }
     }
-    Table.release(move t)
-    res?
     let cols = if returning.len() > 0 { build_returning_cols(returning, schema) } else { [] }
     QueryResult { cols, rows: ret_rows, tag: "INSERT 0 $inserted", copy_out: std.bytes.Bytes.new() }
 }
 
-priv fn upsert_existing_row(
+/// ON CONFLICT DO UPDATE on the existing row `gid`. Returns 0 not matched by WHERE, 1 updated, 2 row is gone.
+priv fn upsert_row(
     db: Database,
     mut sess: SessionState,
     t: Table,
     schema: TableSchema,
-    pk_c: u64,
-    pk_val: Value,
+    gid: u64,
     sets: Vec<(str, Expr)>,
+    where_expr: Option<Expr>,
+    excluded: Vec<Value>,
+    defaults: Vec<Option<Expr>>,
     params: [Value],
-) -> u64 needs { std.sys.Fs } fails { PgError } {
-    let _ = pk_c
-    let si = match pk_val {
-        .Int(k) => pk_shard_for_int(k)
-        .Text(s) => pk_shard_for_text(s)
-        _ => return 0
-    }
-    let autocommit = !sess.tx.active
-    let my_tx = if autocommit { 0 } else { sess.tx.tx_id }
-    let row_buf: Vec<Value> = []
-    let changes: Vec<(u64, Value)> = []
-    let lr_out: u64 = NO_ROW
-    Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
-        let found: Option<u64> = match pk_val {
-            .Int(k) => sh.pk_int.get(k)
-            .Text(s) => sh.pk_text.lookup(s)
-            _ => .None
-        }
-        if found is .Some(lr) {
-            lr_out = lr
-            let bi = row_block(lr)
-            let sl = row_slot(lr)
-            sh.read_row_mvcc(bi, sl, schema.cols.len(), my_tx, db.tx_mgr.snapshot_ts(), mut row_buf)
-            for (cname, expr) in sets {
-                if schema.find_col(cname) is .Some(ci) {
-                    let nv = coerce_value(eval_expr_simple(expr, row_buf.view_of(), schema, params)?, schema.cols[ci].ty)?
-                    changes.push((ci, move nv))
+    mut out_row: Vec<Value>,
+) -> u8 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let ex_env = RowEnv.from_schema(schema, "excluded")
+    let (set_cols, set_exprs) = split_sets(schema, sets)?
+    let spins: u64 = 0
+    loop {
+        let plan = match plan_row(db, mut sess, t, schema, global_shard(gid), global_local(gid), where_expr, set_cols, set_exprs, false, defaults, ex_env, excluded, params)? {
+            .Some(p) => p
+            .None => {
+                let gone = true
+                let lr = global_local(gid)
+                Shared.with_mutex(t.shards.view_linear()[global_shard(gid)]) { mut sh =>
+                    gone = (sh.blocks[row_block(lr)].flags[row_slot(lr)] & ROW_DELETED) != 0
                 }
+                return if gone { 2 } else { 0 }
             }
-            let cts = if autocommit { db.tx_mgr.alloc_commit_ts() } else { 0 }
-            for i in 0..changes.len() {
-                let ci = changes[i].0
-                let nv = changes[i].1.clone()
-                let _ = sh.update_col_inplace(lr, ci, nv, my_tx, cts)
+        }
+        if apply_row_locked(db, mut sess, t, schema, plan, false, set_cols)? {
+            out_row = plan.new_row
+            return 1
+        }
+        wait_for_row(db, mut sess, mut spins)?
+    }
+}
+
+priv fn split_sets(schema: TableSchema, sets: Vec<(str, Expr)>) -> (Vec<u64>, Vec<Expr>) fails { PgError } {
+    let cols: Vec<u64> = []
+    let exprs: Vec<Expr> = []
+    for (cname, e) in sets {
+        let .Some(ci) = schema.find_col(cname) else { fail pg_err_owned("42703", "column \"$cname\" of relation \"${schema.name}\" does not exist") }
+        if cols.contains(ci) { fail pg_err_owned("42601", "multiple assignments to same column \"$cname\"") }
+        cols.push(ci)
+        exprs.push(e.clone())
+    }
+    (cols, exprs)
+}
+
+/// The decision for one row, made without holding locks, plus the row state it was based on.
+priv struct RowPlan {
+    pub si: u64
+    pub lr: u64
+    pub xmin: u64
+    pub undo: u64
+    pub flags: u8
+    pub old_row: Vec<Value>
+    pub new_row: Vec<Value>
+}
+
+/// Read a row, evaluate WHERE and the new values. None: the row does not qualify.
+priv fn plan_row(
+    db: Database,
+    mut sess: SessionState,
+    t: Table,
+    schema: TableSchema,
+    si: u64,
+    lr: u64,
+    where_expr: Option<Expr>,
+    set_cols: Vec<u64>,
+    set_exprs: Vec<Expr>,
+    is_delete: bool,
+    defaults: Vec<Option<Expr>>,
+    extra_env: RowEnv,
+    extra_row: Vec<Value>,
+    params: [Value],
+) -> Option<RowPlan> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let bi = row_block(lr)
+    let sl = row_slot(lr)
+    let ncols = schema.cols.len()
+    let rr = !(sess.tx.isolation is .ReadCommitted)
+    let plan = RowPlan { si, lr, xmin: 0, undo: 0, flags: 0, old_row: [], new_row: [] }
+    let spins: u64 = 0
+    let newer = false
+    loop {
+        // 0 skip, 1 read, 2 held by another transaction
+        let state: u8 = 0
+        Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
+            if bi >= sh.blocks.len() || sl >= sh.blocks[bi].row_count { return }
+            let f = sh.blocks[bi].flags[sl]
+            let foreign = (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != sess.tx.tx_id
+            if rr {
+                // Repeatable Read works on its snapshot; a later change of a matching row is a conflict.
+                if !sh.is_row_visible(bi, sl, sess.tx.tx_id, sess.tx.snap_ts) { return }
+                sh.read_row_mvcc(bi, sl, ncols, sess.tx.tx_id, sess.tx.snap_ts, mut plan.old_row)
+                newer = foreign || ((f & ROW_LOCKED) == 0 && sh.blocks[bi].get_xmin(sl) > sess.tx.snap_ts)
+            } else {
+                if foreign { state = 2; return }
+                if (f & ROW_DELETED) != 0 { return }
+                sh.read_row_current(bi, sl, ncols, mut plan.old_row)
             }
+            plan.xmin = sh.blocks[bi].get_xmin(sl)
+            plan.undo = sh.blocks[bi].get_undo(sl)
+            plan.flags = f
+            state = 1
+        }
+        if state == 0 { return .None }
+        if state == 1 { break }
+        wait_for_row(db, mut sess, mut spins)?
+    }
+    let env = RowEnv.from_schema(schema, schema.name)
+    let row = plan.old_row.clone()
+    if extra_row.len() > 0 {
+        env.append(extra_env)
+        for v in extra_row { row.push(v.clone()) }
+    }
+    if where_expr is .Some(we) {
+        if !(eval_expr_with_db(db, mut sess, we, row.view_of(), env, params)?.as_bool() ?? false) { return .None }
+    }
+    if newer { fail pg_err("40001", "could not serialize access due to concurrent update") }
+    if !is_delete {
+        plan.new_row = plan.old_row.clone()
+        for i in 0..set_cols.len() {
+            let ci = set_cols[i]
+            // All assignments see the old row.
+            let v = if set_exprs[i] is .Default { column_default(db, mut sess, t, schema.cols[ci], defaults[ci], params)? }
+                else { coerce_col(eval_expr_with_db(db, mut sess, set_exprs[i], row.view_of(), env, params)?, schema.cols[ci])? }
+            if v is .Null && !schema.cols[ci].nullable {
+                fail pg_err_owned("23502", "null value in column \"${schema.cols[ci].name}\" of relation \"${schema.name}\" violates not-null constraint")
+            }
+            plan.new_row[ci] = move v
         }
     }
-    if lr_out != NO_ROW && changes.len() > 0 && !schema.is_temp {
-        let p = std.bytes.Bytes.with_capacity(64)
-        p.push_u32_le(t.id)
-        p.push_u64_le(si)
-        p.push_u64_le(lr_out)
-        p.push_u32_le(changes.len().to_u32())
-        for (ci, nv) in changes {
-            p.push_u32_le(ci.to_u32())
-            encode_value(nv, mut p)
+    .Some(plan)
+}
+
+priv fn apply_row_locked(db: Database, mut sess: SessionState, t: Table, schema: TableSchema, p: RowPlan, is_delete: bool, set_cols: Vec<u64>) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let g = gate_enter(db, mut sess)
+    let r = try apply_row(db, mut sess, t, schema, p, is_delete, set_cols)
+    gate_leave(db, mut sess, g)
+    r?
+}
+
+/// Carry out a planned change. False: the row changed since it was planned, plan again.
+priv fn apply_row(db: Database, mut sess: SessionState, t: Table, schema: TableSchema, p: RowPlan, is_delete: bool, set_cols: Vec<u64>) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let bi = row_block(p.lr)
+    let sl = row_slot(p.lr)
+    let my_tx = sess.tx.tx_id
+    // A changed primary key moves the row to another shard: delete plus insert.
+    let moves = !is_delete && schema.pk_col is .Some(pk) && !p.old_row[pk].eq_val(p.new_row[pk])
+    let changed: Vec<u64> = []
+    if !is_delete { for ci in set_cols { changed.push(ci) } }
+    let stale = false
+    let undo_mark: u64 = 0
+    Shared.with_mutex(t.shards.view_linear()[p.si]) { mut sh =>
+        if sh.blocks[bi].flags[sl] != p.flags || sh.blocks[bi].get_xmin(sl) != p.xmin || sh.blocks[bi].get_undo(sl) != p.undo {
+            stale = true
+            return
         }
-        if autocommit {
-            let wb = std.bytes.Bytes.with_capacity(p.len() + 64)
-            let wtx = db.tx_mgr.alloc_tx()
-            let _ = frame_wal_record(mut wb, wtx, WAL_UPDATE, p.view_of())
-            let _ = frame_wal_record(mut wb, wtx, WAL_COMMIT, b"")
-            let _ = db.wal.append(mut wb, .Some(sess.sync_commit)) catch { _ => fail pg_err("XX000", "WAL flush failed") }
+        undo_mark = p.undo
+        if is_delete || moves {
+            sh.delete_row(schema, p.lr, my_tx, 0)
         } else {
-            let _ = frame_wal_record(mut sess.tx.wal_buf, my_tx, WAL_UPDATE, p.view_of())
-            sess.tx.touched.push(TxTouchedRow { table_id: t.id, shard_idx: si, local_row: lr_out, savepoint_depth: sess.tx.savepoints.len().to_u32() })
+            for ci in changed { let _ = sh.update_col_inplace_ex(p.lr, ci, p.new_row[ci], my_tx, 0, false) }
         }
     }
-    if lr_out != NO_ROW { 1 } else { 0 }
+    if stale { return false }
+    if !is_delete && changed.len() == 0 { return true }
+    sess.tx.touched.push(TxTouchedRow { table_id: t.id, shard_idx: p.si, local_row: p.lr, undo_mark })
+    if !schema.is_temp {
+        let op = if is_delete || moves { WAL_DELETE } else { WAL_UPDATE }
+        let start = frame_wal_record(mut sess.tx.wal_buf, my_tx, op, b"")
+        sess.tx.wal_buf.push_u32_le(t.id)
+        sess.tx.wal_buf.push_u64_le(p.si)
+        sess.tx.wal_buf.push_u64_le(p.lr)
+        if op == WAL_UPDATE {
+            sess.tx.wal_buf.push_u32_le(changed.len().to_u32())
+            for ci in changed {
+                sess.tx.wal_buf.push_u32_le(ci.to_u32())
+                encode_value(p.new_row[ci], mut sess.tx.wal_buf)
+            }
+        }
+        sess.tx.wal_buf.put_u32_le(start + 21, (sess.tx.wal_buf.len() - start - WAL_HDR_LEN).to_u32())
+    }
+    let conflict: u64 = NO_ROW
+    if moves {
+        let _ = insert_row_into_table(db, mut sess, t, schema, p.new_row.view_of(), mut conflict)?
+    } else if !is_delete && t.has_indexes() {
+        add_index_entries(db, mut sess, t, pack_global_row(p.si, p.lr), p.new_row.view_of(), changed, mut conflict)?
+    }
+    true
+}
+
+/// UPDATE (`sets` given) or DELETE.
+priv fn exec_row_changes(
+    db: Database,
+    mut sess: SessionState,
+    table_name: str,
+    sets: Option<Vec<(str, Expr)>>,
+    where_expr: Option<Expr>,
+    returning: Vec<SelectItem>,
+    params: [Value],
+) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let .Some(t) = db.get_table(table_name) else {
+        fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
+    }
+    let r = try row_changes_on(db, mut sess, t, sets, where_expr, returning, params)
+    Table.release(move t)
+    r?
+}
+
+priv fn row_changes_on(
+    db: Database,
+    mut sess: SessionState,
+    t: Table,
+    sets: Option<Vec<(str, Expr)>>,
+    where_expr: Option<Expr>,
+    returning: Vec<SelectItem>,
+    params: [Value],
+) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let schema = t.schema_copy()
+    let is_delete = sets.is_none()
+    let no_sets: Vec<(str, Expr)> = []
+    let (set_cols, raw_exprs) = split_sets(schema, sets ?? no_sets)?
+    let defaults = default_exprs(schema)?
+    // Independent subqueries are evaluated once, before any row changes.
+    let cond: Option<Expr> = if where_expr is .Some(we) { .Some(fold_subqueries(db, mut sess, we, params)?) } else { .None }
+    let set_exprs: Vec<Expr> = []
+    let correlated = cond is .Some(c0) && expr_needs_db(c0)
+    for e in raw_exprs {
+        let f = fold_subqueries(db, mut sess, e, params)?
+        if expr_needs_db(f) { correlated = true }
+        set_exprs.push(move f)
+    }
+    let no_env = RowEnv { col_names: [], col_tables: [], col_oids: [] }
+    let no_row: Vec<Value> = []
+    let changed: u64 = 0
+    let ret_rows: Vec<Vec<Value>> = []
+    let cands = candidate_rows(t, schema, cond, params)
+    let plans: Vec<Option<RowPlan>> = []
+    if correlated {
+        // Subqueries that depend on the row must see the table as it was before this statement.
+        for (si, lr) in cands {
+            plans.push(plan_row(db, mut sess, t, schema, si, lr, cond, set_cols, set_exprs, is_delete, defaults, no_env, no_row, params)?)
+        }
+    }
+    for i in 0..cands.len() {
+        let (si, lr) = cands[i]
+        let first = correlated
+        let spins: u64 = 0
+        loop {
+            let po: Option<RowPlan> = if first { std.mem.replace(mut plans[i], .None) }
+                else { plan_row(db, mut sess, t, schema, si, lr, cond, set_cols, set_exprs, is_delete, defaults, no_env, no_row, params)? }
+            first = false
+            let .Some(p) = po else { break }
+            if apply_row_locked(db, mut sess, t, schema, p, is_delete, set_cols)? {
+                changed += 1
+                if returning.len() > 0 {
+                    ret_rows.push(eval_returning_row(db, mut sess, returning, schema, if is_delete { p.old_row.view_of() } else { p.new_row.view_of() }, params)?)
+                }
+                break
+            }
+            wait_for_row(db, mut sess, mut spins)?
+        }
+    }
+    let cols = if returning.len() > 0 { build_returning_cols(returning, schema) } else { [] }
+    QueryResult { cols, rows: ret_rows, tag: "${if is_delete { "DELETE" } else { "UPDATE" }} $changed", copy_out: std.bytes.Bytes.new() }
 }
 
 priv fn pk_lookup_in_shard(sh: TableShard, pkv: Value) -> Option<u64> {
@@ -2207,577 +2627,245 @@ priv fn pk_lookup_in_shard(sh: TableShard, pkv: Value) -> Option<u64> {
     }
 }
 
-priv fn resolve_target_shards(schema: TableSchema, where_expr: Option<Expr>, params: [Value]) -> (Vec<u64>, Option<Value>) {
-    let target_shards: Vec<u64> = []
-    let pk_lookup_val: Option<Value> = .None
-    if schema.pk_col is .Some(pk_c) && where_expr is .Some(we) {
-        if extract_eq_lookup(we, schema.cols[pk_c].name, params) is .Some(v) {
-            let si = match v {
-                .Int(k) => pk_shard_for_int(k)
-                .Text(s) => pk_shard_for_text(s)
-                _ => TABLE_SHARDS
-            }
-            if si < TABLE_SHARDS {
-                target_shards.push(si)
-                pk_lookup_val = .Some(move v)
-            }
-        }
-    }
-    if target_shards.len() == 0 {
-        for si in 0..TABLE_SHARDS { target_shards.push(si) }
-    }
-    (target_shards, pk_lookup_val)
-}
-
-priv fn collect_shard_candidates(sh: TableShard, pk_lookup_val: Option<Value>, mut out: Vec<u64>) {
-    if pk_lookup_val is .Some(pkv) {
-        if pk_lookup_in_shard(sh, pkv) is .Some(lr) { out.push(lr) }
-    } else {
-        for bi in 0..sh.blocks.len() {
-            let rc = sh.blocks[bi].row_count
-            for r in 0..rc { out.push(pack_local_row(bi, r)) }
-        }
-    }
-}
-
-priv fn exec_update(
-    db: Database,
-    mut sess: SessionState,
-    table_name: str,
-    sets: Vec<(str, Expr)>,
-    where_expr: Option<Expr>,
-    returning: Vec<SelectItem>,
-    params: [Value],
-) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
-    let .Some(t) = db.get_table(table_name) else {
-        fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
-    }
-    let schema = t.schema_copy()
-    let set_cols: Vec<u64> = []
-    for (cname, _) in sets {
-        let .Some(ci) = schema.find_col(cname) else {
-            Table.release(move t)
-            fail pg_err_owned("42703", "column \"$cname\" does not exist")
-        }
-        set_cols.push(ci)
-    }
-    let autocommit = !sess.tx.active
-    let my_tx = if autocommit { 0 } else { sess.tx.tx_id }
-    let snap = if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) {
-        sess.tx.snap_ts
-    } else {
-        db.tx_mgr.snapshot_ts()
-    }
-    let updated: u64 = 0
-    let ret_rows: Vec<Vec<Value>> = []
-    let wal_batch = std.bytes.Bytes.new()
-    let wal_tx = if autocommit { db.tx_mgr.alloc_tx() } else { 0 }
-    let undo_rows: Vec<(u64, u64, Vec<(u64, Value)>)> = []
-
-    let (target_shards, pk_lookup_val) = resolve_target_shards(schema, where_expr, params)
-
-    let row_buf: Vec<Value> = []
-    let ures: Result<(), PgError> = try {
-        for si in target_shards {
-            let candidates: Vec<u64> = []
-            Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
-                collect_shard_candidates(sh, pk_lookup_val, mut candidates)
-            }
-            for lr in candidates {
-                let spins: u64 = 0
-                loop {
-                    let retry = false
-                    let conflict = false
-                    let did_update = false
-                    let changes: Vec<(u64, Value)> = []
-                    let old_changes: Vec<(u64, Value)> = []
+/// Rows that can match the condition: by primary key, by index, or every row.
+priv fn candidate_rows(t: Table, schema: TableSchema, cond: Option<Expr>, params: [Value]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if cond is .Some(we) {
+        if schema.pk_col is .Some(pk_c) && eq_lookup_conj(we, schema.cols[pk_c].name, params) is .Some(raw) {
+            // Only take the shortcut when the literal converts to the key type without changing.
+            let key: Option<Value> = (try coerce_value(raw, schema.cols[pk_c].ty)).ok()
+            if key is .Some(k) && k.eq_val(raw) {
+                let si: u64 = match k { .Int(n) => pk_shard_for_int(n), .Text(s) => pk_shard_for_text(s), _ => TABLE_SHARDS }
+                if si < TABLE_SHARDS {
                     Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
-                        let bi = row_block(lr)
-                        let sl = row_slot(lr)
-                        let f = sh.blocks[bi].flags[sl]
-                        let owner = sh.blocks[bi].get_owner(sl)
-                        if (f & ROW_DELETED) != 0 { return }
-                        if (f & ROW_LOCKED) != 0 && owner != my_tx {
-                            if !autocommit && !(sess.tx.isolation is .ReadCommitted) {
-                                conflict = true
-                            } else {
-                                retry = true
-                            }
-                            return
-                        }
-                        if !autocommit && !(sess.tx.isolation is .ReadCommitted) && (f & ROW_COMMITTED) != 0 && sh.blocks[bi].get_xmin(sl) > sess.tx.snap_ts {
-                            conflict = true
-                            return
-                        }
-                        if sess.tx.active && sess.tx.isolation is .ReadCommitted {
-                            sh.read_row_current(bi, sl, schema.cols.len(), mut row_buf)
-                        } else {
-                            if !sh.is_row_visible(bi, sl, my_tx, snap) { return }
-                            sh.read_row_mvcc(bi, sl, schema.cols.len(), my_tx, snap, mut row_buf)
-                        }
-                        if where_expr is .Some(we) {
-                            let keep = eval_expr_simple(we, row_buf.view_of(), schema, params)?.as_bool() ?? false
-                            if !keep { return }
-                        }
-                        for i in 0..sets.len() {
-                            let ci = set_cols[i]
-                            let nv = coerce_value(eval_expr_simple(sets[i].1, row_buf.view_of(), schema, params)?, schema.cols[ci].ty)?
-                            old_changes.push((ci, row_buf[ci].clone()))
-                            changes.push((ci, nv.clone()))
-                            row_buf[ci] = move nv
-                        }
-                        let cts = if autocommit { db.tx_mgr.alloc_commit_ts() } else { 0 }
-                        let ku = if autocommit { db.tx_mgr.has_rr_txs() } else { false }
-                        for i in 0..changes.len() {
-                            let ci = changes[i].0
-                            let nv = changes[i].1.clone()
-                            let _ = sh.update_col_inplace_ex(lr, ci, nv, my_tx, cts, ku)
-                        }
-                        did_update = true
+                        if pk_lookup_in_shard(sh, k) is .Some(lr) { out.push((si, lr)) }
                     }
-                    if conflict {
-                        sess.tx.aborted = true
-                        fail pg_err("40001", "could not serialize access due to concurrent update")
-                    }
-                    if !retry {
-                        if did_update {
-                            if autocommit { undo_rows.push((si, lr, old_changes.clone())) }
-                            updated += 1
-                            if returning.len() > 0 {
-                                ret_rows.push(eval_returning_row(returning, schema, row_buf.view_of(), params)?)
-                            }
-                            if !schema.is_temp {
-                                let p = std.bytes.Bytes.with_capacity(64)
-                                p.push_u32_le(t.id)
-                                p.push_u64_le(si)
-                                p.push_u64_le(lr)
-                                p.push_u32_le(changes.len().to_u32())
-                                for (ci, nv) in changes {
-                                    p.push_u32_le(ci.to_u32())
-                                    encode_value(nv, mut p)
-                                }
-                                if autocommit {
-                                    let _ = frame_wal_record(mut wal_batch, wal_tx, WAL_UPDATE, p.view_of())
-                                } else {
-                                    let _ = frame_wal_record(mut sess.tx.wal_buf, my_tx, WAL_UPDATE, p.view_of())
-                                    sess.tx.touched.push(TxTouchedRow { table_id: t.id, shard_idx: si, local_row: lr, savepoint_depth: sess.tx.savepoints.len().to_u32() })
-                                }
-                            }
-                        }
-                        break
-                    }
-                    spins += 1
-                    if spins >= 16 {
-                        let _ = try std.tasks.sleep(std.time.Duration { ns: 100_000 })
-                    }
-                    if spins > 50000 { fail pg_err("40P01", "lock timeout waiting for row update") }
+                    return out
+                }
+            }
+        }
+        if index_candidates(t, schema, we, params) is .Some(gids) {
+            for g in gids { out.push((global_shard(g), global_local(g))) }
+            return out
+        }
+    }
+    let sv = t.shards.view_linear()
+    for si in 0..sv.len() {
+        Shared.with_mutex(sv[si]) { mut sh =>
+            for bi in 0..sh.blocks.len() {
+                for r in 0..sh.blocks[bi].row_count {
+                    let f = sh.blocks[bi].flags[r]
+                    if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 && sh.blocks[bi].get_undo(r) == NO_UNDO { continue }
+                    out.push((si, pack_local_row(bi, r)))
                 }
             }
         }
     }
-    let finish_res = ures
-    if finish_res is .Err(e) {
-        Table.release(move t)
-        fail e
-    }
-    if autocommit && wal_batch.len() > 0 {
-        let _ = frame_wal_record(mut wal_batch, wal_tx, WAL_COMMIT, b"")
-        let _ = db.wal.append(mut wal_batch, .Some(sess.sync_commit)) catch {
-            _ => {
-                for (usi, ulr, olds) in undo_rows {
-                    Shared.with_mutex(t.shards.view_linear()[usi]) { mut sh =>
-                        for (uci, uv) in olds { let _ = sh.update_col_inplace_ex(ulr, uci, uv, 0, db.tx_mgr.alloc_commit_ts(), false) }
-                    }
-                }
-                Table.release(move t)
-                fail pg_err("XX000", "failed to flush WAL on UPDATE")
-            }
-        }
-    }
-    Table.release(move t)
-    let cols = if returning.len() > 0 { build_returning_cols(returning, schema) } else { [] }
-    QueryResult { cols, rows: ret_rows, tag: "UPDATE $updated", copy_out: std.bytes.Bytes.new() }
+    out
 }
 
-priv fn exec_delete(
-    db: Database,
-    mut sess: SessionState,
-    table_name: str,
-    where_expr: Option<Expr>,
-    returning: Vec<SelectItem>,
-    params: [Value],
-) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
-    let .Some(t) = db.get_table(table_name) else {
-        fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
+/// `col = constant` anywhere in a top-level AND chain.
+pub fn eq_lookup_conj(e: Expr, target_col: str, params: [Value]) -> Option<Value> {
+    if e is .Bin { op: .And, left, right } {
+        if eq_lookup_conj(left.view(), target_col, params) is .Some(v) { return .Some(v) }
+        return eq_lookup_conj(right.view(), target_col, params)
     }
-    let schema = t.schema_copy()
-    let autocommit = !sess.tx.active
-    let my_tx = if autocommit { 0 } else { sess.tx.tx_id }
-    let snap = if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) {
-        sess.tx.snap_ts
-    } else {
-        db.tx_mgr.snapshot_ts()
-    }
-    let deleted: u64 = 0
-    let ret_rows: Vec<Vec<Value>> = []
-    let wal_batch = std.bytes.Bytes.new()
-    let wal_tx = if autocommit { db.tx_mgr.alloc_tx() } else { 0 }
-    let deleted_rows: Vec<(u64, u64, Vec<Value>)> = []
-    let (target_shards, pk_lookup_val) = resolve_target_shards(schema, where_expr, params)
-    let row_buf: Vec<Value> = []
-    let dres: Result<(), PgError> = try {
-        for si in target_shards {
-            let del_list: Vec<u64> = []
-            let cands: Vec<u64> = []
-            Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
-                collect_shard_candidates(sh, pk_lookup_val, mut cands)
-            }
-            for lr in cands {
-                // EvalPlanQual for DELETE: wait outside the shard mutex, then re-lock
-                // and re-evaluate the current row.
-                let wait_spins: u64 = 0
-                loop {
-                    let blocked = false
-                    let owner_other = false
-                    Shared.with_mutex(t.shards.view_linear()[si]) { mut wait_sh =>
-                        let wait_bi = row_block(lr)
-                        let wait_sl = row_slot(lr)
-                        if wait_bi < wait_sh.blocks.len() && wait_sl < wait_sh.blocks[wait_bi].row_count {
-                            let wf = wait_sh.blocks[wait_bi].flags[wait_sl]
-                            if (wf & ROW_LOCKED) != 0 {
-                                blocked = true
-                                owner_other = wait_sh.blocks[wait_bi].get_owner(wait_sl) != my_tx
-                            }
-                        }
-                    }
-                    if !blocked || !owner_other { break }
-                    if !autocommit && !(sess.tx.isolation is .ReadCommitted) {
-                        sess.tx.aborted = true
-                        fail pg_err("40001", "could not serialize access due to concurrent update")
-                    }
-                    wait_spins += 1
-                    if wait_spins >= 16 {
-                        let _ = try std.tasks.sleep(std.time.Duration { ns: 100_000 })
-                    }
-                    if wait_spins > 50000 { fail pg_err("40P01", "lock timeout waiting for row delete") }
-                }
-                Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
-                    let bi = row_block(lr)
-                    let sl = row_slot(lr)
-                    let f = sh.blocks[bi].flags[sl]
-                    let owner = sh.blocks[bi].get_owner(sl)
-                    if (f & ROW_DELETED) != 0 { return }
-                    if (f & ROW_LOCKED) != 0 && owner != my_tx {
-                        return
-                    }
-                    if sess.tx.active && sess.tx.isolation is .ReadCommitted {
-                        sh.read_row_current(bi, sl, schema.cols.len(), mut row_buf)
-                    } else {
-                        if !sh.is_row_visible(bi, sl, my_tx, snap) { return }
-                        sh.read_row_mvcc(bi, sl, schema.cols.len(), my_tx, snap, mut row_buf)
-                    }
-                    if where_expr is .Some(we) {
-                        let keep = eval_expr_simple(we, row_buf.view_of(), schema, params)?.as_bool() ?? false
-                        if !keep { return }
-                    }
-                    if returning.len() > 0 {
-                        ret_rows.push(eval_returning_row(returning, schema, row_buf.view_of(), params)?)
-                    }
-                    let cts = if autocommit { db.tx_mgr.alloc_commit_ts() } else { 0 }
-                    deleted_rows.push((si, lr, row_buf.clone()))
-                    sh.delete_row(schema, lr, my_tx, cts)
-                    let gid = pack_global_row(si, lr)
-                    let iv = t.indexes.view_linear()
-                    for ii in 0..iv.len() {
-                        Shared.with_mutex(iv[ii]) { mut idx =>
-                            let key = match row_buf[idx.schema.col_idx] {
-                                .Int(n) => n
-                                .Text(txt) => hash_bytes(txt).to_i64()
-                                _ => 0
-                            }
-                            match idx.schema.kind {
-                                .BTree => { let _ = idx.btree.remove(key, gid) }
-                                .Hash => { let _ = idx.hash.remove(key) }
-                            }
-                        }
-                    }
-                    del_list.push(lr)
-                    deleted += 1
-                }
-            }
-            for lr in del_list {
-                if !schema.is_temp {
-                    let p = std.bytes.Bytes.with_capacity(24)
-                    p.push_u32_le(t.id)
-                    p.push_u64_le(si)
-                    p.push_u64_le(lr)
-                    if autocommit {
-                        let _ = frame_wal_record(mut wal_batch, wal_tx, WAL_DELETE, p.view_of())
-                    } else {
-                        let _ = frame_wal_record(mut sess.tx.wal_buf, my_tx, WAL_DELETE, p.view_of())
-                        sess.tx.touched.push(TxTouchedRow { table_id: t.id, shard_idx: si, local_row: lr, savepoint_depth: sess.tx.savepoints.len().to_u32() })
-                    }
-                }
-            }
-        }
-    }
-    let finish_res = dres
-    if finish_res is .Err(e) {
-        for (rsi, rlr, old_row) in deleted_rows {
-            Shared.with_mutex(t.shards.view_linear()[rsi]) { mut sh =>
-                let _ = sh.insert_row(schema, old_row.view_of(), 0, db.tx_mgr.alloc_commit_ts())
-            }
-        }
-        Table.release(move t)
-        fail e
-    }
-    if autocommit && wal_batch.len() > 0 {
-        let _ = frame_wal_record(mut wal_batch, wal_tx, WAL_COMMIT, b"")
-        let _ = db.wal.append(mut wal_batch, .Some(sess.sync_commit)) catch {
-            _ => {
-                for (rsi, rlr, old_row) in deleted_rows {
-                    Shared.with_mutex(t.shards.view_linear()[rsi]) { mut sh =>
-                        let _ = sh.insert_row(schema, old_row.view_of(), 0, db.tx_mgr.alloc_commit_ts())
-                    }
-                }
-                s_atomic_add_u64(t.row_count, deleted, .Relaxed)
-                Table.release(move t)
-                fail pg_err("XX000", "failed to flush WAL on DELETE")
-            }
-        }
-    }
-    Table.release(move t)
-    let cols = if returning.len() > 0 { build_returning_cols(returning, schema) } else { [] }
-    QueryResult { cols, rows: ret_rows, tag: "DELETE $deleted", copy_out: std.bytes.Bytes.new() }
+    extract_eq_lookup(e, target_col, params)
 }
 
-/// Streaming COPY FROM STDIN state: parses and inserts lines directly as wire `'d'`
-/// frames arrive (zero 100 MB copy_buf allocation, overlaps client generation with
-/// server parsing and 1 MiB WAL streaming).
+/// Streaming COPY FROM STDIN: parses and inserts lines as they arrive, always inside a transaction.
+/// Tables without keys take a block-wise fast path; everything else goes through the normal insert.
 pub linear struct CopyStreamState {
     pub table: Table
     pub schema: TableSchema
-    pub table_id: u32
-    pub table_name: str
-    pub is_temp: bool
+    pub col_map: Vec<u64>
+    pub defaults: Vec<Option<Expr>>
+    pub params: Vec<Value>
+    pub delimiter: u8
+    pub own_tx: bool
     pub wal_enabled: bool
     pub can_stream_wal: bool
-    pub streamed_wal: bool
-    pub autocommit: bool
-    pub tx_id: u64
-    pub commit_ts: u64
-    pub delimiter: u8
     pub fast_mode: bool
-    pub done: bool
-    pub failed: bool
-    pub block_seq: u64
+    pub allow_empty_line: bool
+    pub done: bool = false
+    pub failed: bool = false
+    pub block_seq: u64 = 0
     pub active_si: u64
-    pub active_bi: u64
-    pub active_start_sl: u64
-    pub active_rows: u64
-    pub count: u64
+    pub active_bi: u64 = 0
+    pub active_start_sl: u64 = 0
+    pub active_rows: u64 = 0
+    pub count: u64 = 0
+    pub max_serial_seen: i64 = 0
     pub wal_batch: std.bytes.Bytes
     pub pending: std.bytes.Bytes
-    pub block_ranges: Vec<(u64, u64, u64, u64)>
+    pub block_ranges: Vec<(u64, u64, u64, u64)> = []
 }
 
 pub fn CopyStreamState.start(
     db: Database,
     mut sess: SessionState,
     table_name: str,
+    col_names: Option<Vec<str>>,
     delimiter: u8,
-) -> CopyStreamState fails { PgError } {
+) -> CopyStreamState needs { std.sys.Clock } fails { PgError } {
     let .Some(t) = db.get_table(table_name) else {
         fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
     }
     let schema = t.schema_copy()
-    let autocommit = !sess.tx.active
-    let tx_id = if autocommit { db.tx_mgr.alloc_tx() } else { sess.tx.tx_id }
-    let commit_ts = if autocommit { db.tx_mgr.alloc_commit_ts() } else { 0 }
-    let fast_mode = schema.pk_col.is_none() && t.indexes.len_linear() == 0
-    let wal_enabled = !schema.is_temp && db.wal.is_enabled()
-    let can_stream_wal = autocommit || sess.tx.savepoints.len() == 0
-    let wal_batch = if fast_mode && wal_enabled {
-        std.bytes.Bytes.with_capacity(1_052_672)
-    } else {
-        std.bytes.Bytes.new()
-    }
-    let tid = t.id
-    let is_temp = schema.is_temp
+    let cm_res = try resolve_columns(schema, col_names)
+    let de_res = try default_exprs(schema)
+    let .Ok(col_map) = cm_res else { Table.release(move t); fail pg_err("42703", "COPY names a column that does not exist") }
+    let .Ok(defaults) = de_res else { Table.release(move t); fail pg_err("0A000", "COPY target has an unsupported DEFAULT expression") }
+    let identity = col_map.len() == schema.cols.len()
+    for i in 0..col_map.len() { if col_map[i] != i { identity = false } }
+    let own_tx = begin_implicit(db, mut sess)
+    let fast_mode = schema.pk_col.is_none() && !t.has_indexes() && identity
     CopyStreamState {
-        table: t,
-        schema,
-        table_id: tid,
-        table_name: table_name.clone(),
-        is_temp,
-        wal_enabled,
-        can_stream_wal,
-        streamed_wal: false,
-        autocommit,
-        tx_id,
-        commit_ts,
+        table: move t,
+        allow_empty_line: col_map.len() == 1,
+        col_map,
+        defaults,
+        params: [.TsTz(sess.tx.start_us)],
         delimiter,
+        own_tx,
+        wal_enabled: !schema.is_temp && db.wal.is_enabled(),
+        can_stream_wal: sess.tx.savepoints.len() == 0,
         fast_mode,
-        done: false,
-        failed: false,
-        block_seq: 0,
+        schema,
         active_si: TABLE_SHARDS,
-        active_bi: 0,
-        active_start_sl: 0,
-        active_rows: 0,
-        count: 0,
-        wal_batch,
-        pending: std.bytes.Bytes.with_capacity(if fast_mode { 8192 } else { 65536 }),
-        block_ranges: [],
+        wal_batch: std.bytes.Bytes.new(),
+        pending: std.bytes.Bytes.new(),
     }
 }
 
-priv fn truncate_partial_row(mut sh: TableShard, bi: u64, cols_pushed: u64) {
-    for k in 0..cols_pushed {
-        sh.blocks[bi].cols[k].pop_last()
-    }
-}
-
-priv fn copy_insert_one_fast_line(
-    line: [u8],
-    schema: TableSchema,
-    ncols: u64,
-    delimiter: u8,
-    is_temp: bool,
-    tid: u32,
-    tx_id: u64,
-    commit_ts: u64,
-    si: u64,
-    bi: u64,
-    mut sh: TableShard,
-    mut wal_batch: std.bytes.Bytes,
-) fails { PgError } {
-    let wal_start: u64 = 0
-    if !is_temp {
-        wal_start = frame_wal_record(mut wal_batch, tx_id, WAL_INSERT, b"")
-        wal_batch.push_u32_le(tid)
-        wal_batch.push_u64_le(si)
-        wal_batch.push_u32_le(ncols.to_u32())
-    }
-    let f_start: u64 = 0
-    let ci: u64 = 0
-    for j in 0..=line.len() {
-        if j == line.len() || line[j] == delimiter {
-            if ci >= ncols {
-                truncate_partial_row(mut sh, bi, ci)
-                if !is_temp { wal_batch.truncate(wal_start) }
-                fail pg_err("42601", "COPY has more fields than columns")
-            }
-            let field = line[f_start..j]
-            if field == b"\\N" {
-                if !schema.cols[ci].nullable {
-                    truncate_partial_row(mut sh, bi, ci)
-                    if !is_temp { wal_batch.truncate(wal_start) }
-                    fail pg_err_owned("23502", "null value in column \"${schema.cols[ci].name}\" violates not-null constraint")
-                }
-                sh.blocks[bi].cols[ci].push_null_direct()
-                if !is_temp { wal_batch.push_byte(0) }
-            } else {
-                match schema.cols[ci].ty {
-                    .Int2 | .Int4 | .Int8 | .Date | .Timestamp => {
-                        let n = if parse_i64_slice(field) is .Some(v) { v } else {
-                            let s = std.text.from_utf8_slice(field) catch { _ => fail pg_err("22P02", "bad int in COPY") }
-                            std.num.parse_i64(s) catch { _ => fail pg_err("22P02", "bad int in COPY") }
-                        }
-                        sh.blocks[bi].cols[ci].push_i64_direct(n)
-                        if !is_temp {
-                            wal_batch.push_byte(2)
-                            wal_batch.push_u64_le(n.to_u64())
-                        }
-                    }
-                    .Float4 | .Float8 => {
-                        let s = std.text.from_utf8_slice(field) catch { _ => fail pg_err("22P02", "bad float in COPY") }
-                        let f = std.num.parse_f64(s) catch { _ => fail pg_err("22P02", "bad float in COPY") }
-                        sh.blocks[bi].cols[ci].push_f64_direct(f)
-                        if !is_temp {
-                            wal_batch.push_byte(3)
-                            wal_batch.push_u64_le(f.to_bits())
-                        }
-                    }
-                    .Bool => {
-                        let b = field == b"t" || field == b"true" || field == b"1"
-                        sh.blocks[bi].cols[ci].push_bool_direct(b)
-                        if !is_temp {
-                            wal_batch.push_byte(1)
-                            wal_batch.push_byte(if b { 1 } else { 0 })
-                        }
-                    }
-                    .Bytea => {
-                        let bb = std.bytes.Bytes.with_capacity(field.len())
-                        bb.push_bytes(field)
-                        let raw_v = std.bytes.Bytes.into_vec(move bb)
-                        if !is_temp {
-                            wal_batch.push_byte(5)
-                            wal_batch.push_u32_le(raw_v.len().to_u32())
-                            wal_batch.push_bytes(raw_v.view_of())
-                        }
-                        sh.blocks[bi].cols[ci].push_bytes_direct(move raw_v)
-                    }
-                    _ => {
-                        std.bytes.validate_utf8(field) catch { _ => {
-                            truncate_partial_row(mut sh, bi, ci)
-                            if !is_temp { wal_batch.truncate(wal_start) }
-                            fail pg_err("22021", "invalid UTF-8 in COPY")
-                        } }
-                        if !is_temp {
-                            wal_batch.push_byte(4)
-                            wal_batch.push_u32_le(field.len().to_u32())
-                            wal_batch.push_bytes(field)
-                        }
-                        sh.blocks[bi].cols[ci].push_text_direct(field)
-                    }
-                }
-            }
-            f_start = j + 1
-            ci += 1
-        }
-    }
-    if ci != ncols {
-        truncate_partial_row(mut sh, bi, ci)
-        if !is_temp { wal_batch.truncate(wal_start) }
-        fail pg_err("42601", "COPY has fewer fields than columns")
-    }
-    if !is_temp {
-        wal_batch.put_u32_le(wal_start + 21, (wal_batch.len() - wal_start - WAL_HDR_LEN).to_u32())
-    }
-    if commit_ts > 0 {
-        sh.blocks[bi].push_meta(commit_ts, ROW_COMMITTED, 0, NO_UNDO)
+/// One COPY text field (already split, `\N` handled by the caller) as a column value.
+priv fn parse_copy_field(raw: [u8], c: ColDef) -> Value fails { PgError } {
+    let txt: str = if contains_byte(raw, '\\') {
+        std.text.from_utf8(unescape_copy_field_owned(raw)) catch { _ => fail pg_err("22021", "invalid UTF-8 in COPY") }
     } else {
-        // Fresh COPY inserts need no UndoEntry: NO_UNDO + ROW_LOCKED + owner_tx
-        // is sufficient for MVCC visibility and rollback.
-        sh.blocks[bi].push_meta(tx_id, ROW_LOCKED, tx_id, NO_UNDO)
-        sh.blocks[bi].dirty_count += 1
+        std.text.from_utf8_slice(raw) catch { _ => fail pg_err("22021", "invalid UTF-8 in COPY") }
     }
+    let r = try coerce_col(.Text(txt), c)
+    match r {
+        .Ok(v) => v
+        .Err(e) => fail pg_err_owned(e.code, "${e.message} (COPY column ${c.name})")
+    }
+}
+
+/// Fast path: append one line directly to the active block and its WAL image.
+priv fn copy_fast_line(line: [u8], schema: TableSchema, delimiter: u8, with_wal: bool, table_id: u32, tx_id: u64, si: u64, bi: u64, mut sh: TableShard, mut wal: std.bytes.Bytes, mut max_serial: i64) fails { PgError } {
+    let wal_start = wal.len()
+    let ncols = schema.cols.len()
+    if with_wal {
+        let _ = frame_wal_record(mut wal, tx_id, WAL_INSERT_AT, b"")
+        wal.push_u32_le(table_id)
+        wal.push_u64_le(pack_global_row(si, pack_local_row(bi, sh.blocks[bi].row_count)))
+        wal.push_u32_le(ncols.to_u32())
+    }
+    let ci: u64 = 0
+    let res: Result<(), PgError> = try {
+        let f_start: u64 = 0
+        let j: u64 = 0
+        while j <= line.len() {
+            if j < line.len() && line[j] != delimiter {
+                j += if line[j] == '\\' && j + 1 < line.len() { 2 } else { 1 }
+                continue
+            }
+            if ci >= ncols { fail pg_err("22P04", "extra data after last expected column") }
+            let field = line[f_start..j]
+            f_start = j + 1
+            let c = schema.cols[ci]
+            if field == b"\\N" {
+                if !c.nullable { fail pg_err_owned("23502", "null value in column \"${c.name}\" violates not-null constraint") }
+                sh.blocks[bi].cols[ci].push_null_direct()
+                if with_wal { wal.push_byte(0) }
+            } else if (c.ty is .Int4 || c.ty is .Int8) && parse_i64_slice(field) is .Some(n) && (c.ty is .Int8 || (n >= -2147483648 && n <= 2147483647)) {
+                if c.is_serial && n > max_serial { max_serial = n }
+                sh.blocks[bi].cols[ci].push_i64_direct(n)
+                if with_wal { wal.push_byte(2); wal.push_u64_le(n.to_u64()) }
+            } else if c.ty is .Text && (c.sem == SEM_NONE || field.len() == 0) && c.sem != SEM_UUID && c.sem != SEM_JSON && !contains_byte(field, '\\') {
+                std.bytes.validate_utf8(field) catch { _ => fail pg_err("22021", "invalid UTF-8 in COPY") }
+                sh.blocks[bi].cols[ci].push_text_direct(field)
+                if with_wal { wal.push_byte(4); wal.push_u32_le(field.len().to_u32()); wal.push_bytes(field) }
+            } else {
+                let v = parse_copy_field(field, c)?
+                if c.is_serial && v is .Int(n) && n > max_serial { max_serial = n }
+                sh.blocks[bi].cols[ci].push_value(v)
+                if with_wal { encode_value(v, mut wal) }
+            }
+            ci += 1
+            j += 1
+        }
+        if ci != ncols { fail pg_err_owned("22P04", "missing data for column \"${schema.cols[ci].name}\"") }
+    }
+    if res is .Err(e) {
+        for k in 0..ci { if k < ncols { sh.blocks[bi].cols[k].pop_last() } }
+        wal.truncate(wal_start)
+        fail e
+    }
+    if with_wal { wal.put_u32_le(wal_start + 21, (wal.len() - wal_start - WAL_HDR_LEN).to_u32()) }
+    // Bulk rows need no undo entry: locked, owned by the transaction and without history.
+    sh.blocks[bi].push_meta(tx_id, ROW_LOCKED, tx_id, NO_UNDO)
+    sh.blocks[bi].dirty_count += 1
     sh.live_rows += 1
 }
 
-priv fn CopyStreamState.consume_lines(mut cs: CopyStreamState, db: Database, buf: [u8], flush_tail: bool) -> u64 needs { std.sys.Fs } fails { PgError } {
-    if cs.done || cs.failed { return buf.len() }
+/// Regular path: defaults for missing columns, key checks and index maintenance.
+priv fn CopyStreamState.slow_line(mut cs: CopyStreamState, db: Database, mut sess: SessionState, line: [u8]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let ncols = cs.schema.cols.len()
+    let given: Vec<Option<Value>> = Vec.filled(ncols, .None)
+    let f_start: u64 = 0
+    let k: u64 = 0
+    let j: u64 = 0
+    while j <= line.len() {
+        if j < line.len() && line[j] != cs.delimiter {
+            j += if line[j] == '\\' && j + 1 < line.len() { 2 } else { 1 }
+            continue
+        }
+        if k >= cs.col_map.len() { fail pg_err("22P04", "extra data after last expected column") }
+        let field = line[f_start..j]
+        f_start = j + 1
+        let ci = cs.col_map[k]
+        given[ci] = .Some(if field == b"\\N" { .Null } else { parse_copy_field(field, cs.schema.cols[ci])? })
+        k += 1
+        j += 1
+    }
+    if k != cs.col_map.len() { fail pg_err_owned("22P04", "missing data for column \"${cs.schema.cols[cs.col_map[k]].name}\"") }
+    let row: Vec<Value> = Vec.with_capacity(ncols)
+    for ci in 0..ncols {
+        let v: Value = match std.mem.replace(mut given[ci], .None) {
+            .Some(gv) => gv
+            .None => column_default(db, mut sess, cs.table, cs.schema.cols[ci], cs.defaults[ci], cs.params.view_of())?
+        }
+        if cs.schema.cols[ci].is_serial && v is .Int(n) && n > cs.max_serial_seen { cs.max_serial_seen = n }
+        row.push(move v)
+    }
+    let conflict: u64 = NO_ROW
+    let _ = insert_row_into_table(db, mut sess, cs.table, cs.schema, row.view_of(), mut conflict)?
+    cs.count += 1
+}
+
+/// Next line in `buf` from `at`: (end without line break, start of the following line), None if incomplete.
+priv fn next_copy_line(buf: [u8], at: u64, flush_tail: bool) -> Option<(u64, u64)> {
+    let nl = at
+    while nl < buf.len() && buf[nl] != '\n' { nl += 1 }
+    if nl == buf.len() && !flush_tail { return .None }
+    let end = nl
+    if end > at && buf[end - 1] == '\r' { end -= 1 }
+    .Some((end, if nl < buf.len() { nl + 1 } else { nl }))
+}
+
+/// Consume complete lines; returns the number of bytes used.
+priv fn CopyStreamState.consume_lines(mut cs: CopyStreamState, db: Database, mut sess: SessionState, buf: [u8], flush_tail: bool) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let at: u64 = 0
     while at < buf.len() && !cs.done {
-        // Find next '\n' if not flushing tail so partial trailing lines stay in `pending`.
-        let nl_pos: u64 = at
-        let found_nl = false
-        while nl_pos < buf.len() {
-            if buf[nl_pos] == '\n' { found_nl = true; break }
-            nl_pos += 1
-        }
-        if !found_nl && !flush_tail { break }
-        let line_end = nl_pos
-        if line_end > at && buf[line_end - 1] == '\r' { line_end -= 1 }
-        let line_start = at
-        at = if found_nl { nl_pos + 1 } else { buf.len() }
-        if line_end == line_start { continue }
-        let line = buf[line_start..line_end]
-        if line == b"\\." {
-            cs.done = true
-            break
+        let .Some((end, next)) = next_copy_line(buf, at, flush_tail) else { break }
+        if buf[at..end] == b"\\." { cs.done = true; at = next; break }
+        if end == at && !cs.allow_empty_line { fail pg_err_owned("22P04", "missing data for column \"${cs.schema.cols[cs.col_map[0]].name}\"") }
+        if !cs.fast_mode {
+            cs.slow_line(db, mut sess, buf[at..end])?
+            at = next
+            continue
         }
         if cs.active_si >= TABLE_SHARDS {
             cs.active_si = cs.block_seq & SHARD_MASK
@@ -2785,198 +2873,147 @@ priv fn CopyStreamState.consume_lines(mut cs: CopyStreamState, db: Database, buf
             cs.active_rows = 0
         }
         let si = cs.active_si
-        let need_new_block = false
+        let full = false
         Shared.with_mutex(cs.table.shards.view_linear()[si]) { mut sh =>
             if sh.blocks.len() == 0 || sh.blocks[sh.blocks.len() - 1].row_count >= BLOCK_SIZE {
                 sh.blocks.push(RowBlock.new_with_cap(cs.schema, BLOCK_SIZE))
             }
             let bi = sh.blocks.len() - 1
+            // Another writer may have appended to this block since the last chunk: start a new range then.
+            if cs.active_rows > 0 && (bi != cs.active_bi || sh.blocks[bi].row_count != cs.active_start_sl + cs.active_rows) {
+                cs.block_ranges.push((si, cs.active_bi, cs.active_start_sl, cs.active_rows))
+                cs.active_rows = 0
+            }
             if cs.active_rows == 0 {
                 cs.active_bi = bi
                 cs.active_start_sl = sh.blocks[bi].row_count
             }
-            copy_insert_one_fast_line(line, cs.schema, ncols, cs.delimiter, !cs.wal_enabled, cs.table_id, cs.tx_id, cs.commit_ts, si, bi, mut sh, mut cs.wal_batch)?
-            cs.active_rows += 1
-            cs.count += 1
-            // Drain consecutive already-buffered full lines while holding this shard mutex!
-            while at < buf.len() && sh.blocks[bi].row_count < BLOCK_SIZE && !cs.done {
-                let np: u64 = at
-                let fnl = false
-                while np < buf.len() {
-                    if buf[np] == '\n' { fnl = true; break }
-                    np += 1
-                }
-                if !fnl && !flush_tail { break }
-                let le = np
-                if le > at && buf[le - 1] == '\r' { le -= 1 }
-                let ls = at
-                at = if fnl { np + 1 } else { buf.len() }
-                if le == ls { continue }
-                let ln = buf[ls..le]
-                if ln == b"\\." {
-                    cs.done = true
-                    break
-                }
-                copy_insert_one_fast_line(ln, cs.schema, ncols, cs.delimiter, !cs.wal_enabled, cs.table_id, cs.tx_id, cs.commit_ts, si, bi, mut sh, mut cs.wal_batch)?
+            // Drain all buffered lines that fit while the shard is locked anyway.
+            loop {
+                copy_fast_line(buf[at..end], cs.schema, cs.delimiter, cs.wal_enabled, cs.table.id, sess.tx.tx_id, si, bi, mut sh, mut cs.wal_batch, mut cs.max_serial_seen)?
                 cs.active_rows += 1
                 cs.count += 1
+                at = next
+                if at >= buf.len() || sh.blocks[bi].row_count >= BLOCK_SIZE { break }
+                let .Some((e2, n2)) = next_copy_line(buf, at, flush_tail) else { break }
+                end = e2
+                next = n2
+                if buf[at..end] == b"\\." { cs.done = true; at = next; break }
+                if end == at && !cs.allow_empty_line { break }
             }
-            if sh.blocks[bi].row_count >= BLOCK_SIZE {
-                need_new_block = true
-            }
+            full = sh.blocks[bi].row_count >= BLOCK_SIZE
         }
-        if need_new_block || cs.done {
-            if cs.active_rows > 0 {
-                cs.block_ranges.push((si, cs.active_bi, cs.active_start_sl, cs.active_rows))
-                cs.active_rows = 0
-            }
-            cs.active_si = TABLE_SHARDS
-        }
-        if cs.wal_enabled && cs.can_stream_wal && cs.wal_batch.len() >= 1_048_576 {
-            let wr = try db.wal.append(mut cs.wal_batch, .Some(false))
-            cs.wal_batch.clear()
-            cs.streamed_wal = true
-            if wr is .Err(_) {
-                cs.failed = true
-                fail pg_err("XX000", "WAL write failed on COPY")
-            }
-        }
+        if full || cs.done { cs.close_range() }
+        if cs.wal_enabled && cs.can_stream_wal && cs.wal_batch.len() >= 1_048_576 { cs.stream_wal(db, mut sess)? }
     }
     at
 }
 
-pub fn CopyStreamState.feed(mut cs: CopyStreamState, db: Database, chunk: [u8]) needs { std.sys.Fs } fails { PgError } {
-    if !cs.fast_mode {
-        cs.pending.push_bytes(chunk)
-        return
-    }
-    if cs.failed || cs.done || chunk.len() == 0 { return }
-    if cs.pending.len() > 0 {
-        cs.pending.push_bytes(chunk)
-        let consumed = try cs.consume_lines(db, cs.pending.view_of(), false)
-        match move consumed {
-            .Ok(n) => cs.pending.consume(n)
-            .Err(e) => { cs.failed = true; fail e }
-        }
-    } else {
-        let consumed = try cs.consume_lines(db, chunk, false)
-        match move consumed {
-            .Ok(n) => {
-                if n < chunk.len() {
-                    cs.pending.push_bytes(chunk[n..])
-                }
-            }
-            .Err(e) => { cs.failed = true; fail e }
-        }
-    }
-}
-
-priv fn rollback_copy_stream_ranges(cs: CopyStreamState) {
-    let sv = cs.table.shards.view_linear()
-    if cs.active_rows > 0 && cs.active_si < TABLE_SHARDS {
-        Shared.with_mutex(sv[cs.active_si]) { mut sh =>
-            for off in 0..cs.active_rows {
-                let lr = pack_local_row(cs.active_bi, cs.active_start_sl + off)
-                if cs.autocommit { sh.delete_row(cs.schema, lr, 0, cs.commit_ts) }
-                else { sh.rollback_row(cs.schema, lr, cs.tx_id) }
-            }
-        }
-    }
-    for (si, bi, start_sl, rn) in cs.block_ranges {
-        Shared.with_mutex(sv[si]) { mut sh =>
-            for off in 0..rn {
-                let lr = pack_local_row(bi, start_sl + off)
-                if cs.autocommit { sh.delete_row(cs.schema, lr, 0, cs.commit_ts) }
-                else { sh.rollback_row(cs.schema, lr, cs.tx_id) }
-            }
-        }
-    }
-}
-
-pub fn CopyStreamState.finish(move cs: CopyStreamState, db: Database, mut sess: SessionState) -> u64 needs { std.sys.Fs } fails { PgError } {
-    if !cs.fast_mode {
-        let no_cols: Option<Vec<str>> = .None
-        let r = try exec_copy_from_bytes(db, mut sess, cs.table_name, no_cols, cs.pending.view_of(), cs.delimiter)
-        CopyStreamState.release_inner(move cs)
-        return r?
-    }
-    if cs.failed {
-        rollback_copy_stream_ranges(cs)
-        CopyStreamState.release_inner(move cs)
-        fail pg_err("XX000", "COPY failed during streaming")
-    }
-    if cs.pending.len() > 0 && !cs.done {
-        let tail_res = try cs.consume_lines(db, cs.pending.view_of(), true)
-        if tail_res is .Err(e) {
-            rollback_copy_stream_ranges(cs)
-            CopyStreamState.release_inner(move cs)
-            fail e
-        }
-    }
+priv fn CopyStreamState.close_range(mut cs: CopyStreamState) {
     if cs.active_rows > 0 && cs.active_si < TABLE_SHARDS {
         cs.block_ranges.push((cs.active_si, cs.active_bi, cs.active_start_sl, cs.active_rows))
-        cs.active_rows = 0
-        cs.active_si = TABLE_SHARDS
     }
-    let _ = s_atomic_add_u64(cs.table.row_count, cs.count, .Relaxed)
-    if cs.autocommit && cs.wal_enabled && cs.count > 0 {
-        let _ = frame_wal_record(mut cs.wal_batch, cs.tx_id, WAL_COMMIT, b"")
-        let wr = try db.wal.append(mut cs.wal_batch, .Some(sess.sync_commit))
-        if wr is .Err(_) {
-            rollback_copy_stream_ranges(cs)
-            s_atomic_add_u64(cs.table.row_count, 0u64.wrapping_sub(cs.count), .Relaxed)
-            CopyStreamState.release_inner(move cs)
-            fail pg_err("XX000", "WAL flush failed on COPY")
-        }
-    } else if !cs.autocommit {
-        if cs.wal_enabled {
-            if cs.can_stream_wal {
-                if cs.wal_batch.len() > 0 {
-                    let wr = try db.wal.append(mut cs.wal_batch, .Some(false))
-                    cs.wal_batch.clear()
-                    cs.streamed_wal = true
-                    if wr is .Err(_) {
-                        rollback_copy_stream_ranges(cs)
-                        s_atomic_add_u64(cs.table.row_count, 0u64.wrapping_sub(cs.count), .Relaxed)
-                        CopyStreamState.release_inner(move cs)
-                        fail pg_err("XX000", "WAL write failed on COPY")
-                    }
-                }
-                if cs.streamed_wal { sess.tx.has_streamed_wal = true }
-            } else if cs.wal_batch.len() > 0 {
-                sess.tx.wal_buf.push_bytes(cs.wal_batch.view_of())
+    cs.active_rows = 0
+    cs.active_si = TABLE_SHARDS
+}
+
+/// Send the collected row images to the WAL ahead of the commit record.
+priv fn CopyStreamState.stream_wal(mut cs: CopyStreamState, db: Database, mut sess: SessionState) needs { std.sys.Fs } fails { PgError } {
+    if cs.wal_batch.len() == 0 { return }
+    if !sess.tx.has_streamed_wal {
+        sess.tx.has_streamed_wal = true
+        let _ = s_atomic_add_u64(db.tx_mgr.streaming, 1, .SeqCst)
+    }
+    let wr = try db.wal.append(mut cs.wal_batch, .Some(false))
+    cs.wal_batch.clear()
+    if wr is .Err(_) { fail pg_err("58030", "WAL write failed on COPY") }
+}
+
+pub fn CopyStreamState.feed(mut cs: CopyStreamState, db: Database, mut sess: SessionState, chunk: [u8]) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if cs.failed || cs.done || chunk.len() == 0 { return }
+    let g = gate_enter(db, mut sess)
+    let skip: u64 = 0
+    let res: Result<(), PgError> = try {
+        if cs.pending.len() > 0 {
+            // Complete the partial line first, then continue on the chunk without copying it.
+            let nl: u64 = 0
+            while nl < chunk.len() && chunk[nl] != '\n' { nl += 1 }
+            let upto = if nl < chunk.len() { nl + 1 } else { nl }
+            cs.pending.push_bytes(chunk[..upto])
+            if nl < chunk.len() {
+                let whole = std.mem.replace(mut cs.pending, std.bytes.Bytes.new())
+                let _ = cs.consume_lines(db, mut sess, whole.view_of(), false)?
             }
+            skip = upto
         }
-        let sp_depth = sess.tx.savepoints.len().to_u32()
-        for (si, bi, start_sl, rn) in cs.block_ranges {
-            sess.tx.touched_ranges.push(TxTouchedRange {
-                table_id: cs.table_id,
-                shard_idx: si,
-                block_idx: bi,
-                start_slot: start_sl,
-                count: rn,
-                savepoint_depth: sp_depth,
-            })
+        if skip < chunk.len() && !cs.done {
+            let used = cs.consume_lines(db, mut sess, chunk[skip..], false)?
+            if skip + used < chunk.len() && !cs.done { cs.pending.push_bytes(chunk[skip + used..]) }
         }
     }
+    gate_leave(db, mut sess, g)
+    if res is .Err(e) {
+        cs.failed = true
+        fail e
+    }
+}
+
+pub fn CopyStreamState.finish(move cs: CopyStreamState, db: Database, mut sess: SessionState) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let g = gate_enter(db, mut sess)
+    let res: Result<(), PgError> = try {
+        if cs.failed { fail pg_err("XX000", "COPY failed during streaming") }
+        if cs.pending.len() > 0 && !cs.done {
+            let tail = std.mem.replace(mut cs.pending, std.bytes.Bytes.new())
+            let _ = cs.consume_lines(db, mut sess, tail.view_of(), true)?
+        }
+        cs.close_range()
+        if cs.wal_enabled {
+            if cs.can_stream_wal { cs.stream_wal(db, mut sess)? }
+            else { sess.tx.wal_buf.push_bytes(cs.wal_batch.view_of()) }
+        }
+    }
+    gate_leave(db, mut sess, g)
+    if res is .Err(e) {
+        CopyStreamState.abort(move cs, db, mut sess)
+        fail e
+    }
+    if cs.max_serial_seen > 0 { cs.table.bump_serial_if_below(cs.max_serial_seen) }
+    cs.hand_over_ranges(mut sess)
     let total = cs.count
+    let own = cs.own_tx
     CopyStreamState.release_inner(move cs)
+    if own { commit_tx(db, mut sess)? }
     total
 }
 
-pub fn CopyStreamState.abort(move cs: CopyStreamState) {
-    if cs.fast_mode {
-        rollback_copy_stream_ranges(cs)
+/// From here on the transaction owns the bulk rows (commit, rollback, savepoints).
+priv fn CopyStreamState.hand_over_ranges(mut cs: CopyStreamState, mut sess: SessionState) {
+    let n: u64 = 0
+    for (si, bi, start_sl, rn) in cs.block_ranges {
+        n += rn
+        sess.tx.touched_ranges.push(TxTouchedRange { table_id: cs.table.id, shard_idx: si, block_idx: bi, start_slot: start_sl, count: rn })
     }
-    CopyStreamState.release_inner(move cs)
+    cs.block_ranges.clear()
+    let _ = s_atomic_add_u64(cs.table.row_count, n, .Relaxed)
 }
 
+pub fn CopyStreamState.abort(move cs: CopyStreamState, db: Database, mut sess: SessionState) {
+    cs.close_range()
+    cs.hand_over_ranges(mut sess)
+    let own = cs.own_tx
+    CopyStreamState.release_inner(move cs)
+    if own { rollback_tx(db, mut sess) } else if sess.tx.active { sess.tx.aborted = true }
+}
+
+/// Drop the handle of a stream that never received data.
+pub fn CopyStreamState.discard(move cs: CopyStreamState) { CopyStreamState.release_inner(move cs) }
+
 priv fn CopyStreamState.release_inner(move cs: CopyStreamState) {
-    let CopyStreamState { table, schema: _, table_id: _, table_name: _, is_temp: _, wal_enabled: _, can_stream_wal: _, streamed_wal: _, autocommit: _, tx_id: _, commit_ts: _, delimiter: _, fast_mode: _, done: _, failed: _, block_seq: _, active_si: _, active_bi: _, active_start_sl: _, active_rows: _, count: _, wal_batch: _, pending: _, block_ranges: _ } = cs
+    let CopyStreamState { table, .. } = cs
     Table.release(move table)
 }
 
-/// Bulk COPY FROM bytes loader (tab or CSV delimited, `\N` = NULL, `\.` terminates).
+/// COPY FROM a complete buffer (server-side file, tests).
 pub fn exec_copy_from_bytes(
     db: Database,
     mut sess: SessionState,
@@ -2984,218 +3021,164 @@ pub fn exec_copy_from_bytes(
     col_names: Option<Vec<str>>,
     data: [u8],
     delimiter: u8,
-) -> u64 needs { std.sys.Fs } fails { PgError } {
-    let .Some(t) = db.get_table(table_name) else {
-        fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
-    }
-    let schema = t.schema_copy()
-    let ncols = schema.cols.len()
-    let col_map: Vec<u64> = []
-    if col_names is .Some(names) {
-        for n in names {
-            let .Some(ci) = schema.find_col(n) else {
-                Table.release(move t)
-                fail pg_err_owned("42703", "column \"$n\" does not exist")
-            }
-            col_map.push(ci)
-        }
-    } else {
-        for c in 0..ncols { col_map.push(c) }
-    }
-    if col_map.len() != ncols {
-        Table.release(move t)
-        fail pg_err("42601", "COPY must provide exactly the table column arity")
-    }
-    let autocommit = !sess.tx.active
-    let tx_id = if autocommit { db.tx_mgr.alloc_tx() } else { sess.tx.tx_id }
-    // One commit timestamp covers the whole COPY batch. This is both faster
-    // and gives all rows in one autocommit COPY a consistent commit boundary.
-    let commit_ts = if autocommit { db.tx_mgr.alloc_commit_ts() } else { 0 }
-    let wal_batch = std.bytes.Bytes.with_capacity(131072)
-    let count: u64 = 0
-    // Fast batch COPY path for tables without primary keys or secondary indexes
-    // (matches `pgbench -i`): locks one shard per full 4096-row block, writes
-    // straight into typed ColumnBlocks (zero Value boxing, single text alloc),
-    // and streams WAL_INSERT records in 1 MiB chunks before one synced WAL_COMMIT.
-    let identity_map = true
-    for i in 0..ncols {
-        if col_map[i] != i { identity_map = false; break }
-    }
-    if schema.pk_col.is_none() && t.indexes.len_linear() == 0 && identity_map {
-        Table.release(move t)
-        let cs = CopyStreamState.start(db, mut sess, table_name, delimiter)?
-        let cr = try cs.consume_lines(db, data, true)
-        if cr is .Err(e) {
-            CopyStreamState.abort(move cs)
-            fail e
-        }
-        cs.done = true
-        return CopyStreamState.finish(move cs, db, mut sess)?
-    }
-    let inserted_rows: Vec<(u64, u64)> = []
-    let row_buf: Vec<Value> = Vec.with_capacity(ncols)
-    let insert_res: Result<(), PgError> = try {
-        let at: u64 = 0
-        while at < data.len() {
-            let start = at
-            let end = std.bytes.next_line(data, mut at)
-            if end == start { continue }
-            let line = data[start..end]
-            if line == b"\\." { break }
-            // Reuse the same row storage for every input line. Integer fields
-            // stay as slices until parse_copy_field and never become Strings.
-            row_buf.clear()
-            for c in 0..ncols {
-                if schema.cols[c].is_serial { row_buf.push(.Int(t.next_serial())) }
-                else { row_buf.push(schema.cols[c].default_value()) }
-            }
-            let f_start: u64 = 0
-            let f_count: u64 = 0
-            for j in 0..=line.len() {
-                if j == line.len() || line[j] == delimiter {
-                    if f_count >= col_map.len() {
-                        fail pg_err("42601", "COPY has more fields than columns")
-                    }
-                    let ci = col_map[f_count]
-                    let field = line[f_start..j]
-                    if field == b"\\N" { row_buf[ci] = .Null }
-                    else { row_buf[ci] = parse_copy_field(field, schema.cols[ci].ty)? }
-                    f_start = j + 1
-                    f_count += 1
-                }
-            }
-            if f_count != col_map.len() { fail pg_err("42601", "COPY has fewer fields than columns") }
-            for c in 0..ncols {
-                if !schema.cols[c].nullable && row_buf[c] is .Null {
-                    fail pg_err_owned("23502", "null value in column \"${schema.cols[c].name}\" violates not-null constraint")
-                }
-            }
-            let si = choose_insert_shard(schema, row_buf.view_of(), count)
-            Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
-                if schema.pk_col is .Some(pk_c) {
-                    match row_buf[pk_c] {
-                        .Int(k) => if sh.pk_int.get(k) is .Some(_) { fail pg_err("23505", "duplicate key value violates unique constraint") }
-                        .Text(txt) => if sh.pk_text.lookup(txt) is .Some(_) { fail pg_err("23505", "duplicate key value violates unique constraint") }
-                        .Null => fail pg_err("23502", "null value in primary key")
-                        _ => fail pg_err("42804", "invalid primary key type")
-                    }
-                }
-                let lr = sh.insert_row(schema, row_buf.view_of(), tx_id, commit_ts)
-                inserted_rows.push((si, lr))
-                let iv = t.indexes.view_linear()
-                for i in 0..iv.len() {
-                    Shared.with_mutex(iv[i]) { mut idx =>
-                        let key_opt: Option<i64> = match row_buf[idx.schema.col_idx] {
-                            .Int(k) => .Some(k)
-                            .Text(txt) => .Some(hash_bytes(txt).to_i64())
-                            _ => .None
-                        }
-                        if key_opt is .Some(k) {
-                            match idx.schema.kind { .BTree => idx.btree.insert(k, pack_global_row(si, lr)), .Hash => { let _ = idx.hash.insert(k, pack_global_row(si, lr)) } }
-                        }
-                    }
-                }
-                if !schema.is_temp {
-                    append_copy_insert_wal(mut wal_batch, tx_id, t.id, si, ncols, row_buf.view_of())
-                }
-            }
-            count += 1
-        }
-    }
-    if insert_res is .Err(e) {
-        for (si, lr) in inserted_rows {
-            remove_copy_secondary_indexes(t, schema, si, lr)
-            Shared.with_mutex(t.shards.view_linear()[si]) { mut sh =>
-                if autocommit { sh.delete_row(schema, lr, 0, commit_ts) }
-                else { sh.rollback_row(schema, lr, tx_id) }
-            }
-        }
-        Table.release(move t)
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let cs = CopyStreamState.start(db, mut sess, table_name, col_names, delimiter)?
+    let fr = try cs.feed(db, mut sess, data)
+    if fr is .Err(e) {
+        CopyStreamState.abort(move cs, db, mut sess)
         fail e
     }
-    let _ = s_atomic_add_u64(t.row_count, count, .Relaxed)
-    if autocommit && wal_batch.len() > 0 {
-        let _ = frame_wal_record(mut wal_batch, tx_id, WAL_COMMIT, b"")
-        let wal_res = try db.wal.append(mut wal_batch, .Some(sess.sync_commit))
-        if wal_res is .Err(_) {
-            for (si, lr) in inserted_rows {
-                remove_copy_secondary_indexes(t, schema, si, lr)
-                Shared.with_mutex(t.shards.view_linear()[si]) { mut sh => sh.delete_row(schema, lr, 0, commit_ts) }
-            }
-            s_atomic_add_u64(t.row_count, 0u64.wrapping_sub(count), .Relaxed)
-            Table.release(move t)
-            fail pg_err("XX000", "WAL flush failed on COPY")
-        }
-    } else if !autocommit && wal_batch.len() > 0 {
-        sess.tx.wal_buf.push_bytes(wal_batch.view_of())
-        for (si, lr) in inserted_rows { sess.tx.touched.push(TxTouchedRow { table_id: t.id, shard_idx: si, local_row: lr, savepoint_depth: sess.tx.savepoints.len().to_u32() }) }
-    }
-    Table.release(move t)
-    count
+    CopyStreamState.finish(move cs, db, mut sess)?
 }
 
-// COPY rows have a fixed WAL shape. Write the frame header first and fill its
-// payload length after encoding the row, avoiding a per-row payload allocation.
-priv fn append_copy_insert_wal(mut out: std.bytes.Bytes, tx_id: u64, table_id: u32, shard_idx: u64, ncols: u64, row: [Value]) {
-    let start = frame_wal_record(mut out, tx_id, WAL_INSERT, b"")
-    out.push_u32_le(table_id)
-    out.push_u64_le(shard_idx)
-    out.push_u32_le(ncols.to_u32())
-    for v in row { encode_value(v, mut out) }
-    out.put_u32_le(start + 21, (out.len() - start - WAL_HDR_LEN).to_u32())
+priv fn contains_byte(raw: [u8], needle: u8) -> bool {
+    for b in raw {
+        if b == needle { return true }
+    }
+    false
 }
 
-// TableShard.delete_row removes the primary-key entry, while secondary index
-// entries are maintained by the executor. Rollback of a failed COPY must undo
-// both kinds of index state or a later insert can hit a stale row id.
-priv fn remove_copy_secondary_indexes(t: Table, schema: TableSchema, shard_idx: u64, local_row: u64) {
-    let row: Vec<Value> = []
-    Shared.with_mutex(t.shards.view_linear()[shard_idx]) { mut sh =>
-        sh.read_row_current(row_block(local_row), row_slot(local_row), schema.cols.len(), mut row)
+priv fn oct_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '7' { .Some(b - '0') } else { .None }
+}
+
+priv fn hex_digit_opt(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+/// Unescape PostgreSQL COPY text format backslash sequences.
+pub fn unescape_copy_field_owned(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '\\' && i + 1 < raw.len() {
+            let nx = raw[i + 1]
+            match nx {
+                '\\' => { out.push_byte('\\'); i += 2 }
+                'b' => { out.push_byte(8); i += 2 }
+                'f' => { out.push_byte(12); i += 2 }
+                'n' => { out.push_byte('\n'); i += 2 }
+                'r' => { out.push_byte('\r'); i += 2 }
+                't' => { out.push_byte('\t'); i += 2 }
+                'v' => { out.push_byte(11); i += 2 }
+                'x' | 'X' => {
+                    if i + 2 < raw.len() && hex_digit_opt(raw[i + 2]) is .Some(h1) {
+                        if i + 3 < raw.len() && hex_digit_opt(raw[i + 3]) is .Some(h2) {
+                            out.push_byte((h1 << 4) | h2)
+                            i += 4
+                        } else {
+                            out.push_byte(h1)
+                            i += 3
+                        }
+                    } else {
+                        out.push_byte(nx)
+                        i += 2
+                    }
+                }
+                _ => {
+                    if oct_digit(nx) is .Some(d0) {
+                        let val: u32 = d0.to_u32()
+                        let step: u64 = 2
+                        if i + 2 < raw.len() && oct_digit(raw[i + 2]) is .Some(d1) {
+                            val = val * 8 + d1.to_u32()
+                            step = 3
+                            if i + 3 < raw.len() && oct_digit(raw[i + 3]) is .Some(d2) {
+                                val = val * 8 + d2.to_u32()
+                                step = 4
+                            }
+                        }
+                        out.push_byte((val & 0xff).to_u8())
+                        i += step
+                    } else {
+                        out.push_byte(nx)
+                        i += 2
+                    }
+                }
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
     }
-    let gid = pack_global_row(shard_idx, local_row)
-    let iv = t.indexes.view_linear()
-    for i in 0..iv.len() {
-        Shared.with_mutex(iv[i]) { mut idx =>
-            let key = match row[idx.schema.col_idx] {
-                .Int(n) => n
-                .Text(txt) => hash_bytes(txt).to_i64()
-                _ => 0
-            }
-            match idx.schema.kind {
-                .BTree => { let _ = idx.btree.remove(key, gid) }
-                .Hash => { let _ = idx.hash.remove(key) }
-            }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Escape text bytes for PostgreSQL COPY text format.
+pub fn push_copy_escaped_text(raw: [u8], delimiter: u8, mut out: std.bytes.Bytes) {
+    for b in raw {
+        if b == delimiter && b != '\t' { out.push_byte('\\'); out.push_byte(b); continue }
+        match b {
+            '\\' => out.push_bytes(b"\\\\")
+            '\n' => out.push_bytes(b"\\n")
+            '\r' => out.push_bytes(b"\\r")
+            '\t' => out.push_bytes(b"\\t")
+            8 => out.push_bytes(b"\\b")
+            11 => out.push_bytes(b"\\v")
+            12 => out.push_bytes(b"\\f")
+            _ => out.push_byte(b)
         }
     }
 }
 
-priv fn parse_copy_field(raw: [u8], ty: TypeId) -> Value fails { PgError } {
-    match ty {
-        .Int2 | .Int4 | .Int8 | .Date | .Timestamp => {
-            if parse_i64_slice(raw) is .Some(n) { .Int(n) }
-            else {
-                let s = std.text.from_utf8_slice(raw) catch { _ => fail pg_err("22P02", "bad int in COPY") }
-                .Int(std.num.parse_i64(s) catch { _ => fail pg_err("22P02", "bad int in COPY") })
+/// Format a column value in PostgreSQL COPY text format.
+pub fn push_copy_value(v: Value, c: ColDef, delimiter: u8, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_bytes(b"\\N")
+        .Text(s) => {
+            push_copy_escaped_text(s, delimiter, mut out)
+            // char(n) is stored without its insignificant padding.
+            if c.sem == SEM_BPCHAR { for _ in char_count(s)..c.mod_a.to_u64() { out.push_byte(' ') } }
+        }
+        .Bytes(raw) => {
+            out.push_bytes(b"\\\\x")
+            push_hex_lower(mut out, raw.view_of())
+        }
+        _ => push_value_text_oid(v, c.ty.oid(), mut out)
+    }
+}
+
+/// Append every row visible to (my_tx, snap) as COPY lines; `sink` gets the buffer whenever it is large enough
+/// and stops the scan by returning false.
+pub fn scan_copy_rows(
+    t: Table,
+    schema: TableSchema,
+    col_map: Vec<u64>,
+    delimiter: u8,
+    my_tx: u64,
+    snap: u64,
+    mut buf: std.bytes.Bytes,
+    sink: |mut std.bytes.Bytes| -> bool from { sink },
+) -> Option<u64> {
+    let n: u64 = 0
+    let sv = t.shards.view_linear()
+    for si in 0..sv.len() {
+        let bi: u64 = 0
+        loop {
+            let more = false
+            // One block per lock, so writers are not held up for a whole shard.
+            Shared.with_mutex(sv[si]) { mut sh =>
+                if bi >= sh.blocks.len() { return }
+                more = true
+                for r in 0..sh.blocks[bi].row_count {
+                    if !sh.is_row_visible(bi, r, my_tx, snap) { continue }
+                    for i in 0..col_map.len() {
+                        if i > 0 { buf.push_byte(delimiter) }
+                        push_copy_value(sh.read_col_mvcc(bi, r, col_map[i], my_tx, snap), schema.cols[col_map[i]], delimiter, mut buf)
+                    }
+                    buf.push_byte('\n')
+                    n += 1
+                }
             }
-        }
-        .Float4 | .Float8 => {
-            let s = std.text.from_utf8_slice(raw) catch { _ => fail pg_err("22P02", "bad float in COPY") }
-            .Float(std.num.parse_f64(s) catch { _ => fail pg_err("22P02", "bad float in COPY") })
-        }
-        .Bool => {
-            .Bool(raw == b"t" || raw == b"true" || raw == b"1")
-        }
-        .Bytea => {
-            let out = std.bytes.Bytes.with_capacity(raw.len())
-            out.push_bytes(raw)
-            .Bytes(std.bytes.Bytes.into_vec(move out))
-        }
-        _ => {
-            let s = std.text.from_utf8_slice(raw) catch { _ => fail pg_err("22021", "invalid UTF-8 in COPY") }
-            .Text(move s)
+            if !more { break }
+            if buf.len() >= 65536 && !sink(mut buf) { return .None }
+            bi += 1
         }
     }
+    .Some(n)
 }
 
 priv fn exec_copy_to_bytes(
@@ -3209,86 +3192,45 @@ priv fn exec_copy_to_bytes(
         fail pg_err_owned("42P01", "relation \"$table_name\" does not exist")
     }
     let schema = t.schema_copy()
-    let col_map: Vec<u64> = []
-    if col_names is .Some(names) {
-        for n in names {
-            let .Some(ci) = schema.find_col(n) else {
-                Table.release(move t)
-                fail pg_err_owned("42703", "column \"$n\" does not exist")
-            }
-            col_map.push(ci)
-        }
-    } else {
-        for c in 0..schema.cols.len() { col_map.push(c) }
-    }
-    let out = std.bytes.Bytes.with_capacity(4096)
-    let snap = if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) {
-        sess.tx.snap_ts
-    } else { db.tx_mgr.snapshot_ts() }
-    let my_tx = if sess.tx.active { sess.tx.tx_id } else { 0 }
-    let sv = t.shards.view_linear()
-    for si in 0..sv.len() {
-        Shared.with_mutex(sv[si]) { mut sh =>
-            for bi in 0..sh.blocks.len() {
-                let rc = sh.blocks[bi].row_count
-                for r in 0..rc {
-                    if !sh.is_row_visible(bi, r, my_tx, snap) { continue }
-                    for i in 0..col_map.len() {
-                        if i > 0 { out.push_byte(delimiter) }
-                        let v = sh.read_col_mvcc(bi, r, col_map[i], my_tx, snap)
-                        if v is .Null {
-                            out.push_bytes(b"\\N")
-                        } else {
-                            push_value_text(v, mut out)
-                        }
-                    }
-                    out.push_byte('\n')
-                }
-            }
-        }
+    let cm = try resolve_columns(schema, col_names)
+    let out = std.bytes.Bytes.with_capacity(65536)
+    if cm is .Ok(col_map) {
+        let snap = if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) { sess.tx.snap_ts } else { db.tx_mgr.snapshot_ts() }
+        let my_tx = if sess.tx.active { sess.tx.tx_id } else { 0 }
+        let _ = scan_copy_rows(t, schema, col_map, delimiter, my_tx, snap, mut out) { mut _b => true }
     }
     Table.release(move t)
+    let _ = cm?
     out
 }
 
-pub fn push_value_text(v: Value, mut out: std.bytes.Bytes) {
-    match v {
-        .Null => ()
-        .Bool(b) => out.push_byte(if b { 't' } else { 'f' })
-        .Int(n) => push_i64_fast(mut out, n)
-        .Float(f) => out.push_str(std.text.show(f))
-        .Text(s) => out.push_str(s)
-        .Bytes(raw) => {
-            out.push_bytes(b"\\x")
-            push_hex_lower(mut out, raw.view_of())
-        }
-    }
-}
+/// Text form of a value as a client sees it.
+pub fn push_value_text(v: Value, mut out: std.bytes.Bytes) { v.push_text(mut out) }
 
 priv fn build_returning_cols(items: Vec<SelectItem>, schema: TableSchema) -> Vec<(str, u32)> {
     let cols: Vec<(str, u32)> = []
     for item in items {
         match item {
-            .Star => {
+            .Star | .TableStar(_) => {
                 for c in schema.cols { cols.push((c.name.clone(), c.ty.oid())) }
             }
             .Expr { expr, alias } => {
                 let n = alias.clone() ?? match expr { .Col { table: _, name } => name.clone(), _ => "?column?" }
-                cols.push((n, 25))
+                let oid: u32 = if expr is .Col { table: _, name } && schema.find_col(name) is .Some(ci) { schema.cols[ci].ty.oid() } else { 25 }
+                cols.push((n, oid))
             }
-            _ => ()
         }
     }
     cols
 }
 
-priv fn eval_returning_row(items: Vec<SelectItem>, schema: TableSchema, row: [Value], params: [Value]) -> Vec<Value> fails { PgError } {
+priv fn eval_returning_row(db: Database, mut sess: SessionState, items: Vec<SelectItem>, schema: TableSchema, row: [Value], params: [Value]) -> Vec<Value> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let env = RowEnv.from_schema(schema, schema.name)
     let out: Vec<Value> = []
-    for item in items {
-        match item {
-            .Star => { for v in row { out.push(v.clone()) } }
-            .Expr { expr, alias: _ } => out.push(eval_expr_simple(expr, row, schema, params)?)
-            _ => ()
+    for it in items {
+        match it {
+            .Star | .TableStar(_) => for v in row { out.push(v.clone()) }
+            .Expr { expr, alias: _ } => out.push(eval_expr_with_db(db, mut sess, expr, row, env, params)?)
         }
     }
     out

@@ -21,6 +21,9 @@ pub fn RowEnv.from_schema(s: TableSchema, alias: str) -> RowEnv {
 
 pub fn RowEnv.resolve(env: RowEnv, table: Option<str>, name: str) -> Option<u64> {
     for i in 0..env.col_names.len() {
+        if env.col_names[i] == name && (table is .None || (table is .Some(t) && env.col_tables[i] == t)) { return .Some(i) }
+    }
+    for i in 0..env.col_names.len() {
         if ascii_eq_ci(env.col_names[i], name) {
             if table is .Some(t) {
                 if ascii_eq_ci(env.col_tables[i], t) { return .Some(i) }
@@ -37,6 +40,38 @@ pub fn RowEnv.append(mut env: RowEnv, other: RowEnv) {
         env.col_names.push(other.col_names[i].clone())
         env.col_tables.push(other.col_tables[i].clone())
         env.col_oids.push(other.col_oids[i])
+    }
+}
+
+/// Integers and numerics share one key form; other types only match their own kind.
+priv fn key_class(oid: u32) -> u32 { if oid == 1700 { 20 } else { oid } }
+
+priv fn eval_in_set(v: Value, items: Vec<Value>, keys: Set<str>, oid: u32, has_null: bool, negated: bool) -> Value {
+    if v is .Null { return if items.len() == 0 && !has_null { .Bool(negated) } else { .Null } }
+    let hit = false
+    if items.len() > 0 && key_class(value_oid(v)) == key_class(oid) && oid != 701 {
+        let one: [Value] = [v.clone()]
+        hit = keys.contains(row_hash_key(one))
+    } else {
+        for it in items { if v.eq_val(it) { hit = true; break } }
+    }
+    if hit { .Bool(!negated) } else if has_null { .Null } else { .Bool(negated) }
+}
+
+/// Transaction start time: exec_stmt passes it as one extra trailing parameter.
+priv fn stmt_now(params: [Value]) -> Value {
+    if params.len() > 0 && params[params.len() - 1] is .TsTz(us) { .TsTz(us) } else { .TsTz(0) }
+}
+
+priv fn negate_value(v: Value) -> Value fails { PgError } {
+    match v {
+        .Int(n) => {
+            if n == std.i64.MIN { fail pg_err("22003", "bigint out of range") }
+            .Int(-n)
+        }
+        .Float(f) => .Float(-f)
+        .Num(s) => .Num((Dec.parse(s) ?? Dec {}).negate().to_text())
+        _ => fail pg_err("42883", "cannot negate a non-numeric value")
     }
 }
 
@@ -59,8 +94,9 @@ pub fn eval_expr_env(e: Expr, row: [Value], env: RowEnv, params: [Value]) -> Val
             if env.resolve(table, name) is .Some(idx) && idx < row.len() {
                 row[idx].clone()
             } else {
-                if ascii_eq_ci(name, "current_timestamp") { .Text("2026-12-29 00:00:00+00") }
-                else if ascii_eq_ci(name, "current_date") { .Text("2026-12-29") }
+                if ascii_eq_ci(name, "current_timestamp") { stmt_now(params) }
+                else if ascii_eq_ci(name, "localtimestamp") { coerce_value(stmt_now(params), .Timestamp)? }
+                else if ascii_eq_ci(name, "current_date") { coerce_value(stmt_now(params), .Date)? }
                 else if ascii_eq_ci(name, "current_user") || ascii_eq_ci(name, "session_user") { .Text("postgres") }
                 else if ascii_eq_ci(name, "current_schema") { .Text("public") }
                 else { fail pg_err_owned("42703", "column \"$name\" does not exist") }
@@ -70,11 +106,7 @@ pub fn eval_expr_env(e: Expr, row: [Value], env: RowEnv, params: [Value]) -> Val
             let v = eval_expr_env(expr.view(), row, env, params)?
             if v is .Null { return .Null }
             match op {
-                .Neg => match v {
-                    .Int(n) => .Int(-n)
-                    .Float(f) => .Float(-f)
-                    _ => fail pg_err("22P02", "cannot negate non-numeric value")
-                }
+                .Neg => negate_value(v)?
                 .Not => .Bool(!(v.as_bool() ?? false))
             }
         }
@@ -141,6 +173,10 @@ pub fn eval_expr_env(e: Expr, row: [Value], env: RowEnv, params: [Value]) -> Val
             }
             if saw_null { .Null } else { .Bool(negated) }
         }
+        .InSet { expr, items, keys, oid, has_null, negated } => {
+            let v = eval_expr_env(expr.view(), row, env, params)?
+            eval_in_set(v, items, keys, oid, has_null, negated)
+        }
         .Like { expr, pat, ci, negated } => {
             let v = eval_expr_env(expr.view(), row, env, params)?
             let p = eval_expr_env(pat.view(), row, env, params)?
@@ -178,112 +214,135 @@ pub fn eval_expr_env(e: Expr, row: [Value], env: RowEnv, params: [Value]) -> Val
     }
 }
 
-priv fn sql_cmp_coerce(lv: Value, rv: Value) -> Option<Ordering> {
-    if value_cmp_sql(lv, rv) is .Some(ord) { return .Some(ord) }
+/// Result column type for a computed value.
+pub fn value_oid(v: Value) -> u32 {
+    match v {
+        .Bool(_) => 16
+        .Int(_) => 20
+        .Float(_) => 701
+        .Bytes(_) => 17
+        .Num(_) => 1700
+        .Date(_) => 1082
+        .Ts(_) => 1114
+        .TsTz(_) => 1184
+        _ => 25
+    }
+}
+
+priv fn int_overflow() -> PgError { pg_err("22003", "bigint out of range") }
+
+/// Date and timestamp arithmetic. Intervals are handled in their text form.
+priv fn temporal_arith(op: BinOp, lv: Value, rv: Value) -> Option<Value> {
+    if !(op is .Add) && !(op is .Sub) { return .None }
+    if lv is .Text(s) && op is .Add {
+        match rv { .Date(_) | .Ts(_) | .TsTz(_) => return temporal_arith(op, rv, lv), _ => () }
+    }
+    if rv is .Text(s) {
+        let base: Option<Value> = match lv { .Date(_) => (try coerce_value(lv, .Timestamp)).ok(), .Ts(_) | .TsTz(_) => .Some(lv.clone()), _ => .None }
+        if base is .Some(b) && parse_interval(s) is .Some(iv) {
+            let us: i64 = match b { .Ts(u) | .TsTz(u) => u, _ => 0 }
+            if add_interval(us, iv, op is .Sub) is .Some(r) { return .Some(if b is .TsTz(_) { .TsTz(r) } else { .Ts(r) }) }
+        }
+    }
     match lv {
-        .Int(a) => {
-            if rv is .Text(s) {
-                let pn: Option<i64> = try std.num.parse_i64(s.trim())
-                if pn is .Some(b) { return .Some(a.cmp(b)) }
-            }
-            .None
+        .Ts(a) => { if op is .Sub && rv is .Ts(b) { return .Some(.Text(interval_text(a - b))) } }
+        .TsTz(a) => { if op is .Sub && rv is .TsTz(b) { return .Some(.Text(interval_text(a - b))) } }
+        _ => ()
+    }
+    match lv {
+        .Date(d) => match rv {
+            .Int(n) if op is .Add => .Some(.Date(d + n))
+            .Int(n) if op is .Sub => .Some(.Date(d - n))
+            .Date(e) if op is .Sub => .Some(.Int(d - e))
+            _ => .None
         }
-        .Text(s) => {
-            if rv is .Int(b) {
-                let pn: Option<i64> = try std.num.parse_i64(s.trim())
-                if pn is .Some(a) { return .Some(a.cmp(b)) }
-            }
-            .None
-        }
+        .Int(n) => match rv { .Date(d) if op is .Add => .Some(.Date(d + n)), _ => .None }
         _ => .None
     }
 }
 
-priv fn sql_eq_coerce(lv: Value, rv: Value) -> bool {
-    if lv.eq_val(rv) { return true }
-    match lv {
-        .Int(a) => {
-            if rv is .Text(s) {
-                let pn: Option<i64> = try std.num.parse_i64(s.trim())
-                if pn is .Some(b) { return a == b }
+/// + - * / % with PostgreSQL's result types: integer, exact numeric, or float8 if either side is float8.
+priv fn eval_arith(op: BinOp, lv0: Value, rv0: Value) -> Value fails { PgError } {
+    if temporal_arith(op, lv0, rv0) is .Some(tv) { return tv }
+    // An untyped literal takes the type of the other operand.
+    let lv = if lv0 is .Text(s) && !(rv0 is .Text(_)) && canonical_numeric(s) is .Some(n) { if (try std.num.parse_i64(n)).ok() is .Some(i) { Value.Int(i) } else { Value.Num(n) } } else { lv0.clone() }
+    let rv = if rv0 is .Text(s) && !(lv0 is .Text(_)) && canonical_numeric(s) is .Some(n) { if (try std.num.parse_i64(n)).ok() is .Some(i) { Value.Int(i) } else { Value.Num(n) } } else { rv0.clone() }
+    if lv is .Int(a) && rv is .Int(b) {
+        return match op {
+            .Add => {
+                if (b > 0 && a > std.i64.MAX - b) || (b < 0 && a < std.i64.MIN - b) { fail int_overflow() }
+                .Int(a + b)
             }
-            false
-        }
-        .Text(s) => {
-            if rv is .Int(b) {
-                let pn: Option<i64> = try std.num.parse_i64(s.trim())
-                if pn is .Some(a) { return a == b }
+            .Sub => {
+                if (b < 0 && a > std.i64.MAX + b) || (b > 0 && a < std.i64.MIN + b) { fail int_overflow() }
+                .Int(a - b)
             }
-            false
+            .Mul => {
+                let d = Dec.from_i64(a).mul(Dec.from_i64(b))
+                let .Some(n) = d.to_i64() else { fail int_overflow() }
+                .Int(n)
+            }
+            _ => {
+                if b == 0 { fail pg_err("22012", "division by zero") }
+                if b == -1 {
+                    if op is .Mod { return .Int(0) }
+                    return negate_value(lv)?
+                }
+                .Int(if op is .Div { a / b } else { a % b })
+            }
         }
-        _ => false
     }
+    let numeric = match lv { .Int(_) | .Num(_) | .Float(_) => match rv { .Int(_) | .Num(_) | .Float(_) => true, _ => false }, _ => false }
+    if !numeric {
+        let sym = match op { .Add => "+", .Sub => "-", .Mul => "*", .Div => "/", _ => "%" }
+        fail pg_err_owned("42883", "invalid operand types for $sym")
+    }
+    if lv is .Float(_) || rv is .Float(_) {
+        let a = lv.as_f64() ?? 0.0
+        let b = rv.as_f64() ?? 0.0
+        return match op {
+            .Add => .Float(a + b)
+            .Sub => .Float(a - b)
+            .Mul => .Float(a * b)
+            _ => {
+                if b == 0.0 { fail pg_err("22012", "division by zero") }
+                .Float(if op is .Div { a / b } else { a % b })
+            }
+        }
+    }
+    let a = lv.as_dec() ?? Dec {}
+    let b = rv.as_dec() ?? Dec {}
+    let r: Dec = match op {
+        .Add => a.add(b)
+        .Sub => a.sub(b)
+        .Mul => a.mul(b)
+        _ => {
+            let q = if op is .Div { a.div(b) } else { a.rem(b) }
+            let .Some(d) = q else { fail pg_err("22012", "division by zero") }
+            d
+        }
+    }
+    .Num(r.to_text())
+}
+
+priv fn cmp_values(lv: Value, rv: Value) -> Ordering fails { PgError } {
+    if value_cmp_sql(lv, rv) is .Some(o) { return o }
+    fail pg_err_owned("22P02", "cannot compare \"${lv.to_owned_str()}\" with \"${rv.to_owned_str()}\": incompatible types")
 }
 
 priv fn eval_bin_nonnull(op: BinOp, lv: Value, rv: Value) -> Value fails { PgError } {
     match op {
-        .Eq => .Bool(sql_eq_coerce(lv, rv))
-        .Ne => .Bool(!sql_eq_coerce(lv, rv))
-        .Lt => .Bool((sql_cmp_coerce(lv, rv) ?? .Equal) is .Less)
-        .Le => .Bool(!((sql_cmp_coerce(lv, rv) ?? .Greater) is .Greater))
-        .Gt => .Bool((sql_cmp_coerce(lv, rv) ?? .Equal) is .Greater)
-        .Ge => .Bool(!((sql_cmp_coerce(lv, rv) ?? .Less) is .Less))
+        .Eq => .Bool(cmp_values(lv, rv)? is .Equal)
+        .Ne => .Bool(!(cmp_values(lv, rv)? is .Equal))
+        .Lt => .Bool(cmp_values(lv, rv)? is .Less)
+        .Le => .Bool(!(cmp_values(lv, rv)? is .Greater))
+        .Gt => .Bool(cmp_values(lv, rv)? is .Greater)
+        .Ge => .Bool(!(cmp_values(lv, rv)? is .Less))
         .RegexMatch => .Bool(regex_match(lv.to_owned_str(), rv.to_owned_str(), false))
         .RegexIMatch => .Bool(regex_match(lv.to_owned_str(), rv.to_owned_str(), true))
         .RegexNotMatch => .Bool(!regex_match(lv.to_owned_str(), rv.to_owned_str(), false))
         .RegexNotIMatch => .Bool(!regex_match(lv.to_owned_str(), rv.to_owned_str(), true))
-        .Add => match lv {
-            .Int(a) => match rv {
-                .Int(b) => .Int(a + b)
-                .Float(b) => .Float(a.to_f64() + b)
-                _ => fail pg_err("42883", "invalid operand types for +")
-            }
-            .Float(a) => .Float(a + (rv.as_f64() ?? 0.0))
-            _ => fail pg_err("42883", "invalid operand types for +")
-        }
-        .Sub => match lv {
-            .Int(a) => match rv {
-                .Int(b) => .Int(a - b)
-                .Float(b) => .Float(a.to_f64() - b)
-                _ => fail pg_err("42883", "invalid operand types for -")
-            }
-            .Float(a) => .Float(a - (rv.as_f64() ?? 0.0))
-            _ => fail pg_err("42883", "invalid operand types for -")
-        }
-        .Mul => match lv {
-            .Int(a) => match rv {
-                .Int(b) => .Int(a * b)
-                .Float(b) => .Float(a.to_f64() * b)
-                _ => fail pg_err("42883", "invalid operand types for *")
-            }
-            .Float(a) => .Float(a * (rv.as_f64() ?? 0.0))
-            _ => fail pg_err("42883", "invalid operand types for *")
-        }
-        .Div => match lv {
-            .Int(a) => match rv {
-                .Int(b) => {
-                    if b == 0 { fail pg_err("22012", "division by zero") }
-                    .Int(a / b)
-                }
-                .Float(b) => {
-                    if b == 0.0 { fail pg_err("22012", "division by zero") }
-                    .Float(a.to_f64() / b)
-                }
-                _ => fail pg_err("42883", "invalid operand types for /")
-            }
-            .Float(a) => {
-                let b = rv.as_f64() ?? 0.0
-                if b == 0.0 { fail pg_err("22012", "division by zero") }
-                .Float(a / b)
-            }
-            _ => fail pg_err("42883", "invalid operand types for /")
-        }
-        .Mod => {
-            let a = lv.as_i64() ?? 0
-            let b = rv.as_i64() ?? 0
-            if b == 0 { fail pg_err("22012", "division by zero") }
-            .Int(a % b)
-        }
+        .Add | .Sub | .Mul | .Div | .Mod => eval_arith(op, lv, rv)?
         _ => .Null
     }
 }
@@ -621,8 +680,15 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
     if name == "inet_server_port" { return .Int(5432) }
     if name == "pg_current_wal_lsn" { return .Text("0/1000000") }
     if name == "txid_current" || name == "pg_current_xact_id" { return .Int(1) }
-    if name == "current_timestamp" || name == "now" || name == "statement_timestamp" || name == "transaction_timestamp" {
-        return .Text("2026-12-29 00:00:00+00")
+    if name == "__typmod__" && args.len() == 4 {
+        let v = eval_expr_env(args[0], row, env, params)?
+        let sem = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
+        let ma = eval_expr_env(args[2], row, env, params)?.as_i64() ?? 0
+        let mb = eval_expr_env(args[3], row, env, params)?.as_i64() ?? 0
+        return apply_typmod(v, sem.to_u8(), ma, mb, true)?
+    }
+    if name == "current_timestamp" || name == "now" || name == "statement_timestamp" || name == "transaction_timestamp" || name == "clock_timestamp" {
+        return stmt_now(params)
     }
     if name == "pg_get_userbyid" { return .Text("postgres") }
     if name == "pg_table_is_visible" || name == "pg_type_is_visible" || name == "pg_function_is_visible" || name == "pg_collation_is_visible" {
@@ -642,7 +708,14 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
     if name == "pg_char_to_encoding" { return .Int(6) }
     if name == "format_type" && args.len() >= 1 {
         let oid = eval_expr_env(args[0], row, env, params)?.as_i64() ?? 25
-        return .Text(pg_format_type(oid))
+        let mod = if args.len() >= 2 { eval_expr_env(args[1], row, env, params)?.as_i64() ?? -1 } else { -1 }
+        let base = pg_format_type(oid)
+        return .Text(match oid {
+            1042 | 1043 if mod >= 4 => "$base(${mod - 4})"
+            1700 if mod >= 4 => "$base(${(mod - 4) >> 16},${(mod - 4) & 0x7ff})"
+            1114 | 1184 if mod >= 0 => base.replace("timestamp", "timestamp($mod)")
+            _ => base
+        })
     }
     if name == "pg_get_expr" && args.len() >= 1 {
         let v = eval_expr_env(args[0], row, env, params)?
@@ -1002,6 +1075,7 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         return match v {
             .Int(n) => .Int(if n < 0 { -n } else { n })
             .Float(f) => .Float(f.abs())
+            .Num(s) => { let d = Dec.parse(s) ?? Dec {}; .Num(if d.neg { d.negate().to_text() } else { s.clone() }) }
             _ => .Null
         }
     }
@@ -1010,6 +1084,7 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         return match v {
             .Int(n) => .Int(if n < 0 { -1 } else if n > 0 { 1 } else { 0 })
             .Float(f) => .Float(if f < 0.0 { -1.0 } else if f > 0.0 { 1.0 } else { 0.0 })
+            .Num(s) => { let d = Dec.parse(s) ?? Dec {}; .Num(if d.is_zero() { "0" } else if d.neg { "-1" } else { "1" }) }
             _ => .Null
         }
     }
@@ -1018,6 +1093,7 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         return match v {
             .Int(n) => .Int(n)
             .Float(f) => .Float(f.floor())
+            .Num(s) => .Num((Dec.parse(s) ?? Dec {}).floor().to_text())
             _ => .Null
         }
     }
@@ -1026,12 +1102,18 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         return match v {
             .Int(n) => .Int(n)
             .Float(f) => .Float(f.ceil())
+            .Num(s) => .Num((Dec.parse(s) ?? Dec {}).ceil().to_text())
             _ => .Null
         }
     }
     if name == "round" && args.len() >= 1 {
         let v = eval_expr_env(args[0], row, env, params)?
         if v is .Null { return .Null }
+        if !(v is .Float(_)) || args.len() >= 2 {
+            let places = if args.len() >= 2 { eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0 } else { 0 }
+            let .Some(d) = v.as_dec() else { fail pg_err("42883", "function round needs a number") }
+            return .Num(d.round(places).to_text())
+        }
         let x = v.as_f64() ?? 0.0
         if args.len() >= 2 {
             let d = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
@@ -1043,6 +1125,11 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
     if name == "trunc" && args.len() >= 1 {
         let v = eval_expr_env(args[0], row, env, params)?
         if v is .Null { return .Null }
+        if !(v is .Float(_)) || args.len() >= 2 {
+            let places = if args.len() >= 2 { eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0 } else { 0 }
+            let .Some(d) = v.as_dec() else { fail pg_err("42883", "function trunc needs a number") }
+            return .Num(d.trunc(places).to_text())
+        }
         let x = v.as_f64() ?? 0.0
         if args.len() >= 2 {
             let d = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
@@ -1114,7 +1201,8 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         if v is .Null { return .Null }
         let s = v.to_owned_str()
         if fld == "epoch" {
-            return .Float((parse_iso_timestamp_us(s) / 1_000_000).to_f64())
+            let us = match v { .Ts(u) | .TsTz(u) => u, .Date(d) => d * 86_400_000_000, _ => parse_iso_timestamp_us(s) }
+            return .Num(Dec.from_i64(us).mul(Dec.parse("0.000001") ?? Dec {}).to_text())
         }
         if fld == "year" && s.len() >= 4 { return .Int((try std.num.parse_i64(s[0..4])).ok() ?? 0) }
         if fld == "month" && s.len() >= 7 { return .Int((try std.num.parse_i64(s[5..7])).ok() ?? 0) }
@@ -1128,13 +1216,19 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         let fld = to_ascii_lower(eval_expr_env(args[0], row, env, params)?.to_owned_str())
         let v = eval_expr_env(args[1], row, env, params)?
         if v is .Null { return .Null }
-        let s = v.to_owned_str()
-        if fld == "year" && s.len() >= 4 { return .Text("${s[0..4]}-01-01 00:00:00") }
-        if fld == "month" && s.len() >= 7 { return .Text("${s[0..7]}-01 00:00:00") }
-        if fld == "day" && s.len() >= 10 { return .Text("${s[0..10]} 00:00:00") }
-        if fld == "hour" && s.len() >= 13 { return .Text("${s[0..13]}:00:00") }
-        if fld == "minute" && s.len() >= 16 { return .Text("${s[0..16]}:00") }
-        return .Text(s)
+        let ty: TypeId = if v is .Ts(_) { .Timestamp } else { .Timestamptz }
+        let s = coerce_value(v, .Timestamp)?.to_owned_str()
+        if s.len() < 19 { return coerce_value(v, ty)? }
+        let cut: str = match fld {
+            "year" => "${s[0..4]}-01-01"
+            "month" => "${s[0..7]}-01"
+            "day" => s[0..10].clone()
+            "hour" => "${s[0..13]}:00:00"
+            "minute" => "${s[0..16]}:00"
+            "second" => s[0..19].clone()
+            _ => fail pg_err_owned("0A000", "date_trunc unit \"$fld\" is not supported by bloodpg")
+        }
+        return coerce_value(.Text(cut), ty)?
     }
     if name == "greatest" && args.len() > 0 {
         let best: Value = .Null
@@ -1162,10 +1256,10 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         return .Int(0)
     }
     if name == "mod" && args.len() == 2 {
-        let a = eval_expr_env(args[0], row, env, params)?.as_i64() ?? 0
-        let b = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 1
-        if b == 0 { fail pg_err("22012", "division by zero") }
-        return .Int(a % b)
+        let a = eval_expr_env(args[0], row, env, params)?
+        let b = eval_expr_env(args[1], row, env, params)?
+        if a is .Null || b is .Null { return .Null }
+        return eval_arith(.Mod, a, b)?
     }
     if name == "now_ms" {
         return .Int((std.perf.now_ns() / 1_000_000).to_i64())
@@ -1186,7 +1280,9 @@ priv fn expr_needs_db(e: Expr) -> bool {
                 || name == "pg_table_size" || name == "pg_relation_size" || name == "pg_total_relation_size"
                 || name == "pg_indexes_size" || name == "pg_database_size"
                 || name == "current_setting" || name == "set_config" || name == "current_database"
-                || name == "current_catalog" || name == "current_user" || name == "session_user" {
+                || name == "current_catalog" || name == "current_user" || name == "session_user"
+                || name == "setval" || name == "nextval" || name == "currval"
+                || name == "gen_random_uuid" || name == "uuid_generate_v4" || name == "random" {
                 return true
             }
             for a in args { if expr_needs_db(a) { return true } }
@@ -1197,6 +1293,7 @@ priv fn expr_needs_db(e: Expr) -> bool {
         .Cast { expr, ty: _ } => expr_needs_db(expr.view())
         .IsNull { expr, negated: _ } => expr_needs_db(expr.view())
         .Between { expr, lo, hi, negated: _ } => expr_needs_db(expr.view()) || expr_needs_db(lo.view()) || expr_needs_db(hi.view())
+        .InSet { expr, .. } => expr_needs_db(expr.view())
         .InList { expr, items, negated: _ } => {
             if expr_needs_db(expr.view()) { return true }
             for it in items { if expr_needs_db(it) { return true } }
@@ -1245,7 +1342,7 @@ pub fn exec_select(
     mut sess: SessionState,
     sel: SelectStmt,
     params: [Value],
-) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let empty_env = RowEnv { col_names: [], col_tables: [], col_oids: [] }
     let empty_row: [Value] = []
     exec_select_corr(db, mut sess, sel, params, empty_env, empty_row)?
@@ -1258,7 +1355,7 @@ priv fn exec_select_corr(
     params: [Value],
     outer_env: RowEnv,
     outer_row: [Value],
-) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let snap_ts = if sess.tx.active && !(sess.tx.isolation is .ReadCommitted) {
         sess.tx.snap_ts
     } else { db.tx_mgr.snapshot_ts() }
@@ -1289,13 +1386,7 @@ priv fn exec_select_corr(
             match item {
                 .Expr { expr, alias } => {
                     let v = eval_expr_corr(db, mut sess, expr, empty_row, empty_env, outer_env, outer_row, params)?
-                    let oid: u32 = match v {
-                        .Bool(_) => 16
-                        .Int(_) => 20
-                        .Float(_) => 701
-                        .Bytes(_) => 17
-                        _ => 25
-                    }
+                    let oid = value_oid(v)
                     let cn = alias.clone() ?? match expr {
                         .Call { name, args: _, distinct: _, star_arg: _ } => name.clone()
                         .Col { table: _, name } => name.clone()
@@ -1342,13 +1433,18 @@ priv fn exec_select_corr(
         }
     }
 
+    // Subqueries that do not depend on this row run once, not once per row.
+    let where_x: Option<Expr> = match sel.where_expr {
+        .Some(we) => .Some(if !has_outer && expr_needs_db(we) { fold_subqueries(db, mut sess, we, params)? } else { we.clone() })
+        .None => .None
+    }
     // 3. Load base relation (push down simple single-table WHERE filters only when no DB/outer eval needed)
-    let where_needs_db = match sel.where_expr {
+    let where_needs_db = match where_x {
         .Some(we) => has_outer || expr_needs_db(we)
         .None => false
     }
     let push_where = sel.joins.len() == 0 && !where_needs_db
-    let (env, rows) = load_table_ref(db, mut sess, from_ref, cte_map, sel.where_expr, push_where, params, my_tx, snap_ts, outer_env, outer_row)?
+    let (env, rows) = load_table_ref(db, mut sess, from_ref, cte_map, where_x, push_where, params, my_tx, snap_ts, outer_env, outer_row)?
 
     // 4. Execute JOINs (Hash Join for equi-joins, nested loop fallback)
     for j in sel.joins {
@@ -1358,7 +1454,7 @@ priv fn exec_select_corr(
     }
 
     // 5. Apply WHERE filter (if joins or correlated/DB expressions prevented pushdown)
-    if !push_where && sel.where_expr is .Some(we) {
+    if !push_where && where_x is .Some(we) {
         let kept: Vec<Vec<Value>> = []
         for row in rows {
             let ok = if where_needs_db {
@@ -1881,7 +1977,7 @@ priv fn try_exec_fast_agg(
             5 => out_row.push(.Int(va.nonnull.to_i64()))
             6 => out_row.push(.Int(0))
             1 => out_row.push(if va.nonnull == 0 { .Null } else { .Int(va.sum) })
-            2 => out_row.push(if va.nonnull == 0 { .Null } else { .Float(va.sum.to_f64() / va.nonnull.to_f64()) })
+            2 => out_row.push(if va.nonnull == 0 { .Null } else { .Num((Dec.from_i64(va.sum).div(Dec.from_i64(va.nonnull.to_i64())) ?? Dec {}).to_text()) })
             3 => out_row.push(if ma.has_value { .Int(ma.min) } else { .Null })
             _ => out_row.push(if ma.has_value { .Int(ma.max) } else { .Null })
         }
@@ -1944,7 +2040,10 @@ priv fn try_exec_fast_pk_select(
         return .None
     }
     let pk_v = match try coerce_value(raw_pk_v, schema.cols[pk_c].ty) {
-        .Ok(v) => v
+        .Ok(v) => {
+            if !v.eq_val(raw_pk_v) { Table.release(move t); return .None }
+            v
+        }
         .Err(_) => {
             Table.release(move t)
             return .None
@@ -2012,8 +2111,30 @@ priv fn load_table_ref(
     snap_ts: u64,
     outer_env: RowEnv,
     outer_row: [Value],
-) -> (RowEnv, Vec<Vec<Value>>) needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> (RowEnv, Vec<Vec<Value>>) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     match tref {
+        .Func { name: _, args, alias, col } => {
+            let env = RowEnv { col_names: [col.clone()], col_tables: [alias.clone()], col_oids: [20] }
+            let bounds: Vec<i64> = []
+            for a in args {
+                let v = eval_expr_corr(db, mut sess, a, outer_row, outer_env, outer_env, outer_row, params)?
+                if v is .Null { return (env, []) }
+                let .Int(n) = v else { fail pg_err("0A000", "generate_series is supported for integers only") }
+                bounds.push(n)
+            }
+            if bounds.len() < 2 || bounds.len() > 3 { fail pg_err("42883", "generate_series needs two or three arguments") }
+            let step: i64 = if bounds.len() == 3 { bounds[2] } else { 1 }
+            if step == 0 { fail pg_err("22023", "step size cannot equal zero") }
+            let rows: Vec<Vec<Value>> = []
+            let n = bounds[0]
+            while (step > 0 && n <= bounds[1]) || (step < 0 && n >= bounds[1]) {
+                let r: Vec<Value> = [.Int(n)]
+                let keep = if use_pushdown && where_pushdown is .Some(we) { eval_expr_env(we, r.view_of(), env, params)?.as_bool() ?? false } else { true }
+                if keep { rows.push(move r) }
+                n += step
+            }
+            (env, rows)
+        }
         .Subquery { query, alias } => {
             let res = exec_select_corr(db, mut sess, query.view().clone(), params, outer_env, outer_row)?
             let names: Vec<str> = []
@@ -2061,7 +2182,7 @@ priv fn load_table_ref(
             let scan_res: Result<(), PgError> = try {
                 let used_index = false
                 if use_pushdown && where_pushdown is .Some(we) {
-                    if try_btree_range_ids(t, schema, we, params) is .Some(gids) {
+                    if index_candidates(t, schema, we, params) is .Some(gids) {
                         used_index = true
                         let rbuf: Vec<Value> = []
                         for gid in gids {
@@ -2110,54 +2231,136 @@ priv fn load_table_ref(
     }
 }
 
-priv fn try_btree_range_ids(t: Table, schema: TableSchema, we: Expr, params: [Value]) -> Option<Vec<u64>> {
-    let lo: i64 = 0
-    let hi: i64 = 0
-    let has_lo = false
-    let has_hi = false
-    let lo_incl = true
-    let hi_incl = true
-    let target_col: str = ""
+/// Row ids an index narrows the condition to (a superset: callers re-check every row). Looks at each
+/// AND-connected comparison of an indexed column with a constant.
+pub fn index_candidates(t: Table, schema: TableSchema, we: Expr, params: [Value]) -> Option<Vec<u64>> {
+    if !t.has_indexes() { return .None }
     match we {
-        .Between { expr, lo: lo_e, hi: hi_e, negated } if !negated => {
-            if expr.view() is .Col { table: _, name } {
-                target_col = name.clone()
-                if eval_const_i64(lo_e.view(), params) is .Some(l) && eval_const_i64(hi_e.view(), params) is .Some(h) {
-                    lo = l; hi = h; has_lo = true; has_hi = true
-                } else { return .None }
-            } else { return .None }
+        .Bin { op: .And, left, right } => {
+            if index_candidates(t, schema, left.view(), params) is .Some(l) { return .Some(l) }
+            return index_candidates(t, schema, right.view(), params)
+        }
+        .Between { expr, lo, hi, negated } if !negated => {
+            if expr.view() is .Col { table: _, name } && schema.find_col(name) is .Some(ci)
+                && index_const(lo.view(), schema.cols[ci], params) is .Some(l) && index_const(hi.view(), schema.cols[ci], params) is .Some(h) {
+                return index_range(t, ci, .Some(l), .Some(h), false)
+            }
+            .None
         }
         .Bin { op, left, right } => {
-            if left.view() is .Col { table: _, name } {
-                if eval_const_i64(right.view(), params) is .Some(v) {
-                    target_col = name.clone()
-                    match op {
-                        .Eq => { lo = v; hi = v; has_lo = true; has_hi = true }
-                        .Ge => { lo = v; has_lo = true }
-                        .Gt => { lo = v; has_lo = true; lo_incl = false }
-                        .Le => { hi = v; has_hi = true }
-                        .Lt => { hi = v; has_hi = true; hi_incl = false }
-                        _ => return .None
-                    }
-                } else { return .None }
-            } else { return .None }
-        }
-        _ => return .None
-    }
-    let .Some(ci) = schema.find_col(target_col) else { return .None }
-    let iv = t.indexes.view_linear()
-    for i in 0..iv.len() {
-        let out: Vec<u64> = []
-        let matched = false
-        Shared.with_mutex(iv[i]) { mut idx =>
-            if idx.schema.col_idx == ci && idx.schema.kind is .BTree {
-                idx.btree.range_scan_ex(lo, has_lo, lo_incl, hi, has_hi, hi_incl, mut out)
-                matched = true
+            let flipped = !(left.view() is .Col { .. })
+            let ce = if flipped { right.view() } else { left.view() }
+            let ve = if flipped { left.view() } else { right.view() }
+            let .Col { table: _, name } = ce else { return .None }
+            let .Some(ci) = schema.find_col(name) else { return .None }
+            let .Some(v) = index_const(ve, schema.cols[ci], params) else { return .None }
+            match op {
+                .Eq => index_range(t, ci, .Some(v.clone()), .Some(v), true)
+                .Gt | .Ge => if flipped { index_range(t, ci, .None, .Some(v), false) } else { index_range(t, ci, .Some(v), .None, false) }
+                .Lt | .Le => if flipped { index_range(t, ci, .Some(v), .None, false) } else { index_range(t, ci, .None, .Some(v), false) }
+                _ => .None
             }
         }
-        if matched { return .Some(move out) }
+        _ => .None
     }
-    .None
+}
+
+/// Constant converted to the column type, only if the conversion keeps its value.
+priv fn index_const(e: Expr, c: ColDef, params: [Value]) -> Option<Value> {
+    let raw: Value = match e {
+        .Lit(v) => v.clone()
+        .Param(i) if i < params.len() => params[i].clone()
+        _ => return .None
+    }
+    if raw is .Null { return .None }
+    let r: Option<Value> = (try coerce_value(raw, c.ty)).ok()
+    if r is .Some(v) && v.eq_val(raw) { .Some(v) } else { .None }
+}
+
+priv fn index_range(t: Table, ci: u64, lo: Option<Value>, hi: Option<Value>, equality: bool) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    let hit = false
+    Shared.with_mutex(t.indexes) { mut set =>
+        for i in 0..set.list.len() {
+            if set.list[i].schema.cols.len() != 1 || set.list[i].schema.cols[0] != ci { continue }
+            let probe: Vec<Value> = Vec.filled(ci + 1, .Null)
+            let keys: [i64; 2] = [0; 2]
+            let ordered = true
+            for k in 0..2 {
+                let b = if k == 0 { lo } else { hi }
+                if b is .Some(v) {
+                    match v { .Int(_) | .Date(_) | .Ts(_) | .TsTz(_) => (), _ => ordered = false }
+                    probe[ci] = v.clone()
+                    keys[k] = set.list[i].key_of(probe.view_of()) ?? 0
+                }
+            }
+            // Hashed keys only answer equality.
+            if !ordered && !equality { continue }
+            set.list[i].btree.range_scan_ex(keys[0], lo.is_some(), true, keys[1], hi.is_some(), true, mut out)
+            hit = true
+            return
+        }
+    }
+    if !hit { return .None }
+    // A row can carry stale entries for older values of the column: report it once.
+    out.sort()
+    let uniq: Vec<u64> = Vec.with_capacity(out.len())
+    for g in out { if uniq.len() == 0 || uniq[uniq.len() - 1] != g { uniq.push(g) } }
+    .Some(uniq)
+}
+
+/// Replace subqueries that do not depend on the current row by their result.
+pub fn fold_subqueries(db: Database, mut sess: SessionState, e: Expr, params: [Value]) -> Expr needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if !expr_needs_db(e) { return e.clone() }
+    match e {
+        .ScalarSubquery(q) => {
+            let .Some(r) = run_independent(db, mut sess, q.view(), params)? else { return e.clone() }
+            if r.len() > 1 { fail pg_err("21000", "more than one row returned by a subquery used as an expression") }
+            .Lit(if r.len() == 1 && r[0].len() > 0 { r[0][0].clone() } else { .Null })
+        }
+        .Exists { query, negated } => {
+            let .Some(r) = run_independent(db, mut sess, query.view(), params)? else { return e.clone() }
+            .Lit(.Bool((r.len() > 0) != negated))
+        }
+        .InSubquery { expr, query, negated } => {
+            let inner = fold_subqueries(db, mut sess, expr.view(), params)?
+            let .Some(r) = run_independent(db, mut sess, query.view(), params)? else {
+                return .InSubquery { expr: Box.new(move inner), query: query.clone(), negated }
+            }
+            let items: Vec<Value> = Vec.with_capacity(r.len())
+            let keys: Set<str> = Set.new()
+            let has_null = false
+            let oid: u32 = 0
+            for row in r {
+                if row.len() == 0 || row[0] is .Null { has_null = true; continue }
+                let one: [Value] = [row[0].clone()]
+                if keys.insert(row_hash_key(one)) {
+                    let o = value_oid(row[0])
+                    // Mixed kinds cannot be hashed consistently: 701 selects the comparing path.
+                    oid = if oid == 0 || key_class(oid) == key_class(o) { o } else { 701 }
+                    items.push(row[0].clone())
+                }
+            }
+            .InSet { expr: Box.new(move inner), items, keys, oid, has_null, negated }
+        }
+        .Bin { op, left, right } => .Bin {
+            op,
+            left: Box.new(fold_subqueries(db, mut sess, left.view(), params)?),
+            right: Box.new(fold_subqueries(db, mut sess, right.view(), params)?),
+        }
+        .Unary { op, expr } => .Unary { op, expr: Box.new(fold_subqueries(db, mut sess, expr.view(), params)?) }
+        .Cast { expr, ty } => .Cast { expr: Box.new(fold_subqueries(db, mut sess, expr.view(), params)?), ty }
+        .IsNull { expr, negated } => .IsNull { expr: Box.new(fold_subqueries(db, mut sess, expr.view(), params)?), negated }
+        _ => e.clone()
+    }
+}
+
+/// Rows of a subquery evaluated on its own; None when it refers to columns of the outer row.
+priv fn run_independent(db: Database, mut sess: SessionState, q: SelectStmt, params: [Value]) -> Option<Vec<Vec<Value>>> needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    match try exec_select(db, mut sess, q.clone(), params) {
+        .Ok(r) => .Some(r.rows)
+        .Err(e) => if e.code == "42703" { .None } else { fail e }
+    }
 }
 
 priv fn eval_const_i64(e: Expr, params: [Value]) -> Option<i64> {
@@ -2208,6 +2411,13 @@ priv fn exec_join(
             let hmap: Map<i64, Vec<u64>> = Map.new()
             let smap: Map<str, Vec<u64>> = Map.new()
             let use_int = r_rows.len() == 0 || r_rows[0][ri] is .Int(_)
+            // Keys of one kind on both sides hash by text; mixed kinds go through SQL comparison below.
+            let kind_l: u32 = 0
+            let kind_r: u32 = 0
+            for r in l_rows { if !(r[li] is .Null) { kind_l = value_oid(r[li]); break } }
+            for r in r_rows { if !(r[ri] is .Null) { kind_r = value_oid(r[ri]); break } }
+            let hashable = kind_l == kind_r && kind_l != 1700 && kind_l != 701
+            if hashable || kind_l == 0 || kind_r == 0 {
             for j in 0..r_rows.len() {
                 let rv = r_rows[j][ri]
                 if rv is .Null { continue }
@@ -2258,6 +2468,7 @@ priv fn exec_join(
                 }
             }
             return out
+            }
         }
     }
 
@@ -2367,7 +2578,7 @@ priv fn project_rows_db(
     outer_env: RowEnv,
     outer_row: [Value],
     params: [Value],
-) -> (Vec<(str, u32)>, Vec<Vec<Value>>) needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> (Vec<(str, u32)>, Vec<Vec<Value>>) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let cols: Vec<(str, u32)> = []
     for item in items {
         match item {
@@ -2497,6 +2708,16 @@ priv fn exec_group_agg(
         }
         out.push(move out_row)
     }
+    // Computed columns take their type from the first non-null result.
+    let ci: u64 = 0
+    for item in items {
+        if item is .Expr { expr, alias: _ } {
+            if !(expr is .Col { .. }) && cols[ci].1 != 1009 {
+                for r in out { if !(r[ci] is .Null) { cols[ci].1 = value_oid(r[ci]); break } }
+            }
+            ci += 1
+        }
+    }
     (cols, out)
 }
 
@@ -2507,7 +2728,7 @@ pub fn eval_expr_with_db(
     row: [Value],
     env: RowEnv,
     params: [Value],
-) -> Value needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> Value needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     let empty_env = RowEnv { col_names: [], col_tables: [], col_oids: [] }
     let empty_row: [Value] = []
     eval_expr_corr(db, mut sess, e, row, env, empty_env, empty_row, params)?
@@ -2545,6 +2766,12 @@ priv fn lookup_table_oid_size(db: Database, oid: u32, kind: str) -> i64 {
     8192
 }
 
+priv fn index_attnums(ix: IndexSchema, sep: str) -> str {
+    let parts: Vec<str> = []
+    for c in ix.cols { parts.push("${c + 1}") }
+    std.text.join(parts, sep)
+}
+
 priv fn eval_pg_get_indexdef(db: Database, idx_oid: u32) -> Value {
     for s in db.list_table_schemas() {
         if s.pk_col is .Some(pk_c) && (200000 + s.id) == idx_oid {
@@ -2558,9 +2785,8 @@ priv fn eval_pg_get_indexdef(db: Database, idx_oid: u32) -> Value {
             let am = if idx.kind is .BTree { "btree" } else { "hash" }
             let col_name = "?"
             if db.get_table_by_id(idx.table_id) is .Some(t) {
-                let s = t.schema_copy()
+                col_name = std.text.join(idx.col_names(t.schema_copy()), ", ")
                 Table.release(move t)
-                if idx.col_idx < s.cols.len() { col_name = s.cols[idx.col_idx].name.clone() }
             }
             return .Text("CREATE ${uniq}INDEX ${idx.name} ON public.${idx.table_name} USING ${am} (${col_name})")
         }
@@ -2578,11 +2804,10 @@ priv fn eval_pg_get_constraintdef(db: Database, con_oid: u32) -> Value {
         if idx.unique && (400000 + idx.id) == con_oid {
             let col_name = "?"
             if db.get_table_by_id(idx.table_id) is .Some(t) {
-                let s = t.schema_copy()
+                col_name = std.text.join(idx.col_names(t.schema_copy()), ", ")
                 Table.release(move t)
-                if idx.col_idx < s.cols.len() { col_name = s.cols[idx.col_idx].name.clone() }
             }
-            return .Text("UNIQUE (${col_name})")
+            return .Text("${if idx.primary { "PRIMARY KEY" } else { "UNIQUE" }} (${col_name})")
         }
     }
     .Null
@@ -2597,7 +2822,7 @@ priv fn eval_expr_corr(
     outer_env: RowEnv,
     outer_row: [Value],
     params: [Value],
-) -> Value needs { std.sys.Fs, std.tasks.Tasks } fails { PgError } {
+) -> Value needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
     match e {
         .Col { table, name } => {
             if env.resolve(table, name) is .Some(idx) && idx < row.len() {
@@ -2648,6 +2873,59 @@ priv fn eval_expr_corr(
                 let gval = eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?.to_owned_str()
                 sess.set_guc(gname, gval)
                 return .Text(gval)
+            }
+            if name == "gen_random_uuid" || name == "uuid_generate_v4" {
+                let r = db.random_bytes()
+                let b = std.bytes.Bytes.with_capacity(16)
+                for i in 0..16 { b.push_byte(if i == 6 { (r[i] & 0x0f) | 0x40 } else if i == 8 { (r[i] & 0x3f) | 0x80 } else { r[i] }) }
+                let h = std.bytes.Bytes.with_capacity(32)
+                push_hex_lower(mut h, b.view_of())
+                return apply_typmod(.Text(h.to_str() ?? ""), SEM_UUID, 0, 0, false)?
+            }
+            if name == "random" {
+                let r = db.random_bytes()
+                let n: u64 = 0
+                for i in 0..7 { n = (n << 8) | r[i].to_u64() }
+                return .Float((n >> 3).to_f64() / 9007199254740992.0)
+            }
+            if name == "setval" && args.len() >= 2 {
+                let seq_raw = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
+                let val = eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?.as_i64() ?? 1
+                let is_called = if args.len() >= 3 {
+                    eval_expr_corr(db, mut sess, args[2], row, env, outer_env, outer_row, params)?.as_bool() ?? true
+                } else { true }
+                let next_val = if is_called { val + 1 } else { val }
+                if resolve_seq_table_id(db, seq_raw) is .Some(tid) {
+                    let g = gate_enter(db, mut sess)
+                    let r = try db.set_table_serial(tid, next_val)
+                    gate_leave(db, mut sess, g)
+                    r?
+                }
+                return .Int(val)
+            }
+            if name == "nextval" && args.len() >= 1 {
+                let seq_raw = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
+                if resolve_seq_table_id(db, seq_raw) is .Some(tid) && db.get_table_by_id(tid) is .Some(t) {
+                    let g = gate_enter(db, mut sess)
+                    let v = t.next_serial()
+                    Table.release(move t)
+                    let r = try db.set_table_serial(tid, v + 1)
+                    gate_leave(db, mut sess, g)
+                    r?
+                    return .Int(v)
+                }
+                fail pg_err_owned("42P01", "relation \"$seq_raw\" does not exist")
+            }
+            if name == "currval" && args.len() >= 1 {
+                let seq_raw = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
+                if resolve_seq_table_id(db, seq_raw) is .Some(tid) {
+                    if db.get_table_by_id(tid) is .Some(t) {
+                        let cur = t.get_serial() - 1
+                        Table.release(move t)
+                        return .Int(if cur < 1 { 1 } else { cur })
+                    }
+                }
+                return .Int(1)
             }
             if name == "array_subq" && args.len() == 1 {
                 if args[0] is .ScalarSubquery(q) {
@@ -2747,7 +3025,7 @@ priv fn eval_expr_corr(
             let v = eval_expr_corr(db, mut sess, expr.view(), row, env, outer_env, outer_row, params)?
             if v is .Null { return .Null }
             match op {
-                .Neg => match v { .Int(n) => .Int(-n), .Float(f) => .Float(-f), _ => fail pg_err("22P02", "cannot negate non-numeric value") }
+                .Neg => negate_value(v)?
                 .Not => .Bool(!(v.as_bool() ?? false))
             }
         }
@@ -2766,6 +3044,10 @@ priv fn eval_expr_corr(
             if v is .Null || p is .Null { return .Null }
             let matched = sql_like(v.to_owned_str(), p.to_owned_str(), ci)
             .Bool(if negated { !matched } else { matched })
+        }
+        .InSet { expr, items, keys, oid, has_null, negated } => {
+            let v = eval_expr_corr(db, mut sess, expr.view(), row, env, outer_env, outer_row, params)?
+            eval_in_set(v, items, keys, oid, has_null, negated)
         }
         .InList { expr, items, negated } => {
             let v = eval_expr_corr(db, mut sess, expr.view(), row, env, outer_env, outer_row, params)?
@@ -2829,6 +3111,8 @@ priv fn eval_agg_expr(
             let sum_i: i64 = 0
             let sum_f: f64 = 0.0
             let has_float = false
+            let sum_d = Dec {}
+            let has_num = false
             let min_v: Value = .Null
             let max_v: Value = .Null
             let str_acc: str = ""
@@ -2843,8 +3127,8 @@ priv fn eval_agg_expr(
                 let v = if args.len() > 0 { eval_expr_env(args[0], rows[r_i].view_of(), env, params)? } else { Value.Int(1) }
                 if v is .Null { continue }
                 if distinct {
-                    let k = v.to_owned_str()
-                    if !seen.insert(move k) { continue }
+                    let one: [Value] = [v.clone()]
+                    if !seen.insert(row_hash_key(one)) { continue }
                 }
                 if name == "string_agg" {
                     if count > 0 { str_acc.push(sep) }
@@ -2861,25 +3145,23 @@ priv fn eval_agg_expr(
                     if v.as_bool() ?? false { bool_or_v = true }
                     count += 1
                 } else if name == "sum" || name == "avg" {
+                    count += 1
                     match v {
-                        .Int(n) => { count += 1; sum_i += n; sum_f += n.to_f64() }
-                        .Float(f) => { count += 1; has_float = true; sum_f += f }
-                        .Text(s) => {
-                            let parsed_i: Option<i64> = try std.num.parse_i64(s.trim())
-                            if parsed_i is .Some(n) {
-                                count += 1
-                                sum_i += n
-                                sum_f += n.to_f64()
-                            } else {
-                                let parsed_f: Option<f64> = try std.num.parse_f64(s.trim())
-                                if parsed_f is .Some(f) {
-                                    count += 1
-                                    has_float = true
-                                    sum_f += f
-                                }
+                        .Int(n) => {
+                            // Spill to exact decimal before the 64-bit sum could overflow.
+                            if (n > 0 && sum_i > std.i64.MAX - n) || (n < 0 && sum_i < std.i64.MIN - n) {
+                                sum_d = sum_d.add(Dec.from_i64(sum_i))
+                                sum_i = 0
+                                has_num = true
                             }
+                            sum_i += n
                         }
-                        _ => ()
+                        .Float(f) => { has_float = true; sum_f += f }
+                        _ => {
+                            let .Some(d) = v.as_dec() else { fail pg_err_owned("42883", "cannot aggregate \"${v.to_owned_str()}\" with $name") }
+                            has_num = true
+                            sum_d = sum_d.add(d)
+                        }
                     }
                 } else if name == "min" {
                     count += 1
@@ -2899,8 +3181,15 @@ priv fn eval_agg_expr(
             else if name == "string_agg" { .Text(move str_acc) }
             else if name == "bool_and" || name == "every" { .Bool(bool_and_v) }
             else if name == "bool_or" { .Bool(bool_or_v) }
-            else if name == "sum" { if has_float { .Float(sum_f) } else { .Int(sum_i) } }
-            else if name == "avg" { .Float(sum_f / count.to_f64()) }
+            else if name == "sum" {
+                if has_float { .Float(sum_f + sum_i.to_f64() + sum_d.to_f64()) }
+                else if has_num { .Num(sum_d.add(Dec.from_i64(sum_i)).to_text()) }
+                else { .Int(sum_i) }
+            }
+            else if name == "avg" {
+                if has_float { .Float((sum_f + sum_i.to_f64() + sum_d.to_f64()) / count.to_f64()) }
+                else { .Num((sum_d.add(Dec.from_i64(sum_i)).div(Dec.from_i64(count.to_i64())) ?? Dec {}).to_text()) }
+            }
             else if name == "min" { min_v }
             else { max_v }
         }
@@ -2919,7 +3208,7 @@ priv fn eval_agg_expr(
             }
             if name == "abs" && args.len() == 1 {
                 let v = eval_agg_expr(args[0], g_idxs, rows, env, params)?
-                return match v { .Int(n) => .Int(if n < 0 { -n } else { n }), .Float(f) => .Float(if f < 0.0 { -f } else { f }), _ => .Null }
+                return eval_scalar_fn("abs", [.Lit(v)], [], env, params)?
             }
             if name == "greatest" && args.len() > 0 {
                 let best: Value = .Null
@@ -2949,7 +3238,7 @@ priv fn eval_agg_expr(
             let v = eval_agg_expr(expr.view(), g_idxs, rows, env, params)?
             if v is .Null { return .Null }
             match op {
-                .Neg => match v { .Int(n) => .Int(-n), .Float(f) => .Float(-f), _ => fail pg_err("22P02", "cannot negate non-numeric value") }
+                .Neg => negate_value(v)?
                 .Not => .Bool(!(v.as_bool() ?? false))
             }
         }
@@ -2992,14 +3281,20 @@ priv fn row_hash_key(row: [Value]) -> str {
             .Int(v) => {
                 out.push("I:")
                 std.text.push_i64(mut out, v)
-                out.push(":")
-                out.push(row[i].to_owned_str())
             }
-            .Float(v) => {
-                out.push("F")
-                std.text.push_u64(mut out, row[i].to_owned_str().len())
-                out.push(":")
-                out.push(row[i].to_owned_str())
+            .Num(v) => {
+                // 1.0 and 1.00 are the same group.
+                let d = Dec.parse(v) ?? Dec {}
+                while d.scale > 0 && (d.digits.len() == 0 || d.digits[d.digits.len() - 1] == 0) {
+                    if d.digits.len() > 0 { let _ = try d.digits.pop() }
+                    d.scale -= 1
+                }
+                out.push(if d.scale == 0 && d.special == 0 { "I:" } else { "D:" })
+                out.push(d.to_text())
+            }
+            .Float(_) | .Date(_) | .Ts(_) | .TsTz(_) => {
+                out.push("V:")
+                out.push(if row[i] is .Float(f) && f == 0.0 { "0" } else { row[i].to_owned_str() })
             }
             .Text(v) => {
                 out.push("T")
@@ -3017,6 +3312,58 @@ priv fn row_hash_key(row: [Value]) -> str {
         }
     }
     out
+}
+
+priv fn unquote_pg_ident(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.byte(0) == '"' && t.byte(t.len() - 1) == '"' {
+        let out = std.bytes.Bytes.with_capacity(t.len())
+        let raw: [u8] = t[1..t.len() - 1]
+        let i: u64 = 0
+        while i < raw.len() {
+            out.push_byte(raw[i])
+            if raw[i] == '"' && i + 1 < raw.len() && raw[i + 1] == '"' { i += 2 } else { i += 1 }
+        }
+        return out.to_str() ?? t.clone()
+    }
+    t.clone()
+}
+
+priv fn strip_seq_schema(raw: str) -> str {
+    let t = raw.trim()
+    let in_q = false
+    let tb: [u8] = t
+    for i in 0..tb.len() {
+        if tb[i] == '"' { in_q = !in_q }
+        else if tb[i] == '.' && !in_q {
+            return unquote_pg_ident(t[i + 1..])
+        }
+    }
+    unquote_pg_ident(t)
+}
+
+priv fn resolve_seq_table_id(db: Database, seq_raw: str) -> Option<u32> {
+    let seq = to_ascii_lower(strip_seq_schema(seq_raw))
+    let schemas = db.list_table_schemas()
+    let fallback: Option<u32> = .None
+    for s in schemas.view_of() {
+        for c in s.cols {
+            let expected = to_ascii_lower("${s.name}_${c.name}_seq")
+            if expected == seq {
+                if c.is_serial { return .Some(s.id) }
+                fallback = .Some(s.id)
+            }
+        }
+    }
+    if fallback is .Some(tid) { return .Some(tid) }
+    // Fallback for custom sequence names matching `<table>_..._seq`
+    for s in schemas.view_of() {
+        let pref = "${to_ascii_lower(s.name)}_"
+        if seq.starts_with(pref) && seq.ends_with("_seq") {
+            return .Some(s.id)
+        }
+    }
+    .None
 }
 
 priv fn is_virtual_table(name: str) -> bool {
@@ -3132,7 +3479,7 @@ priv fn load_virtual_table(db: Database, sess: SessionState, name: str, alias: s
         for idx in indexes {
             if idx.unique {
                 let cn = "?"
-                for s in schemas { if s.id == idx.table_id && idx.col_idx < s.cols.len() { cn = s.cols[idx.col_idx].name.clone() } }
+                for s in schemas { if s.id == idx.table_id { cn = std.text.join(idx.col_names(s), ", ") } }
                 rows.push([.Text(db.db_name.clone()), .Text("public"), .Text(idx.name.clone()), .Text(db.db_name.clone()), .Text("public"), .Text(idx.table_name.clone()), .Text(cn), .Int(1)])
             }
         }
@@ -3158,13 +3505,13 @@ priv fn load_virtual_table(db: Database, sess: SessionState, name: str, alias: s
                 let byval = c.ty.typlen() > 0
                 let align = if c.ty.typlen() >= 8 { "d" } else if c.ty.typlen() >= 4 { "i" } else { "c" }
                 rows.push([
-                    .Int(s.id.to_i64()), .Text(c.name.clone()), .Int(c.ty.oid().to_i64()), .Int(c.ty.typlen().to_i64()),
-                    .Int((i + 1).to_i64()), .Int(0), .Int(-1), .Bool(byval), .Text(align), .Text(if byval { "p" } else { "x" }),
+                    .Int(s.id.to_i64()), .Text(c.name.clone()), .Int(c.catalog_oid().to_i64()), .Int(c.ty.typlen().to_i64()),
+                    .Int((i + 1).to_i64()), .Int(0), .Int(c.typmod()), .Bool(byval), .Text(align), .Text(if byval { "p" } else { "x" }),
                     .Bool(!c.nullable), .Bool(c.has_default()), .Bool(false), .Text(""), .Text(""),
                     .Bool(false), .Bool(true), .Int(0), .Int(coll),
                     .Text(""), .Int(-1), .Null, .Null,
                     .Text("public"), .Text(s.name.clone()), .Text(c.name.clone()),
-                    .Int((i + 1).to_i64()), .Text(c.ty.name()), .Text(if c.nullable { "YES" } else { "NO" }),
+                    .Int((i + 1).to_i64()), .Text(pg_format_type(c.catalog_oid().to_i64())), .Text(if c.nullable { "YES" } else { "NO" }),
                 ])
             }
         }
@@ -3245,7 +3592,7 @@ priv fn load_virtual_table(db: Database, sess: SessionState, name: str, alias: s
             rows.push([
                 .Int((100000 + idx.id).to_i64()), .Int(idx.table_id.to_i64()), .Int(1), .Int(1), .Bool(idx.unique),
                 .Bool(false), .Bool(false), .Bool(false), .Bool(true),
-                .Bool(false), .Bool(true), .Bool(true), .Bool(true), .Bool(false), .Text("${idx.col_idx + 1}"),
+                .Bool(false), .Bool(true), .Bool(true), .Bool(true), .Bool(false), .Text(index_attnums(idx, " ")),
             ])
         }
         return (env, rows)
@@ -3274,7 +3621,7 @@ priv fn load_virtual_table(db: Database, sess: SessionState, name: str, alias: s
                 rows.push([
                     .Int((400000 + idx.id).to_i64()), .Text(idx.name.clone()), .Int(2200), .Text("u"), .Bool(false),
                     .Bool(false), .Bool(true), .Int(idx.table_id.to_i64()), .Int(0), .Int((100000 + idx.id).to_i64()),
-                    .Int(0), .Bool(true), .Int(0), .Bool(true), .Text("{${idx.col_idx + 1}}"),
+                    .Int(0), .Bool(true), .Int(0), .Bool(true), .Text("{${index_attnums(idx, ",")}}"),
                 ])
             }
         }
@@ -3419,7 +3766,7 @@ priv fn load_virtual_table(db: Database, sess: SessionState, name: str, alias: s
             let uniq = if idx.unique { "UNIQUE " } else { "" }
             let am = if idx.kind is .BTree { "btree" } else { "hash" }
             let cn = "?"
-            for s in schemas { if s.id == idx.table_id && idx.col_idx < s.cols.len() { cn = s.cols[idx.col_idx].name.clone() } }
+            for s in schemas { if s.id == idx.table_id { cn = std.text.join(idx.col_names(s), ", ") } }
             rows.push([.Text("public"), .Text(idx.table_name.clone()), .Text(idx.name.clone()), .Null, .Text("CREATE ${uniq}INDEX ${idx.name} ON public.${idx.table_name} USING ${am} (${cn})")])
         }
         return (env, rows)

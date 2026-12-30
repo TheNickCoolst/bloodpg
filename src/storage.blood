@@ -62,6 +62,7 @@ pub enum ColKind {
 
 pub struct ColumnBlock {
     pub kind: ColKind
+    pub ty: TypeId
     pub i32s: Vec<i32>
     pub i64s: Vec<i64>
     pub f64s: Vec<f64>
@@ -84,7 +85,7 @@ pub struct ColumnBlock {
 pub fn ColumnBlock.new(ty: TypeId, cap: u64) -> ColumnBlock {
     let kind: ColKind = match ty {
         .Int2 | .Int4 | .Date => .I32
-        .Int8 | .Timestamp => .I64
+        .Int8 | .Timestamp | .Timestamptz => .I64
         .Float4 | .Float8 => .F64
         .Bool => .Bool
         .Text | .Numeric => .Text
@@ -92,6 +93,7 @@ pub fn ColumnBlock.new(ty: TypeId, cap: u64) -> ColumnBlock {
     }
     ColumnBlock {
         kind,
+        ty,
         i32s: if kind is .I32 { Vec.with_capacity(cap) } else { [] },
         i64s: if kind is .I64 { Vec.with_capacity(cap) } else { [] },
         f64s: if kind is .F64 { Vec.with_capacity(cap) } else { [] },
@@ -255,6 +257,14 @@ priv fn ColumnBlock.update_stats_f64(mut cb: ColumnBlock, v: f64) {
     }
 }
 
+/// Integer payload of integer-backed column types.
+priv fn int_payload(v: Value) -> i64 {
+    match v {
+        .Int(i) | .Date(i) | .Ts(i) | .TsTz(i) => i
+        _ => 0
+    }
+}
+
 pub fn ColumnBlock.push_value(mut cb: ColumnBlock, v: Value) {
     let slot = cb.len()
     let is_null = v is .Null
@@ -264,12 +274,12 @@ pub fn ColumnBlock.push_value(mut cb: ColumnBlock, v: Value) {
     }
     match cb.kind {
         .I32 => {
-            let n: i32 = match v { .Int(i) => i.to_i32(), _ => 0 }
+            let n: i32 = int_payload(v).to_i32()
             cb.i32s.push(n)
             if !is_null { cb.update_stats_i64(n.to_i64()) }
         }
         .I64 => {
-            let n: i64 = match v { .Int(i) => i, _ => 0 }
+            let n: i64 = int_payload(v)
             cb.i64s.push(n)
             if !is_null { cb.update_stats_i64(n) }
         }
@@ -284,8 +294,9 @@ pub fn ColumnBlock.push_value(mut cb: ColumnBlock, v: Value) {
         }
         .Text => {
             match v {
-                .Text(t) => cb.push_text_bytes(t)
-                _ => cb.push_text_bytes(b"")
+                .Text(t) | .Num(t) => cb.push_text_bytes(t)
+                .Null => cb.push_text_bytes(b"")
+                _ => cb.push_text_bytes(v.to_owned_str())
             }
         }
         .Bytes => {
@@ -397,12 +408,12 @@ pub fn ColumnBlock.set_value(mut cb: ColumnBlock, slot: u64, v: Value) {
     if !is_null && was_null && cb.null_count > 0 { cb.null_count -= 1 }
     match cb.kind {
         .I32 => {
-            let n: i32 = match v { .Int(i) => i.to_i32(), _ => 0 }
+            let n: i32 = int_payload(v).to_i32()
             cb.i32s[slot] = n
             if !is_null { cb.update_stats_i64(n.to_i64()) }
         }
         .I64 => {
-            let n: i64 = match v { .Int(i) => i, _ => 0 }
+            let n: i64 = int_payload(v)
             cb.i64s[slot] = n
             if !is_null { cb.update_stats_i64(n) }
         }
@@ -416,8 +427,9 @@ pub fn ColumnBlock.set_value(mut cb: ColumnBlock, slot: u64, v: Value) {
         }
         .Text => {
             match v {
-                .Text(t) => cb.set_text_bytes(slot, t)
-                _ => cb.set_text_bytes(slot, b"")
+                .Text(t) | .Num(t) => cb.set_text_bytes(slot, t)
+                .Null => cb.set_text_bytes(slot, b"")
+                _ => cb.set_text_bytes(slot, v.to_owned_str())
             }
         }
         .Bytes => {
@@ -431,11 +443,18 @@ pub fn ColumnBlock.set_value(mut cb: ColumnBlock, slot: u64, v: Value) {
 pub fn ColumnBlock.get_value(cb: ColumnBlock, slot: u64) -> Value {
     if cb.is_null(slot) { return .Null }
     match cb.kind {
-        .I32 => .Int(cb.i32s[slot].to_i64())
-        .I64 => .Int(cb.i64s[slot])
+        .I32 => if cb.ty is .Date { .Date(cb.i32s[slot].to_i64()) } else { .Int(cb.i32s[slot].to_i64()) }
+        .I64 => match cb.ty {
+            .Timestamp => .Ts(cb.i64s[slot])
+            .Timestamptz => .TsTz(cb.i64s[slot])
+            _ => .Int(cb.i64s[slot])
+        }
         .F64 => .Float(cb.f64s[slot])
         .Bool => .Bool(cb.bools[slot] != 0)
-        .Text => .Text(std.text.from_utf8_slice(cb.text_slice(slot)) ?? "")
+        .Text => {
+            let t = std.text.from_utf8_slice(cb.text_slice(slot)) ?? ""
+            if cb.ty is .Numeric { .Num(t) } else { .Text(t) }
+        }
         .Bytes => .Bytes(cb.blobs[slot].clone())
     }
 }
@@ -1481,7 +1500,7 @@ pub fn TableShard.insert_row(
     // Update PK index
     if schema.pk_col is .Some(pk_c) {
         match schema.cols[pk_c].ty {
-            .Int2 | .Int4 | .Int8 | .Date | .Timestamp => {
+            .Int2 | .Int4 | .Int8 => {
                 if vals[pk_c] is .Int(k) {
                     let _ = s.pk_int.insert(k, local_row)
                 }
@@ -1628,17 +1647,78 @@ pub fn TableShard.delete_row(
     if s.live_rows > 0 { s.live_rows -= 1 }
 }
 
+priv fn TableShard.add_pk_entry(mut s: TableShard, schema: TableSchema, bi: u64, si: u64) {
+    if schema.pk_col is .Some(pk_c) {
+        let lr = pack_local_row(bi, si)
+        match s.blocks[bi].cols[pk_c].get_value(si) {
+            .Int(k) => { let _ = s.pk_int.insert(k, lr) }
+            .Text(t) => s.pk_text.insert(t, lr)
+            _ => ()
+        }
+    }
+}
+
+/// Drop the key entry of a row, unless a newer row already took the key over.
 priv fn TableShard.remove_pk_entry(mut s: TableShard, schema: TableSchema, bi: u64, si: u64) {
     if schema.pk_col is .Some(pk_c) {
-        let v = s.blocks[bi].cols[pk_c].get_value(si)
-        match schema.cols[pk_c].ty {
-            .Int2 | .Int4 | .Int8 | .Date | .Timestamp => {
-                if v is .Int(k) { let _ = s.pk_int.remove(k) }
-            }
-            .Text => {
-                if v is .Text(t) { let _ = s.pk_text.remove(t) }
-            }
+        let lr = pack_local_row(bi, si)
+        match s.blocks[bi].cols[pk_c].get_value(si) {
+            .Int(k) => { if s.pk_int.get(k) is .Some(cur) && cur == lr { let _ = s.pk_int.remove(k) } }
+            .Text(t) => { if s.pk_text.lookup(t) is .Some(cur) && cur == lr { let _ = s.pk_text.remove(t) } }
             _ => ()
+        }
+    }
+}
+
+/// Place a committed row at an exact position (recovery only). Skipped positions become
+/// deleted filler slots; `rebuild_free_slots` returns them to the free list afterwards.
+pub fn TableShard.place_row(mut s: TableShard, schema: TableSchema, vals: [Value], local_row: u64, commit_ts: u64) {
+    let bi = row_block(local_row)
+    let si = row_slot(local_row)
+    while s.blocks.len() <= bi {
+        // Every block before the last one is full, so pad the current tail first.
+        if s.blocks.len() > 0 { s.pad_block(s.blocks.len() - 1, BLOCK_SIZE) }
+        s.blocks.push(RowBlock.new(schema))
+    }
+    if si < s.blocks[bi].row_count {
+        if (s.blocks[bi].flags[si] & ROW_DELETED) == 0 {
+            s.remove_pk_entry(schema, bi, si)
+            if s.live_rows > 0 { s.live_rows -= 1 }
+        } else if s.blocks[bi].deleted_count > 0 { s.blocks[bi].deleted_count -= 1 }
+        for c in 0..s.blocks[bi].cols.len() {
+            s.blocks[bi].cols[c].set_value(si, if c < vals.len() { vals[c] } else { .Null })
+        }
+        s.blocks[bi].set_xmin(si, commit_ts)
+        s.blocks[bi].flags[si] = ROW_COMMITTED
+        s.blocks[bi].set_owner(si, 0)
+        s.blocks[bi].set_undo(si, NO_UNDO)
+    } else {
+        s.pad_block(bi, si)
+        for c in 0..s.blocks[bi].cols.len() {
+            if c < vals.len() { s.blocks[bi].cols[c].push_value(vals[c]) }
+            else { s.blocks[bi].cols[c].push_null_direct() }
+        }
+        s.blocks[bi].push_meta(commit_ts, ROW_COMMITTED, 0, NO_UNDO)
+    }
+    s.live_rows += 1
+    s.add_pk_entry(schema, bi, si)
+}
+
+priv fn TableShard.pad_block(mut s: TableShard, bi: u64, upto: u64) {
+    while s.blocks[bi].row_count < upto {
+        for c in 0..s.blocks[bi].cols.len() { s.blocks[bi].cols[c].push_null_direct() }
+        s.blocks[bi].push_meta(0, ROW_COMMITTED | ROW_DELETED, 0, NO_UNDO)
+        s.blocks[bi].deleted_count += 1
+    }
+}
+
+/// Recompute the free list from the deleted flags once recovery placed every row.
+pub fn TableShard.rebuild_free_slots(mut s: TableShard) {
+    s.free_slots.clear()
+    for bi in 0..s.blocks.len() {
+        if s.blocks[bi].deleted_count == 0 { continue }
+        for si in 0..s.blocks[bi].row_count {
+            if (s.blocks[bi].flags[si] & ROW_DELETED) != 0 { s.free_slots.push(pack_local_row(bi, si)) }
         }
     }
 }
@@ -1712,28 +1792,45 @@ pub fn TableShard.commit_row(mut s: TableShard, schema: TableSchema, local_row: 
     }
 }
 
-/// Roll back a single locked row touched by `tx_id` back to `prev_undo` boundary.
-pub fn TableShard.rollback_row(mut s: TableShard, schema: TableSchema, local_row: u64, tx_id: u64) {
+/// Roll back a row inserted by bulk COPY (no undo entry of its own) including later changes to it.
+pub fn TableShard.rollback_bulk_row(mut s: TableShard, schema: TableSchema, local_row: u64, tx_id: u64) {
+    s.rollback_row(schema, local_row, tx_id, NO_UNDO)
     let bi = row_block(local_row)
     let si = row_slot(local_row)
-    let u = s.blocks[bi].get_undo(si)
-    let was_dirty = (s.blocks[bi].flags[si] & ROW_LOCKED) != 0
-    if u == NO_UNDO && was_dirty && s.blocks[bi].get_owner(si) == tx_id {
+    if (s.blocks[bi].flags[si] & ROW_LOCKED) != 0 && s.blocks[bi].get_owner(si) == tx_id {
         s.remove_pk_entry(schema, bi, si)
-        s.blocks[bi].flags[si] = ROW_DELETED
+        s.blocks[bi].flags[si] = ROW_COMMITTED | ROW_DELETED
         s.blocks[bi].set_owner(si, 0)
         s.blocks[bi].set_xmin(si, 0)
         s.blocks[bi].deleted_count += 1
         s.free_slots.push(local_row)
         if s.live_rows > 0 { s.live_rows -= 1 }
+        s.settle_dirty(bi)
     }
-    while u != NO_UNDO {
+}
+
+/// One row of the block left the uncommitted state.
+priv fn TableShard.settle_dirty(mut s: TableShard, bi: u64) {
+    if s.blocks[bi].dirty_count > 0 { s.blocks[bi].dirty_count -= 1 }
+    if s.blocks[bi].dirty_count == 0 {
+        s.blocks[bi].owner_tx_val = 0
+        if s.blocks[bi].owner_tx.len() > 0 { s.blocks[bi].owner_tx = [] }
+    }
+}
+
+/// Undo changes of `tx_id` to one row, newest first, until the undo chain is back at `stop_at`.
+pub fn TableShard.rollback_row(mut s: TableShard, schema: TableSchema, local_row: u64, tx_id: u64, stop_at: u64) {
+    let bi = row_block(local_row)
+    let si = row_slot(local_row)
+    let u = s.blocks[bi].get_undo(si)
+    let was_dirty = (s.blocks[bi].flags[si] & ROW_LOCKED) != 0
+    while u != NO_UNDO && u != stop_at {
         let e = s.undo_log[u]
         if e.tx_id != tx_id { break }
         match e.kind {
             .Insert => {
                 s.remove_pk_entry(schema, bi, si)
-                s.blocks[bi].flags[si] = ROW_DELETED
+                s.blocks[bi].flags[si] = ROW_COMMITTED | ROW_DELETED
                 s.blocks[bi].set_owner(si, 0)
                 s.blocks[bi].set_xmin(si, 0)
                 s.blocks[bi].set_undo(si, NO_UNDO)
@@ -1756,25 +1853,57 @@ pub fn TableShard.rollback_row(mut s: TableShard, schema: TableSchema, local_row
                 s.blocks[bi].set_owner(si, if (e.prev_flags & ROW_LOCKED) != 0 { tx_id } else { 0 })
                 s.blocks[bi].set_undo(si, e.prev_undo)
                 if s.blocks[bi].deleted_count > 0 { s.blocks[bi].deleted_count -= 1 }
+                // A later insert of the same key in this transaction replaced the key entry.
+                s.add_pk_entry(schema, bi, si)
                 s.live_rows += 1
                 u = e.prev_undo
             }
         }
     }
-    if was_dirty && (s.blocks[bi].flags[si] & ROW_LOCKED) == 0 && s.blocks[bi].dirty_count > 0 {
-        s.blocks[bi].dirty_count -= 1
-    }
-    if s.blocks[bi].dirty_count == 0 {
-        s.blocks[bi].owner_tx_val = 0
-        if s.blocks[bi].owner_tx.len() > 0 { s.blocks[bi].owner_tx = [] }
-    }
+    if was_dirty && (s.blocks[bi].flags[si] & ROW_LOCKED) == 0 { s.settle_dirty(bi) }
 }
 
-/// Secondary index container (flat fields for direct mutation without enum replacement).
+/// Secondary index: key -> candidate row ids. Entries may be stale (old versions, reused slots),
+/// so every reader re-checks the row itself. Single integer-like columns use the value as key
+/// (range scans); everything else uses a hash of the encoded key (equality only).
 pub struct SecondaryIndex {
     pub schema: IndexSchema
     pub btree: BPlusTree
-    pub hash: IntHashIndex
+    /// Entry count at which stale entries are worth a rebuild.
+    pub limit: u64 = 4096
+}
+
+pub fn SecondaryIndex.new(move schema: IndexSchema) -> SecondaryIndex {
+    SecondaryIndex { schema, btree: BPlusTree.new() }
+}
+
+/// Index key of a row, or None when a key column is NULL (such rows are never duplicates).
+pub fn SecondaryIndex.key_of(ix: SecondaryIndex, row: [Value]) -> Option<i64> {
+    if ix.schema.cols.len() == 1 {
+        return match row[ix.schema.cols[0]] {
+            .Null => .None
+            .Int(n) | .Date(n) | .Ts(n) | .TsTz(n) => .Some(n)
+            _ => .Some(hash_value(row[ix.schema.cols[0]]).to_i64())
+        }
+    }
+    let h: u64 = 0x9e3779b97f4a7c15
+    for c in ix.schema.cols {
+        if row[c] is .Null { return .None }
+        h = hash_u64(h ^ hash_value(row[c]))
+    }
+    .Some(h.to_i64())
+}
+
+pub fn SecondaryIndex.same_key(ix: SecondaryIndex, a: [Value], b: [Value]) -> bool {
+    for c in ix.schema.cols {
+        if a[c] is .Null || b[c] is .Null || !a[c].eq_val(b[c]) { return false }
+    }
+    true
+}
+
+/// All secondary indexes of one table behind a single lock (taken before any shard lock).
+pub struct IndexSet {
+    pub list: Vec<SecondaryIndex>
 }
 
 /// Table metadata and serial sequence.
@@ -1789,7 +1918,8 @@ pub struct TableMeta {
 pub linear struct Table {
     pub meta: Shared<Mutex<TableMeta>>
     pub shards: Vec<Shared<Mutex<TableShard>>>
-    pub indexes: Vec<Shared<Mutex<SecondaryIndex>>>
+    pub indexes: Shared<Mutex<IndexSet>>
+    pub index_count: Shared<Atomic<u64>>
     pub row_count: Shared<Atomic<u64>>
     pub id: u32
     pub is_temp: bool
@@ -1805,7 +1935,8 @@ pub fn Table.new(schema: TableSchema) -> Table {
     Table {
         meta: Shared.new_mutex(TableMeta { schema: schema.clone(), next_serial: 1, row_count_hint: 0 }),
         shards,
-        indexes: Vec.new_linear(),
+        indexes: Shared.new_mutex(IndexSet { list: [] }),
+        index_count: Shared.new_atomic(0),
         row_count: Shared.new_atomic(0),
         id: tid,
         is_temp,
@@ -1818,15 +1949,11 @@ pub fn Table.share(t: Table) -> Table {
     for i in 0..sv.len() {
         new_shards.push_linear(sv[i].share())
     }
-    let new_idx: Vec<Shared<Mutex<SecondaryIndex>>> = Vec.new_linear()
-    let iv = t.indexes.view_linear()
-    for i in 0..iv.len() {
-        new_idx.push_linear(iv[i].share())
-    }
     Table {
         meta: t.meta.share(),
         shards: new_shards,
-        indexes: new_idx,
+        indexes: t.indexes.share(),
+        index_count: t.index_count.share(),
         row_count: t.row_count.share(),
         id: t.id,
         is_temp: t.is_temp,
@@ -1834,14 +1961,13 @@ pub fn Table.share(t: Table) -> Table {
 }
 
 pub fn Table.release(move t: Table) {
-    let Table { meta, shards, indexes, row_count, id: _, is_temp: _ } = t
+    let Table { meta, shards, indexes, index_count, row_count, id: _, is_temp: _ } = t
     Shared.release_mutex(move meta)
     Vec.drain_with(move shards) { move sh =>
         Shared.release_mutex(move sh)
     }
-    Vec.drain_with(move indexes) { move idx =>
-        Shared.release_mutex(move idx)
-    }
+    Shared.release_mutex(move indexes)
+    Shared.release_atomic(move index_count)
     Shared.release_atomic(move row_count)
 }
 
@@ -1865,6 +1991,21 @@ pub fn Table.next_serial(t: Table) -> i64 {
 pub fn Table.bump_serial_if_below(t: Table, val: i64) {
     Shared.with_mutex(t.meta) { mut m =>
         if val >= m.next_serial { m.next_serial = val + 1 }
+    }
+}
+
+pub fn Table.get_serial(t: Table) -> i64 {
+    let v: i64 = 1
+    Shared.with_mutex(t.meta) { mut m =>
+        v = m.next_serial
+    }
+    v
+}
+
+pub fn Table.set_serial(t: Table, val: i64) {
+    let nv = if val < 1 { 1 } else { val }
+    Shared.with_mutex(t.meta) { mut m =>
+        m.next_serial = nv
     }
 }
 
@@ -1894,16 +2035,83 @@ pub fn Table.clear_all(t: Table) {
             sh.live_rows = 0
         }
     }
-    let iv = t.indexes.view_linear()
-    for i in 0..iv.len() {
-        Shared.with_mutex(iv[i]) { mut idx =>
-            match idx.schema.kind {
-                .BTree => idx.btree.clear()
-                .Hash => idx.hash.clear()
+    Shared.with_mutex(t.indexes) { mut set =>
+        for i in 0..set.list.len() { set.list[i].btree.clear() }
+    }
+    s_atomic_store_u64(t.row_count, 0, .Release)
+}
+
+@inline
+pub fn Table.has_indexes(t: Table) -> bool {
+    s_atomic_load_u64(t.index_count, .Acquire) > 0
+}
+
+/// Fill an index from every row version that is not finally deleted.
+pub fn Table.fill_index(t: Table, mut ix: SecondaryIndex) {
+    ix.btree.clear()
+    let row: Vec<Value> = []
+    let sv = t.shards.view_linear()
+    for si in 0..sv.len() {
+        Shared.with_mutex(sv[si]) { mut sh =>
+            for bi in 0..sh.blocks.len() {
+                for r in 0..sh.blocks[bi].row_count {
+                    let f = sh.blocks[bi].flags[r]
+                    if (f & ROW_DELETED) != 0 && (f & ROW_LOCKED) == 0 { continue }
+                    sh.read_row_current(bi, r, sh.blocks[bi].cols.len(), mut row)
+                    if ix.key_of(row.view_of()) is .Some(k) {
+                        ix.btree.insert(k, pack_global_row(si, pack_local_row(bi, r)))
+                    }
+                }
             }
         }
     }
-    s_atomic_store_u64(t.row_count, 0, .Release)
+}
+
+/// Add an index entry; once stale entries dominate, rebuild from the live rows.
+pub fn Table.index_add(t: Table, mut ix: SecondaryIndex, key: i64, gid: u64, may_rebuild: bool) {
+    ix.btree.insert(key, gid)
+    if ix.btree.len > ix.limit && may_rebuild {
+        t.fill_index(mut ix)
+        ix.limit = if ix.btree.len * 2 > 4096 { ix.btree.len * 2 } else { 4096 }
+    }
+}
+
+/// Rows with uncommitted changes: 0 none, 1 only from `my_tx`, 2 from other transactions.
+pub fn Table.dirty_state(t: Table, my_tx: u64) -> u8 {
+    let st: u8 = 0
+    let sv = t.shards.view_linear()
+    for si in 0..sv.len() {
+        Shared.with_mutex(sv[si]) { mut sh =>
+            for bi in 0..sh.blocks.len() {
+                if sh.blocks[bi].dirty_count == 0 { continue }
+                for r in 0..sh.blocks[bi].row_count {
+                    if (sh.blocks[bi].flags[r] & ROW_LOCKED) == 0 { continue }
+                    if my_tx != 0 && sh.blocks[bi].get_owner(r) == my_tx { if st == 0 { st = 1 } } else { st = 2 }
+                }
+            }
+        }
+    }
+    st
+}
+
+pub fn Table.is_empty(t: Table) -> bool {
+    let live: u64 = 0
+    let sv = t.shards.view_linear()
+    for si in 0..sv.len() { Shared.with_mutex(sv[si]) { mut sh => live += sh.live_rows } }
+    live == 0
+}
+
+/// Rebuild every index from the table contents (after recovery or a bulk rewrite).
+pub fn Table.rebuild_indexes(t: Table) {
+    if !t.has_indexes() { return }
+    Shared.with_mutex(t.indexes) { mut set =>
+        for i in 0..set.list.len() { t.fill_index(mut set.list[i]) }
+    }
+}
+
+pub fn Table.add_index(t: Table, move ix: SecondaryIndex) {
+    Shared.with_mutex(t.indexes) { mut set => set.list.push(move ix) }
+    let _ = s_atomic_add_u64(t.index_count, 1, .AcqRel)
 }
 
 /// Global transaction coordinator (lock-free atomic timestamps!).
@@ -1915,6 +2123,12 @@ pub linear struct TxManager {
     pub next_index_id: Shared<Atomic<u32>>
     pub active_rr_txs: Shared<Atomic<u64>>
     pub oldest_rr_ts: Shared<Atomic<u64>>
+    /// Writers inside [memory change .. WAL append] sections; a checkpoint waits until it is zero.
+    pub writers: Shared<Atomic<u64>>
+    pub ckpt_closed: Shared<Atomic<u64>>
+    /// Transactions whose rows are already in the WAL although they have not committed yet (bulk COPY).
+    pub streaming: Shared<Atomic<u64>>
+    pub ckpt_lock: Shared<Mutex<u8>>
 }
 
 pub fn TxManager.new() -> TxManager {
@@ -1926,6 +2140,10 @@ pub fn TxManager.new() -> TxManager {
         next_index_id: Shared.new_atomic(1),
         active_rr_txs: Shared.new_atomic(0),
         oldest_rr_ts: Shared.new_atomic(std.u64.MAX),
+        writers: Shared.new_atomic(0),
+        ckpt_closed: Shared.new_atomic(0),
+        streaming: Shared.new_atomic(0),
+        ckpt_lock: Shared.new_mutex(0u8),
     }
 }
 
@@ -1938,11 +2156,15 @@ pub fn TxManager.share(tm: TxManager) -> TxManager {
         next_index_id: tm.next_index_id.share(),
         active_rr_txs: tm.active_rr_txs.share(),
         oldest_rr_ts: tm.oldest_rr_ts.share(),
+        writers: tm.writers.share(),
+        ckpt_closed: tm.ckpt_closed.share(),
+        streaming: tm.streaming.share(),
+        ckpt_lock: tm.ckpt_lock.share(),
     }
 }
 
 pub fn TxManager.release(move tm: TxManager) {
-    let TxManager { next_tx_id, commit_ts, schema_version, next_table_id, next_index_id, active_rr_txs, oldest_rr_ts } = tm
+    let TxManager { next_tx_id, commit_ts, schema_version, next_table_id, next_index_id, active_rr_txs, oldest_rr_ts, writers, ckpt_closed, streaming, ckpt_lock } = tm
     Shared.release_atomic(move next_tx_id)
     Shared.release_atomic(move commit_ts)
     Shared.release_atomic(move schema_version)
@@ -1950,6 +2172,36 @@ pub fn TxManager.release(move tm: TxManager) {
     Shared.release_atomic(move next_index_id)
     Shared.release_atomic(move active_rr_txs)
     Shared.release_atomic(move oldest_rr_ts)
+    Shared.release_atomic(move writers)
+    Shared.release_atomic(move ckpt_closed)
+    Shared.release_atomic(move streaming)
+    Shared.release_mutex(move ckpt_lock)
+}
+
+/// Enter a section that must not be split by a checkpoint. Never nest it.
+@inline
+pub fn TxManager.enter_write(tm: TxManager) {
+    loop {
+        let _ = s_atomic_add_u64(tm.writers, 1, .SeqCst)
+        if s_atomic_load_u64(tm.ckpt_closed, .SeqCst) == 0 { return }
+        tm.leave_write()
+        // The checkpoint holds this lock until it is finished.
+        Shared.with_mutex(tm.ckpt_lock) { mut l => l = 0 }
+    }
+}
+
+@inline
+pub fn TxManager.leave_write(tm: TxManager) {
+    let _ = s_atomic_add_u64(tm.writers, 0u64.wrapping_sub(1), .SeqCst)
+}
+
+/// Block until no writer is inside its critical section. Caller has set `ckpt_closed`.
+pub fn TxManager.wait_writers(tm: TxManager) {
+    while s_atomic_load_u64(tm.writers, .SeqCst) != 0 {
+        let f = std.sync.WaitFlag.new()
+        let _ = f.wait_timeout(50_000)
+        std.sync.WaitFlag.close(move f)
+    }
 }
 
 @inline
@@ -1995,7 +2247,8 @@ pub struct TxTouchedRow {
     pub table_id: u32
     pub shard_idx: u64
     pub local_row: u64
-    pub savepoint_depth: u32 = 0
+    /// Undo chain head of the row before this change; undoing the entry stops there.
+    pub undo_mark: u64 = 0
 }
 
 /// Contiguous block range inserted by bulk COPY inside an explicit transaction.
@@ -2006,7 +2259,6 @@ pub struct TxTouchedRange {
     pub block_idx: u64
     pub start_slot: u64
     pub count: u64
-    pub savepoint_depth: u32 = 0
 }
 
 /// Per-connection transaction state.
@@ -2020,6 +2272,10 @@ pub struct TxState {
     pub touched_ranges: Vec<TxTouchedRange> = []
     pub wal_buf: std.bytes.Bytes
     pub has_streamed_wal: bool = false
+    /// Opened by the server around one autocommit statement; ends with that statement.
+    pub implicit: bool = false
+    /// Transaction start (Unix microseconds): the value of now().
+    pub start_us: i64 = 0
     pub savepoints: Vec<(str, u64, u64, u64)> = []
 }
 
@@ -2038,5 +2294,7 @@ pub fn TxState.reset(mut tx: TxState) {
     tx.touched_ranges.clear()
     tx.wal_buf.clear()
     tx.has_streamed_wal = false
+    tx.implicit = false
+    tx.start_us = 0
     tx.savepoints.clear()
 }

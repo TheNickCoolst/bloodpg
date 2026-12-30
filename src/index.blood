@@ -327,12 +327,13 @@ priv fn upper_bound_i64(keys: [i64], target: i64) -> u64 {
     lo
 }
 
-priv fn BPlusTree.find_leaf(bt: BPlusTree, key: i64) -> u64 {
+/// Leftmost leaf that can hold `key`: duplicates may sit left of a separator equal to the key.
+priv fn BPlusTree.find_leaf_first(bt: BPlusTree, key: i64) -> u64 {
     let node = bt.root
     let is_leaf = bt.root_is_leaf
     while !is_leaf {
         let in_node = bt.internals[node]
-        let pos = upper_bound_i64(in_node.keys.view_of(), key)
+        let pos = lower_bound_i64(in_node.keys.view_of(), key)
         node = in_node.children[pos]
         is_leaf = in_node.is_leaf_parent
     }
@@ -421,29 +422,6 @@ pub fn BPlusTree.insert(mut bt: BPlusTree, key: i64, row_id: u64) {
     bt.root_is_leaf = false
 }
 
-/// Remove a specific (key, row_id) pair from the B+Tree (leaf compaction).
-pub fn BPlusTree.remove(mut bt: BPlusTree, key: i64, row_id: u64) -> bool {
-    let leaf_idx = bt.find_leaf(key)
-    let pos = lower_bound_i64(bt.leaves[leaf_idx].keys.view_of(), key)
-    while leaf_idx != std.u64.MAX {
-        let keys = bt.leaves[leaf_idx].keys.view_of()
-        let vals = bt.leaves[leaf_idx].vals.view_of()
-        while pos < keys.len() && keys[pos] == key {
-            if vals[pos] == row_id {
-                let _ = try bt.leaves[leaf_idx].keys.remove(pos)
-                let _ = try bt.leaves[leaf_idx].vals.remove(pos)
-                bt.len -= 1
-                return true
-            }
-            pos += 1
-        }
-        if pos < keys.len() { return false }
-        leaf_idx = bt.leaves[leaf_idx].next
-        pos = 0
-    }
-    false
-}
-
 /// Scan a key range with explicit inclusive/exclusive endpoints.
 pub fn BPlusTree.range_scan_ex(
     bt: BPlusTree,
@@ -455,7 +433,7 @@ pub fn BPlusTree.range_scan_ex(
     hi_incl: bool,
     mut out: Vec<u64>,
 ) {
-    let leaf_idx = if has_lo { bt.find_leaf(lo) } else { bt.first_leaf }
+    let leaf_idx = if has_lo { bt.find_leaf_first(lo) } else { bt.first_leaf }
     let pos: u64 = if has_lo {
         if lo_incl { lower_bound_i64(bt.leaves[leaf_idx].keys.view_of(), lo) }
         else { upper_bound_i64(bt.leaves[leaf_idx].keys.view_of(), lo) }
@@ -474,32 +452,26 @@ pub fn BPlusTree.range_scan_ex(
     }
 }
 
-/// Apply a callback to every row id in an explicit key range.
-pub fn BPlusTree.range_scan_apply(
-    bt: BPlusTree,
-    lo: i64,
-    has_lo: bool,
-    lo_incl: bool,
-    hi: i64,
-    has_hi: bool,
-    hi_incl: bool,
-    f: (i64, u64) -> (),
-) {
-    let leaf_idx = if has_lo { bt.find_leaf(lo) } else { bt.first_leaf }
-    let pos: u64 = if has_lo {
-        if lo_incl { lower_bound_i64(bt.leaves[leaf_idx].keys.view_of(), lo) }
-        else { upper_bound_i64(bt.leaves[leaf_idx].keys.view_of(), lo) }
-    } else { 0 }
-    while leaf_idx != std.u64.MAX {
-        let keys = bt.leaves[leaf_idx].keys.view_of()
-        let vals = bt.leaves[leaf_idx].vals.view_of()
-        while pos < keys.len() {
-            let k = keys[pos]
-            if has_hi && (k > hi || (!hi_incl && k == hi)) { return }
-            f(k, vals[pos])
-            pos += 1
+test "btree: duplicate-heavy inserts and range scans match a reference list" {
+    let bt = BPlusTree.new()
+    let model: Vec<(i64, u64)> = []
+    let seed: u64 = 7
+    for step in 0..6000 {
+        seed = hash_u64(seed + step)
+        let key = (seed % 40).to_i64() - 20
+        bt.insert(key, step)
+        model.push((key, step))
+    }
+    for step in 0..42 {
+        let lo = step.to_i64() - 21
+        for width in [0i64, 1, 7] {
+            let out: Vec<u64> = []
+            bt.range_scan_ex(lo, true, true, lo + width, true, true, mut out)
+            let want: Vec<u64> = []
+            for (k, v) in model { if k >= lo && k <= lo + width { want.push(v) } }
+            out.sort()
+            want.sort()
+            assert(out == want)
         }
-        leaf_idx = bt.leaves[leaf_idx].next
-        pos = 0
     }
 }

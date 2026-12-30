@@ -7,6 +7,7 @@ pub enum TokKind {
     IntLit
     FloatLit
     StrLit
+    EscStrLit
     Param
     LParen
     RParen
@@ -88,7 +89,7 @@ pub fn lex_sql(src: [u8]) -> Vec<Token> fails { PgError } {
                 i += 1
             }
             if i >= n { fail pg_err("42601", "unterminated string literal") }
-            tokens.push(Token { kind: .StrLit, start, end: i })
+            tokens.push(Token { kind: .EscStrLit, start, end: i })
             i += 1
             continue
         }
@@ -315,6 +316,66 @@ pub fn unescape_sql_str(raw: [u8]) -> str fails { PgError } {
     }
 }
 
+/// Body of an E'..' literal: C-style escapes plus doubled quotes.
+pub fn unescape_sql_estr(raw: [u8]) -> str fails { PgError } {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if c == '\'' { out.push_byte('\''); i += 2; continue }
+        if c != '\\' || i + 1 >= raw.len() { out.push_byte(c); i += 1; continue }
+        let e = raw[i + 1]
+        i += 2
+        match e {
+            'b' => out.push_byte(8)
+            'f' => out.push_byte(12)
+            'n' => out.push_byte('\n')
+            'r' => out.push_byte('\r')
+            't' => out.push_byte('\t')
+            'x' => {
+                let v: u32 = 0
+                let k: u64 = 0
+                while k < 2 && i < raw.len() && hex_digit_opt(raw[i]) is .Some(h) { v = v * 16 + h.to_u32(); i += 1; k += 1 }
+                if k == 0 { out.push_byte('x') } else { out.push_byte(v.to_u8()) }
+            }
+            'u' | 'U' => {
+                let want: u64 = if e == 'u' { 4 } else { 8 }
+                let v: u32 = 0
+                for _ in 0..want {
+                    if i < raw.len() && hex_digit_opt(raw[i]) is .Some(h) { v = v * 16 + h.to_u32(); i += 1 }
+                    else { fail pg_err("22025", "invalid Unicode escape") }
+                }
+                push_utf8(v, mut out)?
+            }
+            _ => {
+                if e >= '0' && e <= '7' {
+                    let v: u32 = (e - '0').to_u32()
+                    let k: u64 = 1
+                    while k < 3 && i < raw.len() && raw[i] >= '0' && raw[i] <= '7' { v = v * 8 + (raw[i] - '0').to_u32(); i += 1; k += 1 }
+                    out.push_byte((v & 0xff).to_u8())
+                } else { out.push_byte(e) }
+            }
+        }
+    }
+    out.to_str() catch { _ => fail pg_err("22021", "invalid byte sequence for encoding UTF8") }
+}
+
+priv fn push_utf8(cp: u32, mut out: std.bytes.Bytes) fails { PgError } {
+    if cp == 0 || cp > 0x10ffff || (cp >= 0xd800 && cp < 0xe000) { fail pg_err("22025", "invalid Unicode escape value") }
+    if cp < 0x80 { out.push_byte(cp.to_u8()) }
+    else if cp < 0x800 { out.push_byte((0xc0 | (cp >> 6)).to_u8()); out.push_byte((0x80 | (cp & 0x3f)).to_u8()) }
+    else if cp < 0x10000 {
+        out.push_byte((0xe0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
 /// Normalize SQL by replacing standalone integer & string literals with typed placeholders.
 /// Integer literals use `\x01` and string literals use `\x02` so their cache keys cannot collide,
 /// while their Values are collected into `params`. Returns false if the query contains DDL or
@@ -369,6 +430,8 @@ pub fn parameterize_sql_template(src: [u8], mut template: std.bytes.Bytes, mut p
         }
         // String literal -> placeholder
         if c == '\'' {
+            // E'..', B'..', X'..' and similar prefixes change the meaning of the body.
+            if i > 0 && is_ident_cont(src[i - 1]) { return false }
             let start = i + 1
             i += 1
             while i < n {
