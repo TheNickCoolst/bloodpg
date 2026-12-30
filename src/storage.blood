@@ -1208,6 +1208,11 @@ pub fn I64JoinHash.add_count(mut h: I64JoinHash, key: i64, count: u64) {
 }
 
 pub fn I64JoinHash.count(h: I64JoinHash, key: i64) -> u64 {
+    if h.dense {
+        let p = i64_span(h.offset, key)
+        if p >= h.slots.len() { return 0 }
+        return if h.slots[p].used { h.slots[p].matches } else { 0 }
+    }
     let p = h.find_slot(key)
     if h.slots[p].used { h.slots[p].matches } else { 0 }
 }

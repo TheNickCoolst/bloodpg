@@ -2691,8 +2691,10 @@ priv fn try_exec_fast_join_count(
             }
         }
     }
+    let build_rows = s_atomic_load_u64(rs.row_count, .Relaxed)
+    let range_limit = if build_rows >= 16_128 { 65_535 } else { build_rows * 4 + 1_024 }
     let use_dense = match join_range {
-        .Some((lo, hi)) => i64_span(lo, hi) <= 65_535,
+        .Some((lo, hi)) => i64_span(lo, hi) <= range_limit,
         .None => false,
     }
     let build = thread_count(s_atomic_load_u64(rs.row_count, .Relaxed) * 40, db.tx_mgr.active_snapshots())

@@ -462,7 +462,7 @@ test "fast join count: dense keys skip NULL matches" {
         let sess = SessionState.new(false, 17, "postgres")
         let _ = must_q(db, mut sess, "CREATE TABLE join_fast_a (k INT)")
         let _ = must_q(db, mut sess, "CREATE TABLE join_fast_b (k INT)")
-        let _ = must_q(db, mut sess, "INSERT INTO join_fast_a VALUES (-5), (-5), (0), (NULL), (10)")
+        let _ = must_q(db, mut sess, "INSERT INTO join_fast_a VALUES (-20), (-5), (-5), (0), (NULL), (10), (20)")
         let _ = must_q(db, mut sess, "INSERT INTO join_fast_b VALUES (-5), (-2), (0), (NULL), (10), (10)")
         let joined = must_q(db, mut sess, "SELECT COUNT(*) FROM join_fast_a INNER JOIN join_fast_b ON join_fast_a.k = join_fast_b.k")
         assert(expect_int(joined, 0, 0) == 5)
