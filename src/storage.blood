@@ -3194,8 +3194,11 @@ pub fn TableShard.rollback_row(mut s: TableShard, schema: TableSchema, local_row
     let u = s.blocks[bi].get_undo(si)
     let was_dirty = (s.blocks[bi].flags[si] & ROW_LOCKED) != 0
     while u != NO_UNDO && u != stop_at {
-        let e = s.undo_log[u]
-        if e.tx_id != tx_id { break }
+        if s.undo_log[u].tx_id != tx_id { break }
+        // Nothing refers to the entry once the row has its earlier state back. Without this, only a later commit in
+        // this shard would free it, and a database with many rollbacks would grow without end.
+        let e = std.mem.replace(mut s.undo_log[u], UndoEntry.unused())
+        s.undo_free.push(u)
         match e.kind {
             .Insert => {
                 s.remove_pk_entry(schema, bi, si)

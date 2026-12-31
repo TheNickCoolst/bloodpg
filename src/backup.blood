@@ -19,8 +19,13 @@ priv fn is_backup_name(s: str) -> bool {
 
 /// Write a backup of the database as of now. Returns its directory and size.
 pub fn make_backup(db: Database) -> (str, u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
-    let dir = std.path.join(db.options.backup_dir, backup_name(std.time.wall_ns()))
-    if std.sys.Fs.exists(dir) ?? true { fail pg_err_owned("58P02", "\"$dir\" already exists") }
+    // Two in the same second would have the same name: wait for the next one.
+    let dir = ""
+    for i in 0..30 {
+        dir = std.path.join(db.options.backup_dir, backup_name(std.time.wall_ns()))
+        if !(std.sys.Fs.exists(dir) ?? true) { break }
+        if i == 29 || (try std.tasks.sleep(std.time.Duration { ns: 100_000_000 })) is .Err(_) { fail pg_err_owned("58P02", "\"$dir\" already exists") }
+    }
     let (size, at) = db.backup(dir) catch { std.sys.IoError { path, .. } => fail pg_err_owned("58030", "could not write the backup to \"$dir\": $path") }
     let timeline = Shared.with_mutex(db.archive) { s => s.timeline.clone() }
     if db.options.archive && timeline.len() > 0 { write_origin(dir, timeline, at) catch { _ => fail pg_err_owned("58030", "could not write to \"$dir\"") } }

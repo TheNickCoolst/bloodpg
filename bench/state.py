@@ -181,8 +181,7 @@ def work(pg, seed, w, seconds, out):
                     crashes += 1
                     if r.random() < 0.3:
                         if r.random() < 0.3:
-                            try: p.b.q('backup')
-                            except Failed as e: assert e.code == '58P02', e
+                            p.b.q('backup')
                         num = lambda x: int(x.split('/')[0], 16) << 32 | int(x.split('/')[1], 16)
                         at, give_up = num(p.b.one('select pg_current_wal_lsn()')), time.time() + 20
                         while num(p.b.one("select coalesce(last_archived_wal, '0/0') from pg_stat_archiver")) < at:

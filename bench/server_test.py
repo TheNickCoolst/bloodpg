@@ -590,6 +590,7 @@ def test_backup(d):
             stop[0] = True
             n = w.result()
         assert int(size) == os.path.getsize(path + '/checkpoint.bpg')
+        assert len({a.q('backup')[0][0] for _ in range(2)} | {path}) == 3, 'two in one second'
         fails('25001', a.q, 'begin; backup')
     with Server('--data', path) as s:
         c = Conn(s.port)

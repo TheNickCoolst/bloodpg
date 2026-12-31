@@ -183,14 +183,8 @@ priv fn begin_archive(db: Database) -> Archiver needs { std.sys.Fs, std.tasks.Ta
     Shared.with_mutex(db.archive) { mut s => s.timeline = a.timeline.clone() }
     let root = db.options.backup_dir
     for b in finished_backups(root)? { if read_origin(std.path.join(root, b)) is .Some((t, _)) && t == a.timeline { return a } }
-    // Two backups cannot have the same second in their names.
-    let turns: u64 = 0
-    loop {
-        match try make_backup(db) {
-            .Ok(_) => return a
-            .Err(e) => { turns += 1; if e.code != "58P02" || turns > 20 || (try std.tasks.sleep(std.time.Duration { ns: 100_000_000 })) is .Err(_) { fail std.sys.IoError { kind: .Other { code: 5 }, path: e.message } } }
-        }
-    }
+    let _ = make_backup(db) catch { PgError { code: _, message } => fail std.sys.IoError { kind: .Other { code: 5 }, path: message } }
+    a
 }
 
 /// Copy everything that is durable by now. False: the data directory no longer has the WAL that comes next.

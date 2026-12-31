@@ -237,6 +237,7 @@ blood test --show-output
 ./bench/fuzz.py ./bloodpg          # no statement and no broken message ends or blocks the server; needs only Python
 ./bench/diff.py 5432 ./bloodpg     # the same rows as a running PostgreSQL 17 for random statements
 ./bench/state.py 5432 ./bloodpg    # the same data as PostgreSQL 17 after random changes, crashes and restores
+./bench/leak.py ./bloodpg          # work that leaves the data as it is needs no more memory
 ./bench/check.py race ./bloodpg    # readers against writers
 ./bench/check.py crash ./bloodpg   # confirmed commits survive a crash, also during a checkpoint
 ./bench/compare.py 5432 5433       # same results as a running PostgreSQL, times side by side

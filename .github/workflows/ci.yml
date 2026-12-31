@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [server, race, crash, diff, state, fuzz]
+        check: [server, race, crash, diff, state, fuzz, leak]
     env:
       PG_BIN: /usr/lib/postgresql/17/bin
       SECONDS_EACH: ${{ github.event_name == 'schedule' && 600 || 60 }}
@@ -63,6 +63,8 @@ jobs:
           "$PG_BIN/initdb" -D "$RUNNER_TEMP/pg" -U postgres --auth=trust --locale=C.UTF-8 > /dev/null
           "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-p 15432 -k $RUNNER_TEMP" -l "$RUNNER_TEMP/pg.log" -w start
           python3 "bench/${{ matrix.check }}.py" --seconds "$SECONDS_EACH" 15432 ./bloodpg-symbols
+      - if: matrix.check == 'leak'
+        run: python3 bench/leak.py ./bloodpg
       - if: matrix.check == 'fuzz'
         run: python3 bench/fuzz.py --seconds "$SECONDS_EACH" ./bloodpg-symbols
   image:
@@ -81,3 +83,50 @@ jobs:
           docker stop db
           docker logs db
           test "$(docker inspect -f '{{.State.ExitCode}}' db)" = 0
+  systemd:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bloodpg-linux-x86_64
+      - name: Install it as the README says
+        run: |
+          chmod +x bloodpg
+          echo secret > app.password
+          sudo sh -eux <<'EOF'
+          useradd --system --home-dir /var/lib/bloodpg --shell /usr/sbin/nologin bloodpg
+          install -m 755 bloodpg /usr/local/bin/
+          install -d -o bloodpg -g bloodpg -m 700 /etc/bloodpg
+          bloodpg --hash-password app < app.password > /etc/bloodpg/passwords
+          chown bloodpg: /etc/bloodpg/passwords && chmod 600 /etc/bloodpg/passwords
+          systemd-analyze verify deploy/bloodpg.service
+          cp deploy/bloodpg.service /etc/systemd/system/ && systemctl enable --now bloodpg
+          EOF
+      - name: Work, crash, reload, stop, restore
+        run: |
+          set -x
+          export PGPASSWORD=secret
+          q() { for i in $(seq 50); do psql -h 127.0.0.1 -p 5433 -U app -Atc "$1" postgres && return; sleep 0.2; done; return 1; }
+          q 'create table t(a int)'
+          q 'insert into t select g from generate_series(1, 1000) g'
+          before=$(systemctl show -p MainPID --value bloodpg)
+          sudo kill -9 "$before"
+          sleep 2
+          test "$(q 'select count(*) from t')" = 1000
+          test "$(systemctl show -p MainPID --value bloodpg)" != "$before"
+          # A new password counts after a reload.
+          echo other | bloodpg --hash-password app | sudo tee /etc/bloodpg/passwords > /dev/null
+          sudo systemctl reload bloodpg
+          sleep 1
+          ! psql -h 127.0.0.1 -p 5433 -U app -Atc 'select 1' postgres
+          PGPASSWORD=other q 'insert into t values (0)'
+          sleep 2
+          sudo systemctl stop bloodpg
+          test "$(systemctl show -p Result --value bloodpg)" = success
+          sudo bloodpg --restore /var/lib/bloodpg/backups --data /tmp/restored
+          sudo bloodpg --data /tmp/restored --exec 'select count(*) from t' | grep -x 1001
+      - if: always()
+        run: sudo journalctl -u bloodpg --no-pager | tail -50; systemd-analyze security bloodpg | tail -3
