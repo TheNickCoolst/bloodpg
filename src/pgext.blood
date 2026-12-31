@@ -388,6 +388,8 @@ pub fn advisory_lock(db: Database, mut sess: SessionState, pair: bool, key: i64,
         }
         if free { return true }
         if !wait { return false }
+        db.sessions.check(sess.who)?
+        if sess.lock_limit != 0 && std.perf.now_ns() - t0 > sess.lock_limit { fail pg_err("55P03", "canceling statement due to lock timeout") }
         if std.perf.now_ns() - t0 > ADVISORY_WAIT_NS { fail pg_err("55P03", "could not obtain advisory lock: another transaction holds it") }
         let _ = try std.tasks.sleep(std.time.Duration { ns: 200_000 })
     }

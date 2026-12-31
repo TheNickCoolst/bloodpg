@@ -1,0 +1,154 @@
+namespace bloodpg
+
+// Who may connect: SCRAM-SHA-256 (RFC 5802, RFC 7677) as PostgreSQL uses it. Users come from a file with one
+// `name:password` or `name:SCRAM-SHA-256$...` per line; the second form is what PostgreSQL keeps in
+// pg_authid.rolpassword and does not reveal the password. All users have the same rights.
+
+const SCRAM_ITERATIONS: u32 = 4096
+/// Nobody needs more, and a file with a higher number would make logins slow.
+const SCRAM_MOST_ITERATIONS: u64 = 10_000_000
+
+/// What the server knows about a password: enough to check it, not enough to log in with it.
+pub struct Verifier {
+    pub iterations: u32
+    pub salt: Vec<u8>
+    pub stored_key: Vec<u8>
+    pub server_key: Vec<u8>
+}
+
+pub struct AuthConfig {
+    /// Off: everybody may connect under any name.
+    pub required: bool = false
+    pub users: Map<str, Verifier> = Map.new()
+}
+
+priv fn hmac(key: [u8], data: [u8]) -> Vec<u8> {
+    let h = std.crypto.hmac_sha256(key, data)
+    h.to_vec()
+}
+
+priv fn b64(raw: [u8]) -> str { std.enc.base64_str(raw, .Standard) }
+
+priv fn unb64(s: [u8]) -> Option<Vec<u8>> { (try std.enc.base64_decode_vec(s, .Standard)).ok() }
+
+pub fn Verifier.of_password(password: str, salt: [u8]) -> Verifier fails { PgError } {
+    let salted = std.crypto.pbkdf2_hmac_sha256(password, salt, SCRAM_ITERATIONS, 32) catch { _ => fail pg_err("XX000", "cannot derive a key from the password") }
+    let client_key = hmac(salted.view_of(), "Client Key")
+    let stored = std.crypto.sha256(client_key.view_of())
+    Verifier { iterations: SCRAM_ITERATIONS, salt: salt.to_vec(), stored_key: stored.to_vec(), server_key: hmac(salted.view_of(), "Server Key") }
+}
+
+/// `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`
+pub fn Verifier.to_text(v: Verifier) -> str {
+    "SCRAM-SHA-256$$${v.iterations}:${b64(v.salt.view_of())}$$${b64(v.stored_key.view_of())}:${b64(v.server_key.view_of())}"
+}
+
+pub fn Verifier.parse(s: str) -> Option<Verifier> {
+    let parts = s.split("$$")
+    if parts.len() != 3 || parts[0] != "SCRAM-SHA-256" { return .None }
+    let a = parts[1].split(":")
+    let b = parts[2].split(":")
+    if a.len() != 2 || b.len() != 2 { return .None }
+    let iterations = std.num.parse_u64(a[0]) ?? 0
+    if iterations == 0 || iterations > SCRAM_MOST_ITERATIONS { return .None }
+    let .Some(salt) = unb64(a[1]) else { return .None }
+    let .Some(stored_key) = unb64(b[0]) else { return .None }
+    let .Some(server_key) = unb64(b[1]) else { return .None }
+    if salt.len() == 0 || stored_key.len() != 32 || server_key.len() != 32 { return .None }
+    .Some(Verifier { iterations: iterations.to_u32(), salt, stored_key, server_key })
+}
+
+/// Read a password file. Empty lines and lines beginning with `#` do not count.
+pub fn AuthConfig.parse(text: str, db: Database) -> AuthConfig fails { PgError } {
+    let c = AuthConfig { required: true }
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if line.trim().len() == 0 || line.starts_with("#") { continue }
+        let .Ok(at) = try line.find(":") else { fail pg_err_owned("F0000", "line $n of the password file is not `name:password`") }
+        let name = line[0..at].trim().clone()
+        let secret = line[at + 1..line.len()].clone()
+        if name.len() == 0 || secret.len() == 0 { fail pg_err_owned("F0000", "line $n of the password file has an empty name or password") }
+        if c.users.contains(name) { fail pg_err_owned("F0000", "line $n of the password file repeats a name") }
+        let v: Verifier = if secret.starts_with("SCRAM-SHA-256$$") {
+            let .Some(p) = Verifier.parse(secret) else { fail pg_err_owned("F0000", "line $n of the password file has a damaged SCRAM-SHA-256 value") }
+            p
+        } else {
+            let salt = db.random_bytes()
+            Verifier.of_password(secret, salt[0..16])?
+        }
+        c.users.insert(move name, move v)
+    }
+    if c.users.len() == 0 { fail pg_err("F0000", "the password file has no users") }
+    c
+}
+
+/// One login. The first message of the client starts it, the second one ends it.
+pub struct Scram {
+    pub known: bool
+    pub v: Verifier
+    pub nonce: str
+    pub first_bare: str = ""
+    pub server_first: str = ""
+    /// What the client has to repeat in its second message.
+    pub binding: str = ""
+}
+
+/// `None` for the user: go through the same steps with a made-up salt, so that a client cannot tell whether
+/// a name exists. The salt must be the same every time.
+pub fn Scram.new(c: AuthConfig, user: str, db: Database) -> Scram {
+    let r = db.random_bytes()
+    let nonce = b64(r[0..18])
+    if c.users.lookup(user) is .Some(v) { return Scram { known: true, v, nonce } }
+    let salt = hmac(db.rand_key[0..32], user)
+    Scram { known: false, v: Verifier { iterations: SCRAM_ITERATIONS, salt: salt.slice(0, 16), stored_key: Vec.filled(32, 0), server_key: Vec.filled(32, 0) }, nonce }
+}
+
+priv fn bad_scram(what: str) -> PgError { pg_err_owned("08P01", "malformed SCRAM message: $what") }
+
+/// The value of attribute `key` in `r=...,s=...`.
+priv fn attribute(parts: Vec<str>, key: str) -> Option<str> {
+    for p in parts { if p.len() >= 2 && p.starts_with(key) && p.byte(1) == '=' { return .Some(p[2..p.len()].clone()) } }
+    .None
+}
+
+/// client-first-message -> server-first-message
+pub fn Scram.begin(mut s: Scram, msg: str) -> str fails { PgError } {
+    if msg.starts_with("p=") { fail pg_err("08P01", "channel binding is not supported") }
+    if !msg.starts_with("n,") && !msg.starts_with("y,") { fail bad_scram("unknown header") }
+    let .Ok(end) = try msg.find_from(",", 2) else { fail bad_scram("no header") }
+    // An authorization name different from the user is not supported by PostgreSQL either.
+    if end != 2 { fail pg_err("0A000", "SCRAM authorization names are not supported") }
+    s.binding = b64(std.bytes.of_str(msg[0..end + 1]).view_of())
+    s.first_bare = msg[end + 1..msg.len()].clone()
+    let parts = s.first_bare.split(",")
+    if parts.len() > 0 && parts[0].starts_with("m=") { fail pg_err("0A000", "this SCRAM extension is not supported") }
+    let .Some(theirs) = attribute(parts, "r") else { fail bad_scram("no nonce") }
+    if theirs.len() == 0 || theirs.len() > 1024 { fail bad_scram("nonce") }
+    s.nonce = "$theirs${s.nonce}"
+    s.server_first = "r=${s.nonce},s=${b64(s.v.salt.view_of())},i=${s.v.iterations}"
+    s.server_first.clone()
+}
+
+/// client-final-message -> server-final-message; None if the password is wrong.
+pub fn Scram.finish(s: Scram, msg: str) -> Option<str> fails { PgError } {
+    let parts = msg.split(",")
+    if parts.len() < 3 || !parts[parts.len() - 1].starts_with("p=") { fail bad_scram("no proof") }
+    let last = parts[parts.len() - 1]
+    let .Some(bound) = attribute(parts, "c") else { fail bad_scram("no channel binding") }
+    let .Some(nonce) = attribute(parts, "r") else { fail bad_scram("no nonce") }
+    if bound != s.binding { fail bad_scram("channel binding does not match") }
+    if nonce != s.nonce { fail bad_scram("nonce does not match") }
+    let .Some(proof) = unb64(last[2..last.len()]) else { fail bad_scram("proof") }
+    if proof.len() != 32 { fail bad_scram("proof") }
+    let without_proof = msg[0..msg.len() - last.len() - 1]
+    let auth = "${s.first_bare},${s.server_first},${without_proof}"
+    let signature = hmac(s.v.stored_key.view_of(), auth)
+    let key: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32 { key.push(proof[i] ^ signature[i]) }
+    let h = std.crypto.sha256(key.view_of())
+    let right = std.crypto.ct_eq(h[0..32], s.v.stored_key.view_of())
+    if !right || !s.known { return .None }
+    .Some("v=${b64(hmac(s.v.server_key.view_of(), auth).view_of())}")
+}

@@ -59,7 +59,12 @@ pub fn Database.checkpoint_due(db: Database) -> bool {
 }
 
 priv fn Database.write_checkpoint(db: Database, lsn: u64, snap: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
-    let f = std.sys.AtomicFile.create(std.path.join(db.data_dir, "checkpoint.bpg"), 0o600)?
+    s_atomic_store_u64(db.ckpt_size, db.write_checkpoint_to(db.data_dir, lsn, snap)?, .Relaxed)
+}
+
+/// Returns the size of the file.
+priv fn Database.write_checkpoint_to(db: Database, dir: str, lsn: u64, snap: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(std.path.join(dir, "checkpoint.bpg"), 0o600)?
     let size: u64 = 0
     let r = try db.write_parts(f, lsn, snap, mut size)
     if r is .Err(e) {
@@ -67,7 +72,28 @@ priv fn Database.write_checkpoint(db: Database, lsn: u64, snap: u64) needs { std
         fail e
     }
     std.sys.AtomicFile.commit_durable(move f, .Ordered)?
-    s_atomic_store_u64(db.ckpt_size, size, .Relaxed)
+    size
+}
+
+/// Write all committed data as of now into the new directory `dir`, which then is a complete data directory.
+/// Writers only wait while the snapshot is taken; checkpoints and schema changes wait until it is finished.
+pub fn Database.backup(db: Database, dir: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let res: Result<u64, std.sys.IoError> = .Ok(0)
+    Shared.with_mutex(db.tx_mgr.ckpt_lock) { mut l =>
+        l = 1
+        s_atomic_store_u64(db.tx_mgr.ckpt_closed, 1, .SeqCst)
+        db.tx_mgr.wait_writers()
+        let snap = db.tx_mgr.latest_ts()
+        let slot = db.tx_mgr.claim_slot()
+        db.tx_mgr.pin_at(slot, snap)
+        s_atomic_store_u64(db.tx_mgr.ckpt_closed, 0, .SeqCst)
+        // The copy starts a WAL of its own at position 0.
+        res = try db.write_checkpoint_to(dir, 0, snap)
+        db.tx_mgr.unpin(slot)
+        db.tx_mgr.release_slot(slot)
+    }
+    res?
 }
 
 priv fn Database.write_parts(db: Database, f: std.sys.AtomicFile, lsn: u64, snap: u64, mut size: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {

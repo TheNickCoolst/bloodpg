@@ -1911,3 +1911,174 @@ test "on conflict: only a duplicate in the target index updates or skips" {
         Database.release(move db)
     }
 }
+
+// ---------------------------------------------------------------- production readiness
+
+priv fn first_text(res: Vec<QueryResult>) -> str {
+    let r = res[res.len() - 1]
+    if r.rows.len() == 0 { return "no rows" }
+    if r.rows[0][0] is .Null { return "NULL" }
+    let b = std.bytes.Bytes.new()
+    push_value_text_oid(r.rows[0][0], r.cols[0].1, mut b)
+    b.to_str() ?? "?"
+}
+
+test "scram: the exchange of RFC 7677, wrong passwords and stored verifiers" {
+    provide { std.sys.Host } {
+        let salt = std.enc.base64_decode_vec("W22ZaJ0SNY7soEsUEjb6gQ==", .Standard)?
+        let v = Verifier.of_password("pencil", salt.view_of())?
+        assert((Verifier.parse(v.to_text()) ?? Verifier.of_password("", salt.view_of())?).to_text() == v.to_text())
+        let s = Scram { known: true, v: v.clone(), nonce: "%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0" }
+        assert(s.begin("n,,n=user,r=rOprNGfwEbeRWgbNEkqO")? == "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+        let head = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0"
+        assert((s.finish("$head,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")? ?? "") == "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4=")
+        assert(s.finish("$head,p=eHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")? is .None)
+        // Another binding or nonce than the one that was agreed on.
+        assert((try s.finish("c=eSws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$$k0,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")).is_err())
+        assert((try s.finish("c=biws,r=rOprNGfwEbeRWgbNEkqO,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")).is_err())
+        // The right proof does not help under a name that does not exist.
+        s.known = false
+        assert(s.finish("$head,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")? is .None)
+        for bad in ["", "n", "x,,n=a,r=b", "p=tls-unique,,n=a,r=b", "n,,n=a", "n,a=other,n=a,r=b", "n,,m=ext,n=a,r=b"] {
+            let t = Scram { known: true, v: v.clone(), nonce: "x" }
+            assert((try t.begin(bad)).is_err())
+        }
+        for bad in ["SCRAM-SHA-256$$4096:AAAA", "SCRAM-SHA-256$$0:AAAA$$AAAA:AAAA", "md5abc"] { assert(Verifier.parse(bad) is .None) }
+    }
+}
+
+test "sessions: a request to stop only hits the statement it was meant for" {
+    let s = Sessions.new()
+    let a = s.open(100, 7, -1, 2)
+    let b = s.open(101, 8, -1, 2)
+    assert(a != 0 && b != 0 && a != b && s.open(102, 9, -1, 2) == 0)
+    s.doing(a, DO_RUN)
+    s.doing(b, DO_RUN)
+    assert(!s.cancel(100, .Some(8)) && (try s.check(a)).is_ok())
+    assert(s.cancel(100, .Some(7)))
+    let e = try s.check(a)
+    assert(e is .Err(x) && x.code == "57014")
+    assert((try s.check(b)).is_ok())
+    s.doing(a, DO_RUN)
+    assert((try s.check(a)).is_ok())
+    s.doing(a, DO_IDLE)
+    assert(s.cancel(100, .Some(7)))
+    s.doing(a, DO_RUN)
+    assert((try s.check(a)).is_ok() && s.running() == 2)
+    s.stop_all()
+    assert((try s.check(a)).is_err() && (try s.check(b)).is_err())
+    s.close(a)
+    assert(s.count() == 1 && s.open(103, 1, -1, 2) == a)
+    assert((try s.check(a)).is_ok())
+    // Work without a connection cannot be stopped.
+    assert((try s.check(0)).is_ok())
+    Sessions.release(move s)
+}
+
+test "long statements: thousands of conditions, columns and operators" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 1, "postgres")
+        let _ = must_q(db, mut sess, "create table t(a int); insert into t values (1), (2), (5000)")
+        let ors: str = "select count(*) from t where a = 1"
+        for i in 0..5000 { ors.push(" or a = ${i + 10}") }
+        assert(first_text(must_q(db, mut sess, ors)) == "2")
+        let items: str = "select 1"
+        for i in 0..1200 { items.push(", a + $i + 1") }
+        assert(must_q(db, mut sess, "$items from t")[0].cols.len() == 1201)
+        // These took twice as long with every operator.
+        let sum: str = "select a"
+        for _ in 0..200 { sum.push(" + 1") }
+        assert(first_text(must_q(db, mut sess, "$sum from t where a = 1")) == "201")
+        Database.release(move db)
+    }
+}
+
+test "scalar functions: characters instead of bytes, limits and PostgreSQL's errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 1, "postgres")
+        let good: [(str, str); 46] = [
+            ("left('äöü', -1)", "äö"), ("right('äöü', 2)", "öü"), ("substr('äöü', 2, 1)", "ö"), ("substr('abc', -1, 3)", "a"), ("substr('abc', 2, 9223372036854775807)", "bc"), ("reverse('aäb')", "bäa"), ("strpos('äöü', 'ü')", "3"),
+            ("lpad('ä', 3, 'xy')", "xyä"), ("rpad('abc', 2)", "ab"), ("upper('äß')", "Äß"), ("trim('  a\t ')", "a\t"), ("btrim('äxä', 'ä')", "x"), ("ascii('€')", "8364"), ("chr(8364)", "€"), ("split_part('a,b,c', ',', -1)", "c"), ("quote_ident('ab')", "ab"), ("quote_ident('A b')", "\"A b\""),
+            ("'ä' like '_'", "t"), ("'a_b' like 'a\\_b'", "t"), ("'axb' like 'a\\_b'", "f"), ("'Ä' ilike 'ä'", "t"), ("'ä' ~ '^.$$'", "t"), ("'日本' ~ '^\\w+$$'", "t"), ("'ö' ~ '[^a-z]'", "t"), ("'a1' ~ '^[[:alpha:]][[:digit:]]$$'", "t"),
+            ("extract(epoch from (timestamp '2024-01-03' - timestamp '2024-01-01'))", "172800.000000"), ("extract(dow from date '2024-02-29')", "4"), ("extract(week from date '2021-01-01')", "53"), ("extract(second from timestamp '2024-01-01 00:00:01.5')", "1.500000"), ("extract(epoch from interval '1 month 2 hours')", "2599200.000000"),
+            ("date_trunc('week', timestamp '2024-02-29 10:00:00')", "2024-02-26 00:00:00"), ("date_trunc('quarter', timestamp '2024-06-30 10:00:00')", "2024-04-01 00:00:00"), ("interval '1 month'", "1 mon"), ("interval '-90 minutes'", "-01:30:00"),
+            ("round(2.5::float8)", "2"), ("round(2.5)", "3"), ("round(1234.5, -2)", "1200"), ("round(1.5, 2147483648)::text like '1.5%'", "t"), ("(array['a','b'])[2]", "b"), ("(array['a','b'])[3] is null", "t"), ("array_length(array['a'], 2) is null", "t"), ("cardinality('{}'::text[])", "0"),
+            ("1 between 2 and null", "f"), ("1 not between 2 and null", "t"), ("1e-7::float8::real", "1e-07"), ("5 % -1", "0"),
+        ]
+        for (e, want) in good {
+            let got = first_text(must_q(db, mut sess, "select $e"))
+            if got != want { std.sys.Stdio.eprintln("$e: $got, not $want") }
+            assert(got == want)
+        }
+        let bad: [(str, str); 19] = [
+            ("abs(-9223372036854775807 - 1)", "22003"), ("date '2024-01-01' + 9223372036854775807", "22008"), ("date 'infinity' - date '2024-01-01'", "22008"), ("repeat('x', 2000000000)", "54000"), ("lpad('x', 2000000000)", "54000"), ("replace(repeat('a', 100000), 'a', repeat('b', 100000))", "54000"), ("chr(0)", "54000"),
+            ("split_part('a', ',', 0)", "22023"), ("substr('a', 1, -1)", "22011"), ("sqrt(-1)", "2201F"), ("ln(0)", "2201E"), ("exp(1000::float8)", "22003"), ("power(0, -1)", "2201F"), ("extract(nonsense from now())", "0A000"), ("date_trunc('nonsense', now())", "0A000"), ("array[array['a']]", "0A000"), ("$$1", "42P02"),
+            ("1e308::float8 * 10", "22003"), ("interval 'soon'", "22007"),
+        ]
+        for (e, code) in bad {
+            let r = try exec_sql(db, mut sess, "select $e", [])
+            if !(r is .Err(x) && x.code == code) { std.sys.Stdio.eprintln("$e: ${if r is .Err(x) { x.code } else { "no error" }}, not $code") }
+            assert(r is .Err(x) && x.code == code)
+        }
+        Database.release(move db)
+    }
+}
+
+test "aggregates: COUNT of one column beside SUM of another counts its own values" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 1, "postgres")
+        let _ = must_q(db, mut sess, "create table t(id int primary key, i int, b int); insert into t values (1, null, 5), (2, 2, 6), (3, 3, null), (4, 4, 8), (5, null, null)")
+        for (items, want) in [("count(b), sum(i)", "3"), ("count(id), avg(i)", "5"), ("count(i), sum(i)", "3"), ("count(i), max(b)", "3"), ("count(*), sum(i)", "5")] { assert(first_text(must_q(db, mut sess, "select $items from t")) == want) }
+        Database.release(move db)
+    }
+}
+
+test "select t.* and JOIN USING" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Database.memory("postgres")?
+        let sess = SessionState.new(false, 1, "postgres")
+        let _ = must_q(db, mut sess, "create table a(x int, id int); create table b(id int, y int); insert into a values (1, 10), (2, 20); insert into b values (10, 5), (30, 6)")
+        let r = must_q(db, mut sess, "select * from a left join b using (id) order by x")
+        let names: str = ""
+        for (n, _) in r[0].cols { names.push("$n ") }
+        assert(names == "id x y " && r[0].rows.len() == 2 && r[0].rows[1][2] is .Null)
+        let q = must_q(db, mut sess, "select b.*, a.x from a join b on b.id = a.id")
+        assert(q[0].cols.len() == 3 && q[0].cols[0].0 == "id" && q[0].cols[2].0 == "x")
+        assert((try exec_sql(db, mut sess, "select * from a full join b using (id)", [])).is_err())
+        assert((try exec_sql(db, mut sess, "select * from a join b", [])).is_err())
+        Database.release(move db)
+    }
+}
+
+test "backup: a copy opens as a database of its own" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bpg_backup")?
+        let dir = tmp.path().clone()
+        let r = try copy_opens(dir)
+        std.r#test.TempDir.close(move tmp)?
+        assert(r.is_ok())
+    }
+}
+
+priv fn copy_opens(dir: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { PgError } {
+    let db = open_for_test("$dir/db")?
+    let sess = SessionState.new(true, 1, "postgres")
+    let _ = must_q(db, mut sess, "create table t(id serial primary key, s text); create index t_s on t(s); insert into t(s) select 'v' || g from generate_series(1, 500) g; begin; insert into t(s) values ('open')")
+    let size = db.backup("$dir/copy") catch { std.sys.IoError { path, .. } => { dbg("backup failed: $path"); 0 } }
+    let _ = must_q(db, mut sess, "commit; insert into t(s) values ('later')")
+    assert(size > 0 && first_text(must_q(db, mut sess, "select count(*) from t")) == "502")
+    Database.release(move db)
+    let copy = open_for_test("$dir/copy")?
+    let s2 = SessionState.new(true, 1, "postgres")
+    // Neither the open transaction nor anything later is in it, and new keys go on where the old ones end.
+    assert(first_text(must_q(copy, mut s2, "select count(*) from t")) == "500")
+    assert(first_text(must_q(copy, mut s2, "insert into t(s) values ('x'); select id from t where s = 'x'")) != "1")
+    Database.release(move copy)
+}
+
+priv fn open_for_test(dir: str) -> Database needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { PgError } {
+    Database.open(dir, "postgres", true) catch { PgError { code, message } => fail PgError { code, message }, std.sys.IoError { .. } => fail pg_err("58030", "cannot open the test database") }
+}

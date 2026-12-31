@@ -1,0 +1,83 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # A longer hunt for crashes and wrong answers every week.
+    - cron: '0 2 * * 0'
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: deploy/install-blood.sh "$HOME/blood" && echo "$HOME/blood" >> "$GITHUB_PATH"
+      - run: blood check --all-errors
+      # A few findings are older than this workflow.
+      - run: blood lint
+        continue-on-error: true
+      - run: blood test
+      - run: blood build --opt z --lto full -o ./bloodpg
+      # With source lines, for the reports of the fuzzer.
+      - run: blood build --opt z --symbols -o ./bloodpg-symbols
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bloodpg-linux-x86_64
+          path: |
+            bloodpg
+            bloodpg-symbols
+  server:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [server, race, crash, diff, fuzz]
+    env:
+      PG_BIN: /usr/lib/postgresql/17/bin
+      SECONDS_EACH: ${{ github.event_name == 'schedule' && 600 || 60 }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: bloodpg-linux-x86_64
+      - run: chmod +x bloodpg bloodpg-symbols
+      - name: Install PostgreSQL 17
+        if: contains(fromJSON('["race", "crash", "diff"]'), matrix.check)
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17
+      - if: matrix.check == 'server'
+        run: python3 bench/server_test.py ./bloodpg
+      - if: matrix.check == 'race' || matrix.check == 'crash'
+        run: python3 bench/check.py ${{ matrix.check }} ./bloodpg
+      - if: matrix.check == 'diff'
+        run: |
+          "$PG_BIN/initdb" -D "$RUNNER_TEMP/pg" -U postgres --auth=trust --locale=C.UTF-8 > /dev/null
+          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-p 15432 -k $RUNNER_TEMP" -l "$RUNNER_TEMP/pg.log" -w start
+          python3 bench/diff.py --seconds "$SECONDS_EACH" 15432 ./bloodpg-symbols
+      - if: matrix.check == 'fuzz'
+        run: python3 bench/fuzz.py --seconds "$SECONDS_EACH" ./bloodpg-symbols
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t bloodpg .
+      - name: Start it, log in, stop it
+        run: |
+          echo secret | docker run --rm -i bloodpg --hash-password app > passwords
+          sudo chown 10001 passwords && sudo chmod 600 passwords
+          docker run -d --name db -p 127.0.0.1:5433:5433 -v "$PWD/passwords:/etc/bloodpg/passwords:ro" bloodpg
+          for i in $(seq 50); do PGPASSWORD=secret psql -h 127.0.0.1 -p 5433 -U app -Atc 'select 1' postgres && break; sleep 0.2; done
+          PGPASSWORD=secret psql -h 127.0.0.1 -p 5433 -U app -c 'create table t(a int)' -c 'backup' postgres
+          docker stop db
+          docker logs db
+          test "$(docker inspect -f '{{.State.ExitCode}}' db)" = 0

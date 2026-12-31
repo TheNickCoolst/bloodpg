@@ -210,32 +210,61 @@ pub fn parse_i64_slice(raw: [u8]) -> Option<i64> {
     }
 }
 
-/// SQL LIKE / ILIKE matcher (supports '%' and '_' and '\' escape).
+/// SQL LIKE / ILIKE matcher: `%` any text, `_` one character, `\\` takes the next character literally.
 pub fn sql_like(text: [u8], pat: [u8], case_insensitive: bool) -> bool {
+    if case_insensitive && !(is_ascii(text) && is_ascii(pat)) {
+        return like_bytes(std.text.lower(std.text.from_utf8_slice(text) ?? ""), std.text.lower(std.text.from_utf8_slice(pat) ?? ""), false)
+    }
+    like_bytes(text, pat, case_insensitive)
+}
+
+priv fn is_ascii(s: [u8]) -> bool {
+    for b in s { if b >= 0x80 { return false } }
+    true
+}
+
+priv fn like_bytes(text: [u8], pat: [u8], ci: bool) -> bool {
     let ti: u64 = 0
     let pi: u64 = 0
     let star_p: u64 = std.u64.MAX
     let star_t: u64 = 0
     while ti < text.len() {
-        if pi < pat.len() && pat[pi] == '%' {
-            star_p = pi
-            star_t = ti
-            pi += 1
-        } else if pi < pat.len() && (pat[pi] == '_' || byte_eq(text[ti], pat[pi], case_insensitive)) {
-            ti += 1
-            pi += 1
-        } else if star_p != std.u64.MAX {
-            pi = star_p + 1
-            star_t += 1
-            ti = star_t
-        } else {
-            return false
+        if pi < pat.len() {
+            let p = pat[pi]
+            if p == '%' {
+                star_p = pi
+                star_t = ti
+                pi += 1
+                continue
+            }
+            if p == '_' {
+                ti += char_len_at(text, ti)
+                pi += 1
+                continue
+            }
+            let escaped = p == '\\' && pi + 1 < pat.len()
+            if byte_eq(text[ti], if escaped { pat[pi + 1] } else { p }, ci) {
+                ti += 1
+                pi += if escaped { 2 } else { 1 }
+                continue
+            }
         }
+        if star_p == std.u64.MAX { return false }
+        pi = star_p + 1
+        star_t += char_len_at(text, star_t)
+        ti = star_t
     }
-    while pi < pat.len() && pat[pi] == '%' {
-        pi += 1
-    }
+    while pi < pat.len() && pat[pi] == '%' { pi += 1 }
     pi == pat.len()
+}
+
+/// The character at `at` and the number of its bytes.
+pub fn code_point(s: [u8], at: u64) -> (u32, u64) {
+    let n = char_len_at(s, at)
+    let b = s[at].to_u32()
+    let c: u32 = match n { 1 => b, 2 => b & 0x1F, 3 => b & 0x0F, _ => b & 0x07 }
+    for i in 1..n { c = (c << 6) | (s[at + i].to_u32() & 0x3F) }
+    (c, n)
 }
 
 @inline

@@ -1,6 +1,8 @@
 Package {
     name: "bloodpg"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodpg.main"
     src: "src"
+    // shutdown(2) and setsockopt(2): ending a connection from outside, and TCP keepalive.
+    ffi: Ffi { symbols: ["shutdown", "setsockopt"] }
 }

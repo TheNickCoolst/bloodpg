@@ -5,3 +5,5 @@ bloodpg
 .blood/
 *.profdata
 *.profraw
+bloodpg-symbols
+__pycache__/

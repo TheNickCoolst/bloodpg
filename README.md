@@ -14,20 +14,84 @@ BLOOD_CPU=native blood build --opt z --lto full -o ./bloodpg
 ./bloodpg --host 127.0.0.1 --port 5433 --data ./pgdata --sync on
 ```
 
-Options:
+Options (`bloodpg --help` lists them all):
 - `--data DIR` — Data directory for durable WAL and checkpoints (default: memory)
-- `--host IP` — Listen IPv4 address (default: `127.0.0.1`)
+- `--host IP` — Listen IPv4 address (default: `127.0.0.1`). Any other than `127.x.x.x` needs `--password-file` or `--trust`
 - `--port PORT` / `-p PORT` — Listen TCP port (default: `5433`)
+- `--password-file FILE` — Users and passwords, see [Production](#production)
+- `--max-connections N` — Default `200`, at most `1000`. Every connection needs a thread; a machine that has fewer says so at start
+- `--memory-limit SIZE` — Resident memory from which on long statements are ended (default: 80 % of the machine or container)
 - `--sync on|off` — Default `synchronous_commit` mode (default: `on`)
+- `--backup-dir DIR` — Allow the statement `BACKUP`
+- `--allow-server-files` — Allow `COPY` with files of the server
+- `--log-slow MS` — Log statements that take at least this long
 - `--exec SQL` / `-c SQL` — Run SQL statement(s) and exit
 - `--dump FILE|-` — Write a PostgreSQL SQL dump to `FILE` or stdout (`-`)
 - `--load FILE` — Load a PostgreSQL SQL dump into `--data DIR`
 - `--export OUT` — Write `schema.json` and one COPY file per table to directory `OUT`
-- `--check` — List values that occur more than once in a unique index and exit (status 3 if there are any)
-- `--version` / `-V` — Print version and exit
-- `--help` / `-h` — Show help and exit
+- `--check` — Read everything, list values that occur more than once in a unique index and exit (status 3 if there are any)
+- `--hash-password NAME` — Read a password from stdin and print its line for the password file
 
 A data directory can only be used by one bloodpg process at a time (`bloodpg.lock`).
+
+## Production
+
+What to know before anything important depends on it:
+
+- **Everything is in memory.** All tables have to fit into it; the disk holds the WAL and checkpoints. A start reads them back.
+- **One server.** There is no replication and no point-in-time recovery. If the disk is lost, the last backup is what is left.
+- **No TLS.** Passwords never cross the network (SCRAM), but statements and results do, unencrypted. Keep it on `127.0.0.1` or a
+  private network, or put a TLS proxy, a tunnel or a VPN in front of it. The TLS and crypto packages of Blood have not been audited;
+  that includes the HMAC-SHA-256 behind the logins.
+- **One kind of user.** Whoever can log in may do everything, including `SHUTDOWN` and `BACKUP`. `GRANT` has no effect.
+- A bug that ends a statement in PostgreSQL ends the process here, as Blood cannot catch it. Confirmed commits survive that; run it
+  under something that starts it again.
+
+### Install
+
+[`deploy/bloodpg.service`](deploy/bloodpg.service) runs it under systemd, [`Dockerfile`](Dockerfile) in a container.
+
+```sh
+useradd --system --home-dir /var/lib/bloodpg --shell /usr/sbin/nologin bloodpg
+install -m 755 bloodpg /usr/local/bin/
+install -d -o bloodpg -g bloodpg -m 700 /etc/bloodpg
+head -c 24 /dev/urandom | base64 > app.password
+bloodpg --hash-password app < app.password > /etc/bloodpg/passwords
+chown bloodpg: /etc/bloodpg/passwords && chmod 600 /etc/bloodpg/passwords
+cp deploy/bloodpg.service /etc/systemd/system/ && systemctl enable --now bloodpg
+```
+
+The password file has one `name:password` or `name:SCRAM-SHA-256$...` per line. The second form is what `--hash-password` prints and
+what PostgreSQL keeps in `pg_authid.rolpassword`, so users can move over with their passwords. `systemctl reload bloodpg` (SIGHUP) reads
+the file again; open connections stay.
+
+### Backups
+
+`BACKUP` writes a consistent copy of the database while everybody goes on working, and returns its directory:
+
+```sh
+psql -h 127.0.0.1 -p 5433 -U app -Atc backup postgres     # /var/lib/bloodpg/backups/bloodpg-20270101T020000|52428800
+bloodpg --data /var/lib/bloodpg/backups/bloodpg-20270101T020000 --check
+```
+
+The copy is a data directory: to restore, stop the server and start it with a copy of that directory as `--data`. Copy backups to another
+machine and delete old ones yourself. Do not copy the data directory of a running server.
+
+### Limits and timeouts
+
+`statement_timeout`, `lock_timeout` and `idle_in_transaction_session_timeout` work as in PostgreSQL, to about 25 ms; clients can also
+pass them when they connect (`options=-c statement_timeout=30s`). `pg_cancel_backend()`, `pg_terminate_backend()`, <kbd>Ctrl</kbd>+<kbd>C</kbd> in
+`psql` and the cancel functions of drivers end a statement. Without an answer from the client's machine, a connection ends after two minutes.
+
+Above `--memory-limit`, statements that run longer than 0.25 s end with error `53200`, so that a careless join does not take the
+server down. If the data itself needs that much, it is time for more memory.
+
+### Stop, crash, upgrade
+
+- `SIGTERM`, `SIGINT` and the statement `SHUTDOWN` let running statements finish for 3 s, end the others and write a checkpoint.
+- After a crash the next start repeats the WAL. Uncommitted work is gone, confirmed commits are not (`bench/check.py crash`).
+- If the disk is full, the log says so and no change is accepted until there is room and the server has been restarted.
+- 0.2 reads data directories of 0.1 and the other way round.
 
 ## Switch between PostgreSQL and bloodpg
 
@@ -71,7 +135,6 @@ columns, tables outside schema `public`, large objects, and sequences that are s
 - The WAL file is filled with zeros a little ahead of the records, so that a commit does not change its size: one disk
   access instead of three. Recovery and a clean shutdown cut the rest off.
 - If the WAL cannot be written, nothing more is confirmed and the server has to be restarted.
-- `psql -c shutdown` lets running statements finish (up to 3 s) and disconnects idle clients.
 - Data directories of earlier versions are converted at the first checkpoint; older builds cannot read them afterwards.
 
 ## Indexes
@@ -104,17 +167,26 @@ such value and changes nothing: which row is right only you can tell. Give one o
 ## Clients
 
 Simple and extended protocol, prepared statements with text or binary parameters, arrays as parameters, cursors through
-row-limited execution, up to 1000 connections. Tested with `psql`, `pgbench`, node-postgres and postgres.js. There is no
-TLS, no password check and no query cancellation: listen on trusted interfaces only.
+row-limited execution, SCRAM-SHA-256 logins, cancel requests. Tested with `psql`, `pgbench`, node-postgres and postgres.js.
+There is no TLS: connect with `sslmode=disable` or `prefer`. `COPY FROM STDIN` needs the simple protocol, which `psql` and
+the COPY functions of drivers use.
 
 ## Differences from PostgreSQL
 
 - DDL takes effect immediately. `DROP TABLE` and `DROP COLUMN` on tables with rows are refused inside a transaction block.
 - A function bloodpg does not know is an error (`42883`), except for `pg_…` catalog helpers, which give NULL.
 - Types without native support (enums, arrays, `json`, `time`, `interval`, ...) are stored as text exactly as written.
-- `COPY` supports the text format only.
-- Text sorts by bytes (collation `C`). `WITH RECURSIVE`, window functions, `DELETE … USING` and `ORDER BY` inside an
-  aggregate are not supported.
+  Arrays have one dimension.
+- `char(n)` values come back without the blanks PostgreSQL pads them with.
+- `sqrt`, `ln`, `log`, `exp` and `power` calculate in `float8`, also for `numeric` arguments.
+- The time zone is always UTC. Another one can be set, as drivers do, but has no effect.
+- A function builds texts of up to 256 MB.
+- Statements nested deeper than about 90 subqueries or 350 parentheses are refused (`54001`), also `UNION` of more than about 190
+  queries. `AND`, `OR` and lists can be as long as you like.
+- `COPY` supports tables in the text format only, not `COPY (SELECT …)`.
+- Text sorts by bytes (collation `C`). `WITH RECURSIVE`, window functions, `DELETE … USING`, `RIGHT` and `FULL JOIN … USING`,
+  `NATURAL JOIN`, comparing rows `(a, b) = (1, 2)`, `FILTER` and `ORDER BY` inside an aggregate are not supported.
+- `LOCK TABLE`, `LISTEN`, `NOTIFY`, `DECLARE CURSOR` and SQL-level `PREPARE` are refused.
 - An index can hold up to 67 million rows per shard, about 4 billion rows per table.
 
 ## Test & Check
@@ -122,11 +194,17 @@ TLS, no password check and no query cancellation: listen on trusted interfaces o
 ```sh
 blood check --all-errors
 blood test --show-output
+./bench/server_test.py ./bloodpg   # logins, limits, timeouts, cancelling, backups, shutdown; needs only Python
+./bench/fuzz.py ./bloodpg          # no statement and no broken message ends or blocks the server; needs only Python
+./bench/diff.py 5432 ./bloodpg     # the same rows as a running PostgreSQL 17 for random statements
 ./bench/check.py race ./bloodpg    # readers against writers
 ./bench/check.py crash ./bloodpg   # confirmed commits survive a crash, also during a checkpoint
 ./bench/compare.py 5432 5433       # same results as a running PostgreSQL, times side by side
 lean lean/Efficiency.lean          # Lean 4.37, no libraries needed
 ```
+
+[CI](.github/workflows/ci.yml) runs all but the last two for every pull request, and the fuzzer and the comparison longer every week.
+Build with `--symbols` to see source lines in the reports of `fuzz.py`.
 
 [`lean/Efficiency.lean`](lean/Efficiency.lean) holds the cost models behind the tuning constants: threads per query,
 when to flush the WAL and how far to write ahead, layout and size of indexes, reading in order, checkpoint distance and grouping. Bounds

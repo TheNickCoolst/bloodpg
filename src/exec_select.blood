@@ -80,6 +80,16 @@ priv fn negate_value(v: Value) -> Value fails { PgError } {
     }
 }
 
+/// `v >= l AND v <= h`: one bound that is not met decides, whatever the other one is.
+priv fn between(v: Value, l: Value, h: Value, negated: bool) -> Value {
+    if v is .Null { return .Null }
+    let low: Option<bool> = if l is .Null { .None } else { .Some(!((value_cmp_sql(v, l) ?? .Less) is .Less)) }
+    let high: Option<bool> = if h is .Null { .None } else { .Some(!((value_cmp_sql(v, h) ?? .Greater) is .Greater)) }
+    if low is .Some(false) || high is .Some(false) { return .Bool(negated) }
+    if low is .None || high is .None { return .Null }
+    .Bool(!negated)
+}
+
 /// Evaluate an expression whose names are resolved. The common operators are handled here without
 /// copying their operands; everything else goes to eval_expr_env.
 pub fn eval_expr(e: Expr, row: [Value], params: [Value]) -> Value fails { PgError } {
@@ -131,6 +141,7 @@ priv fn eval_op(op: BinOp, lv: Value, rv: Value) -> Value fails { PgError } {
     if op is .Concat {
         let out: str = lv.to_owned_str()
         match rv { .Text(s) => out.push(s), .Int(n) => std.text.push_i64(mut out, n), _ => out.push(rv.to_owned_str()) }
+        if out.len() > MAX_TEXT { fail text_too_long() }
         return .Text(move out)
     }
     eval_bin_nonnull(op, lv, rv)?
@@ -190,6 +201,7 @@ pub fn eval_expr_env(e: Expr, row: [Value], env: RowEnv, params: [Value]) -> Val
                     if lv is .Null || rv is .Null { return .Null }
                     let out: str = lv.to_owned_str()
                     match rv { .Text(s) => out.push(s), .Int(n) => std.text.push_i64(mut out, n), _ => out.push(rv.to_owned_str()) }
+                    if out.len() > MAX_TEXT { fail text_too_long() }
                     .Text(move out)
                 }
                 _ => {
@@ -209,11 +221,7 @@ pub fn eval_expr_env(e: Expr, row: [Value], env: RowEnv, params: [Value]) -> Val
             let v = eval_expr_env(expr.view(), row, env, params)?
             let l = eval_expr_env(lo.view(), row, env, params)?
             let h = eval_expr_env(hi.view(), row, env, params)?
-            if v is .Null || l is .Null || h is .Null { return .Null }
-            let c1 = value_cmp_sql(v, l) ?? .Less
-            let c2 = value_cmp_sql(v, h) ?? .Greater
-            let inside = !(c1 is .Less) && !(c2 is .Greater)
-            .Bool(if negated { !inside } else { inside })
+            between(v, l, h, negated)
         }
         .InList { expr, items, negated } => {
             let v = eval_expr_env(expr.view(), row, env, params)?
@@ -299,31 +307,35 @@ priv fn small_num(v: Value) -> Option<(i64, u64)> {
 priv fn int_overflow() -> PgError { pg_err("22003", "bigint out of range") }
 
 /// Date and timestamp arithmetic. Intervals are handled in their text form.
-priv fn temporal_arith(op: BinOp, lv: Value, rv: Value) -> Option<Value> {
+priv fn temporal_arith(op: BinOp, lv: Value, rv: Value) -> Option<Value> fails { PgError } {
     if !(op is .Add) && !(op is .Sub) { return .None }
     if lv is .Text(s) && op is .Add {
-        match rv { .Date(_) | .Ts(_) | .TsTz(_) => return temporal_arith(op, rv, lv), _ => () }
+        match rv { .Date(_) | .Ts(_) | .TsTz(_) => return temporal_arith(op, rv, lv)?, _ => () }
     }
     if rv is .Text(s) {
         let base: Option<Value> = match lv { .Date(_) => (try coerce_value(lv, .Timestamp)).ok(), .Ts(_) | .TsTz(_) => .Some(lv.clone()), _ => .None }
         if base is .Some(b) && parse_interval(s) is .Some(iv) {
             let us: i64 = match b { .Ts(u) | .TsTz(u) => u, _ => 0 }
-            if add_interval(us, iv, op is .Sub) is .Some(r) { return .Some(if b is .TsTz(_) { .TsTz(r) } else { .Ts(r) }) }
+            let .Some(r) = add_interval(us, iv, op is .Sub) else { fail pg_err("22008", "timestamp out of range") }
+            return .Some(if b is .TsTz(_) { .TsTz(r) } else { .Ts(r) })
         }
     }
     match lv {
-        .Ts(a) => { if op is .Sub && rv is .Ts(b) { return .Some(.Text(interval_text(a - b))) } }
-        .TsTz(a) => { if op is .Sub && rv is .TsTz(b) { return .Some(.Text(interval_text(a - b))) } }
+        .Ts(a) => { if op is .Sub && rv is .Ts(b) { return .Some(.Text(time_between(a, b)?)) } }
+        .TsTz(a) => { if op is .Sub && rv is .TsTz(b) { return .Some(.Text(time_between(a, b)?)) } }
         _ => ()
     }
     match lv {
         .Date(d) => match rv {
-            .Int(n) if op is .Add => .Some(.Date(d + n))
-            .Int(n) if op is .Sub => .Some(.Date(d - n))
-            .Date(e) if op is .Sub => .Some(.Int(d - e))
+            .Int(n) if op is .Add => .Some(shift_date(d, n)?)
+            .Int(n) if op is .Sub => { if n == std.i64.MIN { fail pg_err("22008", "date out of range") }; .Some(shift_date(d, -n)?) }
+            .Date(e) if op is .Sub => {
+                if d >= DATE_INF || d <= DATE_NEG_INF || e >= DATE_INF || e <= DATE_NEG_INF { fail pg_err("22008", "cannot subtract infinite dates") }
+                .Some(.Int(d - e))
+            }
             _ => .None
         }
-        .Int(n) => match rv { .Date(d) if op is .Add => .Some(.Date(d + n)), _ => .None }
+        .Int(n) => match rv { .Date(d) if op is .Add => .Some(shift_date(d, n)?), _ => .None }
         _ => .None
     }
 }
@@ -346,7 +358,7 @@ priv fn eval_arith(op: BinOp, lv0: Value, rv0: Value) -> Value fails { PgError }
     if (lv0 is .Num(_) || rv0 is .Num(_)) && (op is .Add || op is .Sub || op is .Mul) && small_num(lv0) is .Some(x) && small_num(rv0) is .Some(y) {
         if small_arith(if op is .Add { 0 } else if op is .Sub { 1 } else { 2 }, x, y) is .Some(t) { return .Num(t) }
     }
-    if temporal_arith(op, lv0, rv0) is .Some(tv) { return tv }
+    if temporal_arith(op, lv0, rv0)? is .Some(tv) { return tv }
     // An untyped literal takes the type of the other operand.
     let lv = if lv0 is .Text(s) && !(rv0 is .Text(_)) && canonical_numeric(s) is .Some(n) { if (try std.num.parse_i64(n)).ok() is .Some(i) { Value.Int(i) } else { Value.Num(n) } } else { lv0.clone() }
     let rv = if rv0 is .Text(s) && !(lv0 is .Text(_)) && canonical_numeric(s) is .Some(n) { if (try std.num.parse_i64(n)).ok() is .Some(i) { Value.Int(i) } else { Value.Num(n) } } else { rv0.clone() }
@@ -359,15 +371,17 @@ priv fn eval_arith(op: BinOp, lv0: Value, rv0: Value) -> Value fails { PgError }
     if lv is .Float(_) || rv is .Float(_) {
         let a = lv.as_f64() ?? 0.0
         let b = rv.as_f64() ?? 0.0
-        return match op {
-            .Add => .Float(a + b)
-            .Sub => .Float(a - b)
-            .Mul => .Float(a * b)
+        let r = match op {
+            .Add => a + b
+            .Sub => a - b
+            .Mul => a * b
             _ => {
-                if b == 0.0 { fail pg_err("22012", "division by zero") }
-                .Float(if op is .Div { a / b } else { a % b })
+                if b == 0.0 && a == a { fail pg_err("22012", "division by zero") }
+                if op is .Div { a / b } else { a % b }
             }
         }
+        if r - r != 0.0 && a - a == 0.0 && b - b == 0.0 { fail pg_err("22003", "value out of range: overflow") }
+        return .Float(r)
     }
     let a = lv.as_dec() ?? Dec {}
     let b = rv.as_dec() ?? Dec {}
@@ -397,10 +411,10 @@ priv fn eval_bin_nonnull(op: BinOp, lv: Value, rv: Value) -> Value fails { PgErr
         .Le => .Bool(!(cmp_values(lv, rv)? is .Greater))
         .Gt => .Bool(cmp_values(lv, rv)? is .Greater)
         .Ge => .Bool(!(cmp_values(lv, rv)? is .Less))
-        .RegexMatch => .Bool(regex_match(lv.to_owned_str(), rv.to_owned_str(), false))
-        .RegexIMatch => .Bool(regex_match(lv.to_owned_str(), rv.to_owned_str(), true))
-        .RegexNotMatch => .Bool(!regex_match(lv.to_owned_str(), rv.to_owned_str(), false))
-        .RegexNotIMatch => .Bool(!regex_match(lv.to_owned_str(), rv.to_owned_str(), true))
+        .RegexMatch => .Bool(regex_match(lv.to_owned_str(), rv.to_owned_str(), false)?)
+        .RegexIMatch => .Bool(regex_match(lv.to_owned_str(), rv.to_owned_str(), true)?)
+        .RegexNotMatch => .Bool(!regex_match(lv.to_owned_str(), rv.to_owned_str(), false)?)
+        .RegexNotIMatch => .Bool(!regex_match(lv.to_owned_str(), rv.to_owned_str(), true)?)
         .Add | .Sub | .Mul | .Div | .Mod => eval_arith(op, lv, rv)?
         _ => .Null
     }
@@ -429,6 +443,11 @@ priv fn re_atom_end(p: [u8], pos: u64) -> u64 {
         if i < p.len() && p[i] == '^' { i += 1 }
         if i < p.len() && p[i] == ']' { i += 1 }
         while i < p.len() {
+            if p[i] == '[' && i + 1 < p.len() && p[i + 1] == ':' {
+                let to = i + 2
+                while to + 1 < p.len() && !(p[to] == ':' && p[to + 1] == ']') { to += 1 }
+                if to + 1 < p.len() { i = to + 2; continue }
+            }
             if p[i] == '\\' && i + 1 < p.len() { i += 2; continue }
             if p[i] == ']' { return i + 1 }
             i += 1
@@ -520,42 +539,73 @@ priv fn re_find_alt(p: [u8], start: u64, end: u64) -> Option<u64> {
     .None
 }
 
-priv fn re_match_class(cls: [u8], ch: u8, ci: bool) -> bool {
+priv fn re_fold(c: u32, ci: bool) -> u32 {
+    if !ci { return c }
+    if c < 128 { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+    let b = std.bytes.Bytes.with_capacity(4)
+    push_code_point(mut b, c)
+    let l = std.text.lower(b.to_str() ?? "")
+    if l.len() == 0 { c } else { code_point(l, 0).0 }
+}
+
+/// What `\\d`, `\\w` and so on say about a character; None for an ordinary escaped one.
+priv fn re_escape(esc: u8, c: u32) -> Option<bool> {
+    let b: u8 = if c < 128 { c.to_u8() } else { 0 }
+    match esc {
+        'd' => .Some(re_is_digit(b))
+        'D' => .Some(!re_is_digit(b))
+        'w' => .Some(is_word_char(c))
+        'W' => .Some(!is_word_char(c))
+        's' => .Some(re_is_space(b))
+        'S' => .Some(!re_is_space(b))
+        'n' => .Some(b == '\n')
+        't' => .Some(b == '\t')
+        'r' => .Some(b == '\r')
+        _ => .None
+    }
+}
+
+priv fn re_named_class(name: [u8], c: u32) -> bool {
+    let b: u8 = if c < 128 { c.to_u8() } else { 0 }
+    let letter = (c >= 128 && is_word_char(c)) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+    if name == b"alpha" { letter }
+    else if name == b"digit" { re_is_digit(b) }
+    else if name == b"alnum" { letter || re_is_digit(b) }
+    else if name == b"space" { re_is_space(b) || b == 11 || b == 12 }
+    else if name == b"upper" { b >= 'A' && b <= 'Z' }
+    else if name == b"lower" { b >= 'a' && b <= 'z' }
+    else if name == b"punct" { b > 32 && b < 127 && !letter && !re_is_digit(b) }
+    else if name == b"xdigit" { re_is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+    else { false }
+}
+
+priv fn re_match_class(cls: [u8], ch0: u32, ci: bool) -> bool {
+    let ch = re_fold(ch0, ci)
     let i: u64 = 0
     let neg = false
     if i < cls.len() && cls[i] == '^' { neg = true; i += 1 }
     let matched = false
     while i < cls.len() {
-        let lo = cls[i]
-        if lo == '\\' && i + 1 < cls.len() {
-            let esc = cls[i + 1]
+        if cls[i] == '[' && i + 1 < cls.len() && cls[i + 1] == ':' {
+            let to = i + 2
+            while to + 1 < cls.len() && !(cls[to] == ':' && cls[to + 1] == ']') { to += 1 }
+            if to + 1 < cls.len() { if re_named_class(cls[i + 2..to], ch0) { matched = true }; i = to + 2; continue }
+        }
+        let (lo, n) = code_point(cls, i)
+        if cls[i] == '\\' && i + 1 < cls.len() {
+            let hit = re_escape(cls[i + 1], ch0) ?? (re_fold(cls[i + 1].to_u32(), ci) == ch)
             i += 2
-            let hit = match esc {
-                'd' => re_is_digit(ch)
-                'D' => !re_is_digit(ch)
-                'w' => re_is_word(ch)
-                'W' => !re_is_word(ch)
-                's' => re_is_space(ch)
-                'S' => !re_is_space(ch)
-                'n' => ch == '\n'
-                't' => ch == '\t'
-                'r' => ch == '\r'
-                _ => re_char_eq(ch, esc, ci)
-            }
             if hit { matched = true }
             continue
         }
-        if i + 2 < cls.len() && cls[i + 1] == '-' {
-            let hi = cls[i + 2]
-            i += 3
-            let c_cmp = if ci { ascii_lower_byte(ch) } else { ch }
-            let lo_cmp = if ci { ascii_lower_byte(lo) } else { lo }
-            let hi_cmp = if ci { ascii_lower_byte(hi) } else { hi }
-            if c_cmp >= lo_cmp && c_cmp <= hi_cmp { matched = true }
+        if i + n + 1 < cls.len() && cls[i + n] == '-' {
+            let (hi, m) = code_point(cls, i + n + 1)
+            i += n + 1 + m
+            if ch >= re_fold(lo, ci) && ch <= re_fold(hi, ci) { matched = true }
             continue
         }
-        if re_char_eq(ch, lo, ci) { matched = true }
-        i += 1
+        if ch == re_fold(lo, ci) { matched = true }
+        i += n
     }
     if neg { !matched } else { matched }
 }
@@ -564,32 +614,27 @@ priv fn re_match_atom_once(p: [u8], a_start: u64, a_end: u64, s: [u8], sp: u64, 
     if a_start >= a_end || sp >= s.len() { return .None }
     let c = p[a_start]
     let ch = s[sp]
-    if c == '.' { return .Some(sp + 1) }
+    let n = char_len_at(s, sp)
+    if c == '.' { return .Some(sp + n) }
+    // Letters outside of ASCII are compared by their bytes, one after the other, like all others.
     if c == '\\' && a_start + 1 < a_end {
         let esc = p[a_start + 1]
-        let ok = match esc {
-            'd' => re_is_digit(ch)
-            'D' => !re_is_digit(ch)
-            'w' => re_is_word(ch)
-            'W' => !re_is_word(ch)
-            's' => re_is_space(ch)
-            'S' => !re_is_space(ch)
-            'n' => ch == '\n'
-            't' => ch == '\t'
-            'r' => ch == '\r'
-            _ => re_char_eq(ch, esc, ci)
-        }
-        return if ok { .Some(sp + 1) } else { .None }
+        if re_escape(esc, code_point(s, sp).0) is .Some(ok) { return if ok { .Some(sp + n) } else { .None } }
+        return if re_char_eq(ch, esc, ci) { .Some(sp + 1) } else { .None }
     }
     if c == '[' {
         let inner_end = if a_end > a_start + 1 && p[a_end - 1] == ']' { a_end - 1 } else { a_end }
-        return if re_match_class(p[a_start + 1..inner_end], ch, ci) { .Some(sp + 1) } else { .None }
+        return if re_match_class(p[a_start + 1..inner_end], code_point(s, sp).0, ci) { .Some(sp + n) } else { .None }
     }
     if re_char_eq(ch, c, ci) { .Some(sp + 1) } else { .None }
 }
 
+/// Steps after which a pattern counts as too complex for its text.
+const RE_STEPS: u64 = 2_000_000
+
 priv fn re_match_seq(p: [u8], ps: u64, pe: u64, s: [u8], sp: u64, ci: bool, depth: u64, mut steps: u64) -> Option<u64> {
-    if depth > 64 || steps > 200_000 { return .None }
+    // Giving up is reported by regex_match.
+    if depth > 64 || steps > RE_STEPS { steps = RE_STEPS + 1; return .None }
     steps += 1
     if re_find_alt(p, ps, pe) is .Some(bar) {
         if re_match_seq(p, ps, bar, s, sp, ci, depth + 1, mut steps) is .Some(ep) { return .Some(ep) }
@@ -668,18 +713,18 @@ priv fn re_match_seq(p: [u8], ps: u64, pe: u64, s: [u8], sp: u64, ci: bool, dept
 }
 
 /// Pure-Blood POSIX/PG-compatible regex matcher (`^`, `$`, `.`, `|`, `(...)`, `[...]`, `\d/\w/\s`, quantifiers).
-pub fn regex_match(text: str, pat: str, ci: bool) -> bool {
+pub fn regex_match(text: str, pat: str, ci: bool) -> bool fails { PgError } {
     let steps: u64 = 0
     if pat.len() == 0 { return true }
-    let anchored_start = pat.byte(0) == '^'
-    if anchored_start {
-        return re_match_seq(pat, 0, pat.len(), text, 0, ci, 0, mut steps).is_some()
-    }
-    for sp in 0..=text.len() {
+    let anchored_start = pat.byte(0) == '^' && re_find_alt(pat, 0, pat.len()) is .None
+    let sp: u64 = 0
+    loop {
         if re_match_seq(pat, 0, pat.len(), text, sp, ci, 0, mut steps).is_some() { return true }
-        if steps > 200_000 { return false }
+        // Without an answer in reasonable time there is none; "no match" would be a guess.
+        if steps > RE_STEPS { fail pg_err("2201B", "regular expression is too complex") }
+        if anchored_start || sp >= text.len() { return false }
+        sp += char_len_at(text, sp)
     }
-    false
 }
 
 priv fn pg_format_type(oid: i64) -> str {
@@ -713,7 +758,7 @@ priv fn pg_format_type(oid: i64) -> str {
 
 priv fn format_size_pretty(bytes: i64) -> str {
     let neg = bytes < 0
-    let b = if neg { -bytes } else { bytes }
+    let b = if bytes == std.i64.MIN { std.i64.MAX } else if neg { -bytes } else { bytes }
     let pre = if neg { "-" } else { "" }
     if b < 10240 { "${pre}${b} bytes" }
     else if b < 10 * 1024 * 1024 { "${pre}${b / 1024} kB" }
@@ -723,7 +768,7 @@ priv fn format_size_pretty(bytes: i64) -> str {
 
 priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, params: [Value]) -> Value fails { PgError } {
     if name == "version" {
-        return .Text("PostgreSQL 17.2 (bloodpg 0.1.0, pure Blood PAX/MVCC engine)")
+        return .Text("PostgreSQL 17.2 (bloodpg 0.2.0, pure Blood PAX/MVCC engine)")
     }
     if name == "current_database" || name == "current_catalog" { return .Text("postgres") }
     if name == "current_schema" { return .Text("public") }
@@ -732,7 +777,6 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         return .Text(if incl { "{pg_catalog,public}" } else { "{public}" })
     }
     if name == "current_user" || name == "session_user" || name == "user" { return .Text("postgres") }
-    if name == "pg_backend_pid" { return .Int(1) }
     if name == "pg_my_temp_schema" { return .Int(0) }
     if name == "pg_is_in_recovery" { return .Bool(false) }
     if name == "inet_server_addr" { return .Text("127.0.0.1") }
@@ -754,7 +798,7 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         return .Bool(true)
     }
     if name == "pg_relation_is_publishable" { return .Bool(false) }
-    if name == "pg_get_statisticsobjdef_columns" || name == "array_upper" || name == "array_lower" || name == "array_elem" {
+    if name == "pg_get_statisticsobjdef_columns" {
         return .Null
     }
     if name == "has_database_privilege" || name == "has_table_privilege" || name == "has_schema_privilege" || name == "has_function_privilege" {
@@ -852,13 +896,6 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         }
         return .Text(raw)
     }
-    if name == "array_length" && args.len() >= 1 {
-        let av = eval_expr_env(args[0], row, env, params)?
-        if av is .Null { return .Null }
-        let raw = av.to_owned_str()
-        let .Some(elems) = array_elems(raw) else { return .Null }
-        return if elems.len() == 0 { .Null } else { .Int(elems.len().to_i64()) }
-    }
     if name == "coalesce" {
         for a in args {
             let v = eval_expr_env(a, row, env, params)?
@@ -880,209 +917,6 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         let v = eval_expr_env(args[0], row, env, params)?
         if v is .Null { return .Null }
         return .Int((v.to_owned_str().len() * 8).to_i64())
-    }
-    if name == "upper" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        return .Text(to_ascii_upper(v.to_owned_str()))
-    }
-    if name == "lower" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        return .Text(to_ascii_lower(v.to_owned_str()))
-    }
-    if name == "initcap" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        let s = v.to_owned_str()
-        let out = std.bytes.Bytes.with_capacity(s.len())
-        let cap = true
-        for i in 0..s.len() {
-            let b = s.byte(i)
-            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
-                out.push_byte(if cap { if b >= 'a' && b <= 'z' { b - 32 } else { b } } else { ascii_lower_byte(b) })
-                cap = false
-            } else if re_is_digit(b) {
-                out.push_byte(b)
-                cap = false
-            } else {
-                out.push_byte(b)
-                cap = true
-            }
-        }
-        return .Text(out.to_str() ?? s)
-    }
-    if (name == "trim" || name == "btrim" || name == "ltrim" || name == "rtrim") && args.len() >= 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        let s = v.to_owned_str()
-        if args.len() == 1 && (name == "trim" || name == "btrim") { return .Text(s.trim()) }
-        let chars: str = if args.len() >= 2 {
-            let cv = eval_expr_env(args[1], row, env, params)?
-            if cv is .Null { return .Null }
-            cv.to_owned_str()
-        } else { " \t\n\r" }
-        let start: u64 = 0
-        let end: u64 = s.len()
-        if name != "rtrim" {
-            while start < end && chars.contains(s[start..start + 1]) { start += 1 }
-        }
-        if name != "ltrim" {
-            while end > start && chars.contains(s[end - 1..end]) { end -= 1 }
-        }
-        return .Text(s[start..end].clone())
-    }
-    if name == "left" && args.len() == 2 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        let n = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
-        if v is .Null { return .Null }
-        let s = v.to_owned_str()
-        let len = s.len().to_i64()
-        let take = if n >= 0 { if n > len { len } else { n } } else { let t = len + n; if t < 0 { 0 } else { t } }
-        return .Text(s[0..take.to_u64()].clone())
-    }
-    if name == "right" && args.len() == 2 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        let n = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
-        if v is .Null { return .Null }
-        let s = v.to_owned_str()
-        let len = s.len().to_i64()
-        let take = if n >= 0 { if n > len { len } else { n } } else { let t = len + n; if t < 0 { 0 } else { t } }
-        let start = (len - take).to_u64()
-        return .Text(s[start..s.len()].clone())
-    }
-    if (name == "lpad" || name == "rpad") && args.len() >= 2 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        let target_i = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
-        if v is .Null { return .Null }
-        if target_i <= 0 { return .Text("") }
-        let target = target_i.to_u64()
-        let s = v.to_owned_str()
-        if s.len() >= target { return .Text(s[0..target].clone()) }
-        let fill: str = if args.len() >= 3 {
-            let fv = eval_expr_env(args[2], row, env, params)?
-            if fv is .Null { return .Null }
-            let fs = fv.to_owned_str()
-            if fs.len() == 0 { " " } else { fs }
-        } else { " " }
-        let need = target - s.len()
-        let out = std.bytes.Bytes.with_capacity(target)
-        if name == "rpad" { out.push_str(s) }
-        let fi: u64 = 0
-        while fi < need {
-            out.push_byte(fill.byte(fi % fill.len()))
-            fi += 1
-        }
-        if name == "lpad" { out.push_str(s) }
-        return .Text(out.to_str() ?? s)
-    }
-    if name == "repeat" && args.len() == 2 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        let cnt = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
-        if v is .Null { return .Null }
-        if cnt <= 0 { return .Text("") }
-        let s = v.to_owned_str()
-        let out: str = ""
-        for _ in 0..cnt.to_u64() { out.push(s) }
-        return .Text(move out)
-    }
-    if name == "reverse" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        let s = v.to_owned_str()
-        let out = std.bytes.Bytes.with_capacity(s.len())
-        let i = s.len()
-        while i > 0 { i -= 1; out.push_byte(s.byte(i)) }
-        return .Text(out.to_str() ?? s)
-    }
-    if name == "split_part" && args.len() == 3 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        let d = eval_expr_env(args[1], row, env, params)?
-        let fld = eval_expr_env(args[2], row, env, params)?.as_i64() ?? 0
-        if v is .Null || d is .Null { return .Null }
-        if fld <= 0 { fail pg_err("22023", "field position must be greater than zero") }
-        let s = v.to_owned_str()
-        let sep = d.to_owned_str()
-        if sep.len() == 0 { return .Text(if fld == 1 { s } else { "" }) }
-        let parts = s.split(sep)
-        let idx = (fld - 1).to_u64()
-        return .Text(if idx < parts.len() { parts[idx].clone() } else { "" })
-    }
-    if (name == "strpos" || name == "position") && args.len() == 2 {
-        let s = eval_expr_env(args[0], row, env, params)?
-        let sub = eval_expr_env(args[1], row, env, params)?
-        if s is .Null || sub is .Null { return .Null }
-        let hs = s.to_owned_str()
-        let nd = sub.to_owned_str()
-        if nd.len() == 0 { return .Int(1) }
-        return .Int(match try hs.find(nd) { .Ok(pos) => (pos + 1).to_i64(), .Err(_) => 0 })
-    }
-    if name == "ascii" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        let s = v.to_owned_str()
-        return .Int(if s.len() > 0 { s.byte(0).to_i64() } else { 0 })
-    }
-    if name == "chr" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        let n = v.as_i64() ?? 0
-        if n <= 0 || n > 127 { return .Text("") }
-        let b = std.bytes.Bytes.with_capacity(1)
-        b.push_byte(n.to_u8())
-        return .Text(b.to_str() ?? "")
-    }
-    if name == "starts_with" && args.len() == 2 {
-        let a = eval_expr_env(args[0], row, env, params)?
-        let b = eval_expr_env(args[1], row, env, params)?
-        if a is .Null || b is .Null { return .Null }
-        return .Bool(a.to_owned_str().starts_with(b.to_owned_str()))
-    }
-    if name == "ends_with" && args.len() == 2 {
-        let a = eval_expr_env(args[0], row, env, params)?
-        let b = eval_expr_env(args[1], row, env, params)?
-        if a is .Null || b is .Null { return .Null }
-        return .Bool(a.to_owned_str().ends_with(b.to_owned_str()))
-    }
-    if name == "quote_ident" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        let s = v.to_owned_str()
-        return .Text("\"${s.replace("\"", "\"\"")}\"")
-    }
-    if name == "quote_literal" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        let s = v.to_owned_str()
-        return .Text("'${s.replace("'", "''")}'")
-    }
-    if name == "to_hex" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        let n = (v.as_i64() ?? 0).to_u64()
-        if n == 0 { return .Text("0") }
-        let hex = "0123456789abcdef"
-        let tmp: Vec<u8> = []
-        while n > 0 { tmp.push(hex.byte(n & 15)); n = n >> 4 }
-        let out = std.bytes.Bytes.with_capacity(tmp.len())
-        let i = tmp.len()
-        while i > 0 { i -= 1; out.push_byte(tmp[i]) }
-        return .Text(out.to_str() ?? "0")
-    }
-    if (name == "substr" || name == "substring") && args.len() >= 2 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        let start = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 1
-        if v is .Null { return .Null }
-        let s = v.to_owned_str()
-        let from: u64 = if start > 1 { (start - 1).to_u64() } else { 0 }
-        if from >= s.len() { return .Text("") }
-        let end: u64 = if args.len() >= 3 {
-            let l = eval_expr_env(args[2], row, env, params)?.as_i64() ?? 0
-            if l <= 0 { return .Text("") }
-            let e = from + l.to_u64()
-            if e > s.len() { s.len() } else { e }
-        } else { s.len() }
-        return .Text(s[from..end].clone())
     }
     if name == "concat" {
         let out: str = ""
@@ -1108,173 +942,7 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
         }
         return .Text(move out)
     }
-    if name == "replace" && args.len() == 3 {
-        let s = eval_expr_env(args[0], row, env, params)?
-        let from = eval_expr_env(args[1], row, env, params)?
-        let to = eval_expr_env(args[2], row, env, params)?
-        if s is .Null || from is .Null || to is .Null { return .Null }
-        return .Text(s.to_owned_str().replace(from.to_owned_str(), to.to_owned_str()))
-    }
-    if name == "abs" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        return match v {
-            .Int(n) => .Int(if n < 0 { -n } else { n })
-            .Float(f) => .Float(f.abs())
-            .Num(s) => { let d = Dec.parse(s) ?? Dec {}; .Num(if d.neg { d.negate().to_text() } else { s.clone() }) }
-            _ => .Null
-        }
-    }
-    if name == "sign" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        return match v {
-            .Int(n) => .Int(if n < 0 { -1 } else if n > 0 { 1 } else { 0 })
-            .Float(f) => .Float(if f < 0.0 { -1.0 } else if f > 0.0 { 1.0 } else { 0.0 })
-            .Num(s) => { let d = Dec.parse(s) ?? Dec {}; .Num(if d.is_zero() { "0" } else if d.neg { "-1" } else { "1" }) }
-            _ => .Null
-        }
-    }
-    if name == "floor" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        return match v {
-            .Int(n) => .Int(n)
-            .Float(f) => .Float(f.floor())
-            .Num(s) => .Num((Dec.parse(s) ?? Dec {}).floor().to_text())
-            _ => .Null
-        }
-    }
-    if (name == "ceil" || name == "ceiling") && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        return match v {
-            .Int(n) => .Int(n)
-            .Float(f) => .Float(f.ceil())
-            .Num(s) => .Num((Dec.parse(s) ?? Dec {}).ceil().to_text())
-            _ => .Null
-        }
-    }
-    if name == "round" && args.len() >= 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        if !(v is .Float(_)) || args.len() >= 2 {
-            let places = if args.len() >= 2 { eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0 } else { 0 }
-            let .Some(d) = v.as_dec() else { fail pg_err("42883", "function round needs a number") }
-            return .Num(d.round(places).to_text())
-        }
-        let x = v.as_f64() ?? 0.0
-        if args.len() >= 2 {
-            let d = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
-            let scale = std.f64.pow(10.0, d.to_f64())
-            return .Float((x * scale).round() / scale)
-        }
-        return .Float(x.round())
-    }
-    if name == "trunc" && args.len() >= 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        if !(v is .Float(_)) || args.len() >= 2 {
-            let places = if args.len() >= 2 { eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0 } else { 0 }
-            let .Some(d) = v.as_dec() else { fail pg_err("42883", "function trunc needs a number") }
-            return .Num(d.trunc(places).to_text())
-        }
-        let x = v.as_f64() ?? 0.0
-        if args.len() >= 2 {
-            let d = eval_expr_env(args[1], row, env, params)?.as_i64() ?? 0
-            let scale = std.f64.pow(10.0, d.to_f64())
-            return .Float((x * scale).trunc() / scale)
-        }
-        return .Float(x.trunc())
-    }
-    if name == "sqrt" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        return .Float((v.as_f64() ?? 0.0).sqrt())
-    }
-    if name == "cbrt" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        return .Float((v.as_f64() ?? 0.0).cbrt())
-    }
-    if (name == "power" || name == "pow") && args.len() == 2 {
-        let a = eval_expr_env(args[0], row, env, params)?
-        let b = eval_expr_env(args[1], row, env, params)?
-        if a is .Null || b is .Null { return .Null }
-        return .Float(std.f64.pow(a.as_f64() ?? 0.0, b.as_f64() ?? 0.0))
-    }
-    if name == "ln" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        return .Float((v.as_f64() ?? 0.0).ln())
-    }
-    if (name == "log" || name == "log10") && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        return .Float((v.as_f64() ?? 0.0).log10())
-    }
-    if name == "log" && args.len() == 2 {
-        let b = eval_expr_env(args[0], row, env, params)?
-        let x = eval_expr_env(args[1], row, env, params)?
-        if b is .Null || x is .Null { return .Null }
-        return .Float((x.as_f64() ?? 0.0).ln() / (b.as_f64() ?? 1.0).ln())
-    }
-    if name == "exp" && args.len() == 1 {
-        let v = eval_expr_env(args[0], row, env, params)?
-        if v is .Null { return .Null }
-        return .Float((v.as_f64() ?? 0.0).exp())
-    }
     if name == "pi" { return .Float(std.f64.PI) }
-    if name == "sin" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).sin()) } }
-    if name == "cos" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).cos()) } }
-    if name == "tan" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).tan()) } }
-    if name == "asin" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).asin()) } }
-    if name == "acos" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).acos()) } }
-    if name == "atan" && args.len() == 1 { let v = eval_expr_env(args[0], row, env, params)?; return if v is .Null { .Null } else { .Float((v.as_f64() ?? 0.0).atan()) } }
-    if name == "atan2" && args.len() == 2 {
-        let a = eval_expr_env(args[0], row, env, params)?
-        let b = eval_expr_env(args[1], row, env, params)?
-        return if a is .Null || b is .Null { .Null } else { .Float(std.f64.atan2(a.as_f64() ?? 0.0, b.as_f64() ?? 0.0)) }
-    }
-    if name == "div" && args.len() == 2 {
-        let a = eval_expr_env(args[0], row, env, params)?
-        let b = eval_expr_env(args[1], row, env, params)?
-        if a is .Null || b is .Null { return .Null }
-        let bi = b.as_i64() ?? 0
-        if bi == 0 { fail pg_err("22012", "division by zero") }
-        return .Int((a.as_i64() ?? 0) / bi)
-    }
-    if name == "extract" && args.len() == 2 {
-        let fld = to_ascii_lower(eval_expr_env(args[0], row, env, params)?.to_owned_str())
-        let v = eval_expr_env(args[1], row, env, params)?
-        if v is .Null { return .Null }
-        let s = v.to_owned_str()
-        if fld == "epoch" {
-            let us = match v { .Ts(u) | .TsTz(u) => u, .Date(d) => d * 86_400_000_000, _ => parse_iso_timestamp_us(s) }
-            return .Num(Dec.from_i64(us).mul(Dec.parse("0.000001") ?? Dec {}).to_text())
-        }
-        if fld == "year" && s.len() >= 4 { return .Int((try std.num.parse_i64(s[0..4])).ok() ?? 0) }
-        if fld == "month" && s.len() >= 7 { return .Int((try std.num.parse_i64(s[5..7])).ok() ?? 0) }
-        if fld == "day" && s.len() >= 10 { return .Int((try std.num.parse_i64(s[8..10])).ok() ?? 0) }
-        if fld == "hour" && s.len() >= 13 { return .Int((try std.num.parse_i64(s[11..13])).ok() ?? 0) }
-        if fld == "minute" && s.len() >= 16 { return .Int((try std.num.parse_i64(s[14..16])).ok() ?? 0) }
-        if fld == "second" && s.len() >= 19 { return .Int((try std.num.parse_i64(s[17..19])).ok() ?? 0) }
-        return .Int(0)
-    }
-    if name == "date_trunc" && args.len() == 2 {
-        let fld = to_ascii_lower(eval_expr_env(args[0], row, env, params)?.to_owned_str())
-        let v = eval_expr_env(args[1], row, env, params)?
-        if v is .Null { return .Null }
-        let ty: TypeId = if v is .Ts(_) { .Timestamp } else { .Timestamptz }
-        let s = coerce_value(v, .Timestamp)?.to_owned_str()
-        if s.len() < 19 { return coerce_value(v, ty)? }
-        let cut: str = match fld {
-            "year" => "${s[0..4]}-01-01"
-            "month" => "${s[0..7]}-01"
-            "day" => s[0..10].clone()
-            "hour" => "${s[0..13]}:00:00"
-            "minute" => "${s[0..16]}:00"
-            "second" => s[0..19].clone()
-            _ => fail pg_err_owned("0A000", "date_trunc unit \"$fld\" is not supported by bloodpg")
-        }
-        return coerce_value(.Text(cut), ty)?
-    }
     if name == "greatest" && args.len() > 0 {
         let best: Value = .Null
         for a in args {
@@ -1311,6 +979,7 @@ priv fn eval_scalar_fn(name: str, args: Vec<Expr>, row: [Value], env: RowEnv, pa
     }
     let vals: Vec<Value> = Vec.with_capacity(args.len())
     for a in args { vals.push(eval_expr_env(a, row, env, params)?) }
+    if scalar_function(name, vals)? is .Some(v) { return v }
     if ext_function(name, vals)? is .Some(v) { return v }
     // Catalog helpers that psql and drivers call for display only.
     if name.starts_with("pg_") && !name.starts_with("pg_advisory") && !name.starts_with("pg_try") { return .Null }
@@ -1345,6 +1014,9 @@ pub fn expr_needs_db(e: Expr) -> bool {
                 "gen_random_uuid" => hit = true
                 "uuid_generate_v4" => hit = true
                 "random" => hit = true
+                "pg_backend_pid" => hit = true
+                "pg_cancel_backend" => hit = true
+                "pg_terminate_backend" => hit = true
                 "pg_advisory_xact_lock" => hit = true
                 "pg_try_advisory_xact_lock" => hit = true
                 _ => ()
@@ -1423,6 +1095,7 @@ priv fn exec_select_corr(
     outer_row: [Value],
     dry: bool,
 ) -> QueryResult needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    db.sessions.check(sess.who)?
     let mark = sess.ctes.len()
     let fresh = sess.fresh
     // Without a transaction block the locks would end with the statement.
@@ -1489,6 +1162,7 @@ priv fn select_in_scope(
     for i in 0..sel.joins.len() { if sel.joins[i].right is .Lateral { .. } { laterals = i + 1 } }
     for i in laterals..sel.joins.len() { joins.push(sel.joins[i].clone()) }
     if laterals > 0 {
+        for j in sel.joins { if j.using.len() > 0 { fail pg_err("0A000", "USING together with LATERAL is not supported by bloodpg") } }
         // Everything up to the last LATERAL item becomes one FROM item with finished rows.
         let (lenv, lrows) = lateral_rows(db, mut sess, sel, laterals, params, outer_env, outer_row, dry)?
         env.append(lenv)
@@ -1503,7 +1177,18 @@ priv fn select_in_scope(
     let items: Vec<OutItem> = []
     for it in sel.items {
         match it {
-            .Star => { for i in 0..width { items.push(OutItem { expr: .Slot(i), name: scope.env.col_names[i].clone(), oid: scope.env.col_oids[i] }) } }
+            .Star => {
+                // Columns of USING come first, and once.
+                let hidden: Vec<bool> = Vec.filled(width, false)
+                for j in 0..joins.len() {
+                    for u in joins[j].using {
+                        let .Some(i) = scope.env.resolve(.None, u) else { continue }
+                        if !hidden[i] { hidden[i] = true; items.push(OutItem { expr: .Slot(i), name: scope.env.col_names[i].clone(), oid: scope.env.col_oids[i] }) }
+                        for k in srcs[j + 1].base..srcs[j + 1].base + srcs[j + 1].len { if ascii_eq_ci(scope.env.col_names[k], u) { hidden[k] = true } }
+                    }
+                }
+                for i in 0..width { if !hidden[i] { items.push(OutItem { expr: .Slot(i), name: scope.env.col_names[i].clone(), oid: scope.env.col_oids[i] }) } }
+            }
             .TableStar(t) => {
                 for i in 0..width {
                     if ascii_eq_ci(scope.env.col_tables[i], t) { items.push(OutItem { expr: .Slot(i), name: scope.env.col_names[i].clone(), oid: scope.env.col_oids[i] }) }
@@ -1516,6 +1201,8 @@ priv fn select_in_scope(
                     if sub.cols.len() > 0 { oid = sub.cols[0].1 }
                 }
                 let e = scope.prepare(db, mut sess, expr, dry)?
+                // A computed constant has lost its type: ask the expression it came from.
+                if oid == 0 && e is .Lit(_) && !(expr is .Lit(_)) { oid = expr_type(scope.bind_names(expr, false)?, scope.env.col_oids) }
                 if oid == 0 { oid = expr_type(e, scope.env.col_oids) }
                 let name = alias.clone() ?? column_label(expr)
                 items.push(OutItem { expr: e, name, oid })
@@ -1636,14 +1323,14 @@ priv fn select_in_scope(
             if slots_only { scan_limit = want; sorted = want != std.u64.MAX && order.len() > 0 }
         }
         if want == 0 && scan_limit == 0 { rows = [] } else {
-            let c = scan_source(db, srcs[0], pool, need, width, scan_order, scan_limit, off_n, if is_agg { .Some(agg.clone()) } else { .None }, project, my_tx, snap_ts)?
+            let c = scan_source(db, sess.who, srcs[0], pool, need, width, scan_order, scan_limit, off_n, if is_agg { .Some(agg.clone()) } else { .None }, project, my_tx, snap_ts)?
             projected = project.len() > 0
             rows = if is_agg { c.groups.finish(agg, width)? } else { c.rows }
         }
     } else {
         if srcs.len() == 0 { rows = [Vec.filled(0, .Null)] }
         else {
-            let last = ScanPlan { width, active: db.tx_mgr.active_snapshots(), project: project.clone(), agg: if is_agg && db_args.len() == 0 { .Some(agg.clone()) } else { .None } }
+            let last = ScanPlan { width, active: db.tx_mgr.active_snapshots(), who: sess.who, project: project.clone(), agg: if is_agg && db_args.len() == 0 { .Some(agg.clone()) } else { .None } }
             if !is_agg && plain && !db_exprs && want != std.u64.MAX && want > 0 {
                 let slots_only = true
                 for o in order { if o.expr is .Slot(s) { last.order.push(SortKey { slot: s, desc: o.desc, nulls_first: o.nulls_first }) } else { slots_only = false } }
@@ -2163,11 +1850,14 @@ pub fn expr_type(e: Expr, oids: Vec<u32>) -> u32 {
         .Unary { op, expr } => if op is .Not { 16 } else { expr_type(expr.view(), oids) }
         .Bin { op, left, right } => match op {
             .Add | .Sub | .Mul | .Div | .Mod => {
-                let a = wide_type(expr_type(left.view(), oids))
-                let b = wide_type(expr_type(right.view(), oids))
+                // Ask each side once: twice per level would double the work with every operator.
+                let l = expr_type(left.view(), oids)
+                let r = expr_type(right.view(), oids)
+                let a = wide_type(l)
+                let b = wide_type(r)
                 if a == 701 && (b == 20 || b == 1700 || b == 701) || b == 701 && (a == 20 || a == 1700) { 701 }
                 else if (a == 1700 || a == 20) && (b == 1700 || b == 20) {
-                    if a == 1700 || b == 1700 { 1700 } else if expr_type(left.view(), oids) == 20 || expr_type(right.view(), oids) == 20 { 20 } else { 23 }
+                    if a == 1700 || b == 1700 { 1700 } else if l == 20 || r == 20 { 20 } else { 23 }
                 }
                 else { 0 }
             }
@@ -2201,7 +1891,14 @@ pub fn expr_type(e: Expr, oids: Vec<u32>) -> u32 {
                 "hashtext" => 23
                 "hashtextextended" => 20
                 "pg_advisory_xact_lock" => 2278
-                "coalesce" => { for a in args { let t = expr_type(a, oids); if t != 0 { return t } }; 0 }
+                "power" | "pow" | "sqrt" | "cbrt" | "exp" | "ln" | "log" | "log10" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "atan2" | "pi" | "date_part" => 701
+                "extract" | "div" => 1700
+                "date_trunc" => if args.len() == 2 && expr_type(args[1], oids) == 1114 { 1114 } else { 1184 }
+                "array_elem" => { let el = array_elem_oid(first); if el == 0 { 25 } else { el } }
+                "starts_with" | "ends_with" => 16
+                "chr" | "to_hex" | "quote_ident" | "quote_literal" => 25
+                "cardinality" | "array_lower" | "array_upper" | "pg_backend_pid" => 23
+                "coalesce" => { if first != 0 { return first }; for i in 1..args.len() { let t = expr_type(args[i], oids); if t != 0 { return t } }; 0 }
                 "nullif" => first
                 "greatest" => first
                 "least" => first
@@ -2381,7 +2078,10 @@ priv fn load_table_ref(
             let n = bounds[0]
             while (step > 0 && n <= bounds[1]) || (step < 0 && n >= bounds[1]) {
                 rows.push([.Int(n)])
-                n += step
+                if rows.len() % 65_536 == 0 { db.sessions.check(sess.who)? }
+                // The end of the 64-bit range ends the series.
+                let .Ok(next) = try std.i64.checked_add(n, step) else { break }
+                n = next
             }
             (env, rows)
         }
@@ -2405,22 +2105,23 @@ priv fn load_table_ref(
     }
 }
 
-priv fn scan_source(db: Database, s: Source, conj: Vec<Expr>, need: Vec<bool>, width: u64, order: Vec<SortKey>, limit: u64, skip: u64, agg: Option<AggPlan>, project: Vec<Expr>, my_tx: u64, snap: u64) -> Collected needs { std.tasks.Tasks } fails { PgError } {
+priv fn scan_source(db: Database, who: u64, s: Source, conj: Vec<Expr>, need: Vec<bool>, width: u64, order: Vec<SortKey>, limit: u64, skip: u64, agg: Option<AggPlan>, project: Vec<Expr>, my_tx: u64, snap: u64) -> Collected needs { std.tasks.Tasks } fails { PgError } {
     let .Some(t) = db.get_table_by_id(s.schema.id) else { fail pg_err_owned("42P01", "relation \"${s.table}\" does not exist") }
     let p = ScanPlan.new(s.schema, s.cols, s.base, width, conj, need, order, limit)
     p.agg = agg.clone()
     p.skip = skip
     p.project = project.clone()
     p.active = db.tx_mgr.active_snapshots()
-    let r = try run_scan(t, s.schema, p, conj, my_tx, snap)
+    p.who = who
+    let r = try run_scan(db.sessions, t, s.schema, p, conj, my_tx, snap)
     Table.release(move t)
     r?
 }
 
 /// Rows of one FROM item that pass its own filter, in full width.
-priv fn load_source(db: Database, mut s: Source, need: Vec<bool>, width: u64, my_tx: u64, snap: u64) -> Vec<Vec<Value>> needs { std.tasks.Tasks } fails { PgError } {
+priv fn load_source(db: Database, who: u64, mut s: Source, need: Vec<bool>, width: u64, my_tx: u64, snap: u64) -> Vec<Vec<Value>> needs { std.tasks.Tasks } fails { PgError } {
     if s.table.len() > 0 {
-        let c = scan_source(db, s, s.filter, need, width, [], std.u64.MAX, 0, .None, [], my_tx, snap)?
+        let c = scan_source(db, who, s, s.filter, need, width, [], std.u64.MAX, 0, .None, [], my_tx, snap)?
         return c.rows
     }
     let rows = std.mem.replace(mut s.rows, [])
@@ -2509,14 +2210,15 @@ priv fn join_step(db: Database, mut srcs: Vec<Source>, at: u64, move rows0: Vec<
         let .Some(t) = db.get_table_by_id(srcs[at].schema.id) else { fail pg_err_owned("42P01", "relation \"${srcs[at].table}\" does not exist") }
         let p = ScanPlan.new(srcs[at].schema, srcs[at].cols, srcs[at].base, width, srcs[at].filter, need, [], std.u64.MAX)
         p.active = sink.active
+        p.who = sink.who
         p.probe.push(ProbeStage { join: j, build: rows, sink: sink.clone() })
-        let r = try run_scan(t, srcs[at].schema, p, srcs[at].filter, my_tx, snap)
+        let r = try run_scan(db.sessions, t, srcs[at].schema, p, srcs[at].filter, my_tx, snap)
         Table.release(move t)
         let c = r?
         if sink.order.len() > 0 && sink.limit != std.u64.MAX { c.trim(sink) }
         return c
     }
-    let right = load_source(db, mut srcs[at], need, width, my_tx, snap)?
+    let right = load_source(db, sink.who, mut srcs[at], need, width, my_tx, snap)?
     let keys: Vec<(u64, u64)> = []
     let extra: u64 = 0
     for (l, r) in pairs {
@@ -2530,13 +2232,13 @@ priv fn join_step(db: Database, mut srcs: Vec<Source>, at: u64, move rows0: Vec<
     let fill: Vec<u64> = []
     for k in 0..srcs[at].len { fill.push(srcs[at].base + k) }
     // Rows with temporary columns are not what `sink` expects: cut them first.
-    let first = if extra > 0 { ScanPlan { width: width + extra, active: sink.active } } else { sink.clone() }
+    let first = if extra > 0 { ScanPlan { width: width + extra, active: sink.active, who: sink.who } } else { sink.clone() }
     let c: Collected = if inner && keys.len() > 0 && right.len() > rows.len() {
         // The hash table belongs on the smaller side.
         let swapped: Vec<(u64, u64)> = []
         for (a, b) in keys { swapped.push((b, a)) }
-        join_rows(right, move rows, taken, swapped, rest, .Inner, first)?
-    } else { join_rows(rows, move right, fill, keys, rest, if inner { .Inner } else { kind }, first)? }
+        join_rows(db.sessions, right, move rows, taken, swapped, rest, .Inner, first)?
+    } else { join_rows(db.sessions, rows, move right, fill, keys, rest, if inner { .Inner } else { kind }, first)? }
     if extra == 0 { return c }
     let out = Collected.new()
     for i in 0..c.rows.len() {
@@ -2596,7 +2298,7 @@ priv fn join_sources(db: Database, mut srcs: Vec<Source>, joins: Vec<JoinClause>
         let most = last.limit + last.limit / 2 + 8
         while own && most <= srcs[d].total / 16 {
             let few = srcs.clone()
-            let first = scan_source(db, few[d], few[d].filter, need, width, last.order, most, 0, .None, [], my_tx, snap)?
+            let first = scan_source(db, last.who, few[d], few[d].filter, need, width, last.order, most, 0, .None, [], my_tx, snap)?
             let all = first.rows.len() < most
             let c = join_from(db, mut few, joins, ons, outer, solid, multi, d, move first.rows, true, need, width, last, my_tx, snap)?
             // Partners of rows further back come later in the result.
@@ -2610,14 +2312,14 @@ priv fn join_sources(db: Database, mut srcs: Vec<Source>, joins: Vec<JoinClause>
         let least = std.u64.MAX
         for k in 0..srcs.len() { let e = source_estimate(db, srcs[k]); if e < least { least = e; start = k } }
     }
-    let rows = load_source(db, mut srcs[start], need, width, my_tx, snap)?
+    let rows = load_source(db, last.who, mut srcs[start], need, width, my_tx, snap)?
     let narrow = srcs[start].filter.len() > 0
-    join_from(db, mut srcs, joins, ons, outer, solid, multi, start, move rows, narrow, need, width, if done { last } else { ScanPlan { width, active: last.active } }, my_tx, snap)?
+    join_from(db, mut srcs, joins, ons, outer, solid, multi, start, move rows, narrow, need, width, if done { last } else { ScanPlan { width, active: last.active, who: last.who } }, my_tx, snap)?
 }
 
 /// Join all other FROM items to the rows of item `start`; the last step passes its rows to `last`.
 priv fn join_from(db: Database, mut srcs: Vec<Source>, joins: Vec<JoinClause>, ons: Vec<Vec<Expr>>, outer: bool, solid: u64, multi: Vec<Expr>, start: u64, move rows0: Vec<Vec<Value>>, narrow0: bool, need: Vec<bool>, width: u64, last: ScanPlan, my_tx: u64, snap: u64) -> Collected needs { std.tasks.Tasks } fails { PgError } {
-    let through = ScanPlan { width, active: last.active }
+    let through = ScanPlan { width, active: last.active, who: last.who }
     let c = Collected.new()
     c.rows = rows0
     let joined = 1u64 << start
@@ -3455,6 +3157,8 @@ priv fn try_exec_fast_agg(
         } else { Table.release(move t); return .None }
     }
     if count_col is .Some(cc) && mm_col is .Some(mc) && cc != mc { Table.release(move t); return .None }
+    // One scan counts the values of one column only.
+    if count_col is .Some(cc) && val_col is .Some(vc) && cc != vc { Table.release(move t); return .None }
     if val_col is .None && mm_col is .None && count_col is .Some(ci) { val_col = .Some(ci) }
     let scan_col = val_col ?? (mm_col ?? (count_col ?? 0))
     let mm_scan = mm_col
@@ -3990,158 +3694,7 @@ priv fn eval_expr_corr(
             }
             if saw_null { .Null } else { .Bool(negated) }
         }
-        .Call { name, args, distinct: _, star_arg: _ } => {
-            if name == "current_database" || name == "current_catalog" { return .Text(db.db_name.clone()) }
-            if name == "current_user" || name == "session_user" || name == "user" { return .Text(sess.user.clone()) }
-            if name == "current_setting" && args.len() >= 1 {
-                let gname = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
-                let missing_ok = if args.len() >= 2 {
-                    eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?.as_bool() ?? false
-                } else { false }
-                if sess.get_guc(gname) is .Some(val) { return .Text(val) }
-                if missing_ok { return .Null }
-                fail pg_err_owned("42704", "unrecognized configuration parameter \"$gname\"")
-            }
-            if name == "set_config" && args.len() >= 2 {
-                let gname = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
-                let gval = eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?.to_owned_str()
-                sess.set_guc(gname, gval)
-                return .Text(gval)
-            }
-            if name == "pg_advisory_xact_lock" || name == "pg_try_advisory_xact_lock" {
-                if args.len() == 0 || args.len() > 2 { fail pg_err_owned("42883", "function $name with ${args.len()} arguments does not exist") }
-                let keys: Vec<i64> = []
-                for a in args {
-                    let v = eval_expr_corr(db, mut sess, a, row, env, outer_env, outer_row, params)?
-                    if v is .Null { return .Null }
-                    let .Some(n) = v.as_i64() else { fail pg_err("22P02", "advisory lock keys must be integers") }
-                    keys.push(n)
-                }
-                let key = if keys.len() == 2 { (keys[0] << 32) | (keys[1] & 0xFFFF_FFFF) } else { keys[0] }
-                let wait = name == "pg_advisory_xact_lock"
-                let got = advisory_lock(db, mut sess, keys.len() == 2, key, wait)?
-                return if wait { .Text("") } else { .Bool(got) }
-            }
-            if name == "gen_random_uuid" || name == "uuid_generate_v4" {
-                let r = db.random_bytes()
-                let b = std.bytes.Bytes.with_capacity(16)
-                for i in 0..16 { b.push_byte(if i == 6 { (r[i] & 0x0f) | 0x40 } else if i == 8 { (r[i] & 0x3f) | 0x80 } else { r[i] }) }
-                let h = std.bytes.Bytes.with_capacity(32)
-                push_hex_lower(mut h, b.view_of())
-                return apply_typmod(.Text(h.to_str() ?? ""), SEM_UUID, 0, 0, false)?
-            }
-            if name == "random" {
-                let r = db.random_bytes()
-                let n: u64 = 0
-                for i in 0..7 { n = (n << 8) | r[i].to_u64() }
-                return .Float((n >> 3).to_f64() / 9007199254740992.0)
-            }
-            if name == "setval" && args.len() >= 2 {
-                let seq_raw = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
-                let val = eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?.as_i64() ?? 1
-                let is_called = if args.len() >= 3 {
-                    eval_expr_corr(db, mut sess, args[2], row, env, outer_env, outer_row, params)?.as_bool() ?? true
-                } else { true }
-                let next_val = if is_called { val + 1 } else { val }
-                if resolve_seq_table_id(db, seq_raw) is .Some(tid) {
-                    let g = gate_enter(db, mut sess)
-                    let r = try db.set_table_serial(tid, next_val)
-                    gate_leave(db, mut sess, g)
-                    r?
-                }
-                return .Int(val)
-            }
-            if name == "nextval" && args.len() >= 1 {
-                let seq_raw = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
-                if resolve_seq_table_id(db, seq_raw) is .Some(tid) && db.get_table_by_id(tid) is .Some(t) {
-                    let g = gate_enter(db, mut sess)
-                    let v = t.next_serial()
-                    Table.release(move t)
-                    let r = try db.set_table_serial(tid, v + 1)
-                    gate_leave(db, mut sess, g)
-                    r?
-                    return .Int(v)
-                }
-                fail pg_err_owned("42P01", "relation \"$seq_raw\" does not exist")
-            }
-            if name == "currval" && args.len() >= 1 {
-                let seq_raw = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
-                if resolve_seq_table_id(db, seq_raw) is .Some(tid) {
-                    if db.get_table_by_id(tid) is .Some(t) {
-                        let cur = t.get_serial() - 1
-                        Table.release(move t)
-                        return .Int(if cur < 1 { 1 } else { cur })
-                    }
-                }
-                return .Int(1)
-            }
-            if name == "array_subq" && args.len() == 1 {
-                if args[0] is .ScalarSubquery(q) {
-                    let (cenv, crow) = make_combined_corr(env, row, outer_env, outer_row)
-                    let sub = exec_select_corr(db, mut sess, q.view(), params, cenv, crow.view_of(), false)?
-                    let out: str = "{"
-                    for i in 0..sub.rows.len() {
-                        if i > 0 { out.push(",") }
-                        if sub.rows[i].len() == 0 || sub.rows[i][0] is .Null { out.push("NULL") }
-                        else { out.push(sub.rows[i][0].to_owned_str()) }
-                    }
-                    out.push("}")
-                    return .Text(move out)
-                }
-                return .Text("{}")
-            }
-            if name == "pg_get_indexdef" && args.len() >= 1 {
-                let oid = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.as_i64() ?? 0
-                if oid <= 0 { return .Null }
-                return eval_pg_get_indexdef(db, oid.to_u32())
-            }
-            if name == "pg_get_constraintdef" && args.len() >= 1 {
-                let oid = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.as_i64() ?? 0
-                if oid <= 0 { return .Null }
-                return eval_pg_get_constraintdef(db, oid.to_u32())
-            }
-            if name == "pg_get_expr" && args.len() >= 1 {
-                let v = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?
-                if v is .Null { return .Null }
-                return .Text(v.to_owned_str())
-            }
-            if name == "pg_database_size" { return .Int(lookup_table_oid_size(db, 0, "db")) }
-            if (name == "pg_table_size" || name == "pg_relation_size" || name == "pg_total_relation_size" || name == "pg_indexes_size") && args.len() >= 1 {
-                let v = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?
-                let oid: u32 = match v {
-                    .Int(n) => if n > 0 { n.to_u32() } else { 0 }
-                    .Text(tn) => match db.get_table(tn) { .Some(t) => { let id = t.id; Table.release(move t); id }, .None => 0 }
-                    _ => 0
-                }
-                return .Int(lookup_table_oid_size(db, oid, "tbl"))
-            }
-            if name == "coalesce" {
-                for a in args {
-                    let v = eval_expr_corr(db, mut sess, a, row, env, outer_env, outer_row, params)?
-                    if !(v is .Null) { return v }
-                }
-                return .Null
-            }
-            if name == "nullif" && args.len() == 2 {
-                let a = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?
-                let b = eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?
-                return if a.eq_val(b) { .Null } else { a }
-            }
-            // Pre-evaluate args with corr context when outer_env is present or nested DB call exists
-            let (cenv, crow) = make_combined_corr(env, row, outer_env, outer_row)
-            let need_arg_eval = outer_env.col_names.len() > 0
-            if !need_arg_eval {
-                for a in args { if expr_needs_db(a) { need_arg_eval = true; break } }
-            }
-            if need_arg_eval {
-                let lit_args: Vec<Expr> = Vec.with_capacity(args.len())
-                for a in args {
-                    lit_args.push(.Lit(eval_expr_corr(db, mut sess, a, row, env, outer_env, outer_row, params)?))
-                }
-                return eval_scalar_fn(name, lit_args, crow.view_of(), cenv, params)?
-            }
-            eval_scalar_fn(name, args, crow.view_of(), cenv, params)?
-        }
+        .Call { name, args, distinct: _, star_arg: _ } => eval_call_corr(db, mut sess, name, args, row, env, outer_env, outer_row, params)?
         .Bin { op, left, right } => {
             if op is .And {
                 let lv = eval_expr_corr(db, mut sess, left.view(), row, env, outer_env, outer_row, params)?
@@ -4213,11 +3766,7 @@ priv fn eval_expr_corr(
             let v = eval_expr_corr(db, mut sess, expr.view(), row, env, outer_env, outer_row, params)?
             let l = eval_expr_corr(db, mut sess, lo.view(), row, env, outer_env, outer_row, params)?
             let h = eval_expr_corr(db, mut sess, hi.view(), row, env, outer_env, outer_row, params)?
-            if v is .Null || l is .Null || h is .Null { return .Null }
-            let c1 = value_cmp_sql(v, l) ?? .Less
-            let c2 = value_cmp_sql(v, h) ?? .Greater
-            let inside = !(c1 is .Less) && !(c2 is .Greater)
-            .Bool(if negated { !inside } else { inside })
+            between(v, l, h, negated)
         }
         .Case { operand, whens, else_expr } => {
             let op_v: Option<Value> = if operand is .Some(oe) {
@@ -4241,6 +3790,180 @@ priv fn eval_expr_corr(
             eval_expr_env(e, crow.view_of(), cenv, params)?
         }
     }
+}
+
+/// Functions that read or change more than their arguments, and all others with arguments of that kind.
+@inline(never)
+priv fn eval_call_corr(
+    db: Database,
+    mut sess: SessionState,
+    name: str,
+    args: Vec<Expr>,
+    row: [Value],
+    env: RowEnv,
+    outer_env: RowEnv,
+    outer_row: [Value],
+    params: [Value],
+) -> Value needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    if name == "current_database" || name == "current_catalog" { return .Text(db.db_name.clone()) }
+    if name == "pg_backend_pid" { return .Int(sess.client_pid.to_i64()) }
+    if (name == "pg_cancel_backend" || name == "pg_terminate_backend") && args.len() == 1 {
+        let v = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?
+        let .Some(pid) = v.as_i64() else { return .Null }
+        if pid < 1 || pid > 2147483647 { return .Bool(false) }
+        return .Bool(if name == "pg_cancel_backend" { db.sessions.cancel(pid.to_i32(), .None) } else { db.sessions.end_later(pid.to_i32()) })
+    }
+    if name == "current_user" || name == "session_user" || name == "user" { return .Text(sess.user.clone()) }
+    if name == "current_setting" && args.len() >= 1 {
+        let gname = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
+        let missing_ok = if args.len() >= 2 {
+            eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?.as_bool() ?? false
+        } else { false }
+        if sess.get_guc(gname) is .Some(val) { return .Text(val) }
+        if missing_ok { return .Null }
+        fail pg_err_owned("42704", "unrecognized configuration parameter \"$gname\"")
+    }
+    if name == "set_config" && args.len() >= 2 {
+        let gname = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
+        let gval = eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?.to_owned_str()
+        let local = args.len() >= 3 && (eval_expr_corr(db, mut sess, args[2], row, env, outer_env, outer_row, params)?.as_bool() ?? false)
+        let _ = change_setting(db, mut sess, gname, gval, local)?
+        return .Text(gval)
+    }
+    if name == "pg_advisory_xact_lock" || name == "pg_try_advisory_xact_lock" {
+        if args.len() == 0 || args.len() > 2 { fail pg_err_owned("42883", "function $name with ${args.len()} arguments does not exist") }
+        let keys: Vec<i64> = []
+        for a in args {
+            let v = eval_expr_corr(db, mut sess, a, row, env, outer_env, outer_row, params)?
+            if v is .Null { return .Null }
+            let .Some(n) = v.as_i64() else { fail pg_err("22P02", "advisory lock keys must be integers") }
+            keys.push(n)
+        }
+        let key = if keys.len() == 2 { (keys[0] << 32) | (keys[1] & 0xFFFF_FFFF) } else { keys[0] }
+        let wait = name == "pg_advisory_xact_lock"
+        let got = advisory_lock(db, mut sess, keys.len() == 2, key, wait)?
+        return if wait { .Text("") } else { .Bool(got) }
+    }
+    if name == "gen_random_uuid" || name == "uuid_generate_v4" {
+        let r = db.random_bytes()
+        let b = std.bytes.Bytes.with_capacity(16)
+        for i in 0..16 { b.push_byte(if i == 6 { (r[i] & 0x0f) | 0x40 } else if i == 8 { (r[i] & 0x3f) | 0x80 } else { r[i] }) }
+        let h = std.bytes.Bytes.with_capacity(32)
+        push_hex_lower(mut h, b.view_of())
+        return apply_typmod(.Text(h.to_str() ?? ""), SEM_UUID, 0, 0, false)?
+    }
+    if name == "random" {
+        let r = db.random_bytes()
+        let n: u64 = 0
+        for i in 0..7 { n = (n << 8) | r[i].to_u64() }
+        return .Float((n >> 3).to_f64() / 9007199254740992.0)
+    }
+    if name == "setval" && args.len() >= 2 {
+        let seq_raw = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
+        let val = eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?.as_i64() ?? 1
+        let is_called = if args.len() >= 3 {
+            eval_expr_corr(db, mut sess, args[2], row, env, outer_env, outer_row, params)?.as_bool() ?? true
+        } else { true }
+        if val < 1 || val == std.i64.MAX { fail pg_err_owned("22003", "setval: value $val is out of bounds for sequence") }
+        let next_val = if is_called { val + 1 } else { val }
+        if resolve_seq_table_id(db, seq_raw) is .Some(tid) {
+            let g = gate_enter(db, mut sess)
+            let r = try db.set_table_serial(tid, next_val)
+            gate_leave(db, mut sess, g)
+            r?
+        }
+        return .Int(val)
+    }
+    if name == "nextval" && args.len() >= 1 {
+        let seq_raw = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
+        if resolve_seq_table_id(db, seq_raw) is .Some(tid) && db.get_table_by_id(tid) is .Some(t) {
+            let g = gate_enter(db, mut sess)
+            let v = t.next_serial()
+            Table.release(move t)
+            let r = try db.set_table_serial(tid, v + 1)
+            gate_leave(db, mut sess, g)
+            r?
+            return .Int(v)
+        }
+        fail pg_err_owned("42P01", "relation \"$seq_raw\" does not exist")
+    }
+    if name == "currval" && args.len() >= 1 {
+        let seq_raw = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
+        if resolve_seq_table_id(db, seq_raw) is .Some(tid) {
+            if db.get_table_by_id(tid) is .Some(t) {
+                let cur = t.get_serial() - 1
+                Table.release(move t)
+                return .Int(if cur < 1 { 1 } else { cur })
+            }
+        }
+        return .Int(1)
+    }
+    if name == "array_subq" && args.len() == 1 {
+        if args[0] is .ScalarSubquery(q) {
+            let (cenv, crow) = make_combined_corr(env, row, outer_env, outer_row)
+            let sub = exec_select_corr(db, mut sess, q.view(), params, cenv, crow.view_of(), false)?
+            let out: str = "{"
+            for i in 0..sub.rows.len() {
+                if i > 0 { out.push(",") }
+                if sub.rows[i].len() == 0 || sub.rows[i][0] is .Null { out.push("NULL") }
+                else { out.push(sub.rows[i][0].to_owned_str()) }
+            }
+            out.push("}")
+            return .Text(move out)
+        }
+        return .Text("{}")
+    }
+    if name == "pg_get_indexdef" && args.len() >= 1 {
+        let oid = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.as_i64() ?? 0
+        if oid <= 0 { return .Null }
+        return eval_pg_get_indexdef(db, oid.to_u32())
+    }
+    if name == "pg_get_constraintdef" && args.len() >= 1 {
+        let oid = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.as_i64() ?? 0
+        if oid <= 0 { return .Null }
+        return eval_pg_get_constraintdef(db, oid.to_u32())
+    }
+    if name == "pg_get_expr" && args.len() >= 1 {
+        let v = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?
+        if v is .Null { return .Null }
+        return .Text(v.to_owned_str())
+    }
+    if name == "pg_database_size" { return .Int(lookup_table_oid_size(db, 0, "db")) }
+    if (name == "pg_table_size" || name == "pg_relation_size" || name == "pg_total_relation_size" || name == "pg_indexes_size") && args.len() >= 1 {
+        let v = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?
+        let oid: u32 = match v {
+            .Int(n) => if n > 0 { n.to_u32() } else { 0 }
+            .Text(tn) => match db.get_table(tn) { .Some(t) => { let id = t.id; Table.release(move t); id }, .None => 0 }
+            _ => 0
+        }
+        return .Int(lookup_table_oid_size(db, oid, "tbl"))
+    }
+    if name == "coalesce" {
+        for a in args {
+            let v = eval_expr_corr(db, mut sess, a, row, env, outer_env, outer_row, params)?
+            if !(v is .Null) { return v }
+        }
+        return .Null
+    }
+    if name == "nullif" && args.len() == 2 {
+        let a = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?
+        let b = eval_expr_corr(db, mut sess, args[1], row, env, outer_env, outer_row, params)?
+        return if a.eq_val(b) { .Null } else { a }
+    }
+    // Pre-evaluate args with corr context when outer_env is present or nested DB call exists
+    let (cenv, crow) = make_combined_corr(env, row, outer_env, outer_row)
+    let need_arg_eval = outer_env.col_names.len() > 0
+    if !need_arg_eval {
+        for a in args { if expr_needs_db(a) { need_arg_eval = true; break } }
+    }
+    if need_arg_eval {
+        let lit_args: Vec<Expr> = Vec.with_capacity(args.len())
+        for a in args {
+            lit_args.push(.Lit(eval_expr_corr(db, mut sess, a, row, env, outer_env, outer_row, params)?))
+        }
+        return eval_scalar_fn(name, lit_args, crow.view_of(), cenv, params)?
+    }
+    eval_scalar_fn(name, args, crow.view_of(), cenv, params)?
 }
 
 priv fn unquote_pg_ident(s: str) -> str {

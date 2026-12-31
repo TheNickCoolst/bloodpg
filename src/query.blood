@@ -37,6 +37,15 @@ pub fn map_expr(e: Expr, f: |Expr| -> Option<Expr> fails E) -> Expr fails E {
         .Unary { op, expr } => .Unary { op, expr: Box.new(map_expr(expr.view(), f)?) }
         .IsNull { expr, negated } => .IsNull { expr: Box.new(map_expr(expr.view(), f)?), negated }
         .Cast { expr, ty } => .Cast { expr: Box.new(map_expr(expr.view(), f)?), ty }
+        .Lit(_) | .Slot(_) | .Col { .. } | .Param(_) => e.clone()
+        _ => map_rest(e, f)?
+    }
+}
+
+/// The larger nodes of `map_expr`, apart from it because every nested operator needs a stack frame of it.
+@inline(never)
+priv fn map_rest(e: Expr, f: |Expr| -> Option<Expr> fails E) -> Expr fails E {
+    match e {
         .Between { expr, lo, hi, negated } => .Between {
             expr: Box.new(map_expr(expr.view(), f)?),
             lo: Box.new(map_expr(lo.view(), f)?),
@@ -81,6 +90,15 @@ pub fn map_up(e: Expr, f: |Expr| -> Option<Expr>) -> Expr {
         .Unary { op, expr } => .Unary { op, expr: Box.new(map_up(expr.view(), f)) }
         .IsNull { expr, negated } => .IsNull { expr: Box.new(map_up(expr.view(), f)), negated }
         .Cast { expr, ty } => .Cast { expr: Box.new(map_up(expr.view(), f)), ty }
+        .Lit(_) | .Slot(_) | .Col { .. } | .Param(_) => e.clone()
+        _ => map_up_rest(e, f)
+    }
+    f(n) ?? n
+}
+
+@inline(never)
+priv fn map_up_rest(e: Expr, f: |Expr| -> Option<Expr>) -> Expr {
+    match e {
         .Between { expr, lo, hi, negated } => .Between {
             expr: Box.new(map_up(expr.view(), f)),
             lo: Box.new(map_up(lo.view(), f)),
@@ -116,7 +134,6 @@ pub fn map_up(e: Expr, f: |Expr| -> Option<Expr>) -> Expr {
         }
         _ => e.clone()
     }
-    f(n) ?? n
 }
 
 /// Lower-cased names of all columns an expression or statement mentions, subqueries included.
@@ -525,7 +542,7 @@ priv fn IndexPart.rows(p: IndexPart, ix: SecondaryIndex, mut out: Vec<u64>) {
 /// The best rows of a scan with ORDER BY and LIMIT, read through an index that has them in this order.
 /// None without such an index, or if the conditions reject so many rows that a scan is cheaper: at most
 /// `cap` entries are read (lean/Efficiency.lean, section 9).
-priv fn ordered_rows(t: Table, schema: TableSchema, p: ScanPlan, w: Wanted, cap: u64, my_tx: u64, snap: u64) -> Option<Collected> fails { PgError } {
+priv fn ordered_rows(ss: Sessions, t: Table, schema: TableSchema, p: ScanPlan, w: Wanted, cap: u64, my_tx: u64, snap: u64) -> Option<Collected> fails { PgError } {
     if p.limit * 2 > cap { return .None }
     let part = IndexPart { lo: [0; 4], hi: [0; 4] }
     let id: u32 = 0
@@ -575,7 +592,7 @@ priv fn ordered_rows(t: Table, schema: TableSchema, p: ScanPlan, w: Wanted, cap:
         ids.sort()
         ids.dedup()
         let c = Collected.new()
-        visit_rows(t, p, ids, my_tx, snap, mut c)?
+        visit_rows(ss, t, p, ids, my_tx, snap, mut c)?
         c.trim(p)
         let .Some(end) = last else { return .Some(c) }
         if c.rows.len() == p.limit {
@@ -651,6 +668,8 @@ pub struct ScanPlan {
     pub agg: Option<AggPlan> = .None
     /// Statements running at the moment, 0 if unknown.
     pub active: u64 = 0
+    /// Session the statement belongs to (Sessions.check).
+    pub who: u64 = 0
     /// Result columns, computed right where the row is found. Empty: the row itself is the result.
     pub project: Vec<Expr> = []
     /// Rows go through this hash join first, and from there to its own plan.
@@ -991,7 +1010,7 @@ priv fn block_range(b: RowBlock, p: ScanPlan) -> (u64, u64) {
     if from < to { (from, to) } else { (0, 0) }
 }
 
-priv fn scan_shard(sh: TableShard, p: ScanPlan, si: u64, my_tx: u64, snap: u64, mut c: Collected) fails { PgError } {
+priv fn scan_shard(ss: Sessions, sh: TableShard, p: ScanPlan, si: u64, my_tx: u64, snap: u64, mut c: Collected) fails { PgError } {
     let row: Vec<Value> = Vec.filled(p.width, .Null)
     let desc = p.lead.is_some() && p.order[0].desc
     let lead = p.lead ?? 0
@@ -1001,6 +1020,7 @@ priv fn scan_shard(sh: TableShard, p: ScanPlan, si: u64, my_tx: u64, snap: u64, 
         let bi = if desc { nb - 1 - k } else { k }
         let (from, to) = block_range(sh.blocks[bi], p)
         if from == to { continue }
+        ss.check(p.who)?
         let all_vis = sh.blocks[bi].is_all_visible(snap)
         let lead_ok = p.lead.is_some() && !sh.blocks[bi].cols[lead].has_nulls && sh.blocks[bi].cols[lead].has_stats
         if lead_ok && c.cut_int is .Some(cut) && (if desc { sh.blocks[bi].cols[lead].max_i64 < cut } else { sh.blocks[bi].cols[lead].min_i64 > cut }) { continue }
@@ -1020,12 +1040,13 @@ priv fn scan_shard(sh: TableShard, p: ScanPlan, si: u64, my_tx: u64, snap: u64, 
 }
 
 /// Visit single rows, given as sorted ids.
-priv fn visit_rows(t: Table, p: ScanPlan, ids: Vec<u64>, my_tx: u64, snap: u64, mut c: Collected) fails { PgError } {
+priv fn visit_rows(ss: Sessions, t: Table, p: ScanPlan, ids: Vec<u64>, my_tx: u64, snap: u64, mut c: Collected) fails { PgError } {
     let row: Vec<Value> = Vec.filled(p.width, .Null)
     let i: u64 = 0
     while i < ids.len() && (p.order.len() > 0 || c.rows.len() < p.limit) {
         let si = global_shard(ids[i])
         let done: Result<(), PgError> = .Ok(())
+        ss.check(p.who)?
         t.shard(si) { mut sh => done = try {
             while i < ids.len() && global_shard(ids[i]) == si {
                 let bi = row_block(global_local(ids[i]))
@@ -1065,7 +1086,7 @@ priv fn rows_ahead(t: Table, p: ScanPlan, first: u64, end: u64, c: Collected) ->
 
 /// MIN and MAX of whole integer or time columns: only blocks whose bounds beat the best value so far have
 /// to be read. None if the statement needs anything else.
-priv fn extremes(t: Table, schema: TableSchema, p: ScanPlan, a: AggPlan, my_tx: u64, snap: u64) -> Option<Collected> {
+priv fn extremes(ss: Sessions, t: Table, schema: TableSchema, p: ScanPlan, a: AggPlan, my_tx: u64, snap: u64) -> Option<Collected> {
     if a.group.len() > 0 || a.specs.len() == 0 || p.preds.len() > 0 || p.probe.len() > 0 { return .None }
     let cols: Vec<u64> = []
     for s in a.specs {
@@ -1215,7 +1236,7 @@ priv fn ScanPlan.row_cost(p: ScanPlan) -> u64 {
 /// ORDER BY a column whose values were stored in order (such as a serial key) with LIMIT: rows are spread
 /// evenly over the shards, so the few best ones of shard 0 bound a window that should hold enough rows of
 /// the others. None if it does not (lean/Efficiency.lean, section 9).
-priv fn first_window(t: Table, p: ScanPlan, my_tx: u64, snap: u64) -> Option<Collected> needs { std.tasks.Tasks } fails { PgError } {
+priv fn first_window(ss: Sessions, t: Table, p: ScanPlan, my_tx: u64, snap: u64) -> Option<Collected> needs { std.tasks.Tasks } fails { PgError } {
     let .Some(lead) = p.lead else { return .None }
     let own = Collected.new()
     let one = p.clone()
@@ -1225,7 +1246,7 @@ priv fn first_window(t: Table, p: ScanPlan, my_tx: u64, snap: u64) -> Option<Col
     t.shard(0) { mut sh => done = try {
         let nb = sh.blocks.len()
         in_order = nb > 0 && sh.blocks[nb - 1].cols[lead].sorted
-        if in_order { scan_shard(sh, one, 0, my_tx, snap, mut own)? }
+        if in_order { scan_shard(ss, sh, one, 0, my_tx, snap, mut own)? }
     } }
     if done is .Err(e) { fail e.clone() }
     if !in_order || own.rows.len() < one.limit { return .None }
@@ -1235,7 +1256,7 @@ priv fn first_window(t: Table, p: ScanPlan, my_tx: u64, snap: u64) -> Option<Col
     c.cut_int = .Some(bound)
     if rows_ahead(t, p, 0, 1, c) * TABLE_SHARDS * p.row_cost() > 500_000 { return .None }
     for si in 0..TABLE_SHARDS {
-        t.shard(si) { mut sh => done = try { scan_shard(sh, p, si, my_tx, snap, mut c)? } }
+        t.shard(si) { mut sh => done = try { scan_shard(ss, sh, p, si, my_tx, snap, mut c)? } }
         if done is .Err(e) { fail e.clone() }
     }
     c.trim(p)
@@ -1249,8 +1270,8 @@ priv fn first_window(t: Table, p: ScanPlan, my_tx: u64, snap: u64) -> Option<Col
 
 /// Collect the qualifying rows of a table: by key or index if that narrows it down, else by a scan
 /// that uses all cores.
-pub fn run_scan(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_tx: u64, snap: u64) -> Collected needs { std.tasks.Tasks } fails { PgError } {
-    if p.agg is .Some(a) && extremes(t, schema, p, a, my_tx, snap) is .Some(c) { return c }
+pub fn run_scan(ss: Sessions, t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_tx: u64, snap: u64) -> Collected needs { std.tasks.Tasks } fails { PgError } {
+    if p.agg is .Some(a) && extremes(ss, t, schema, p, a, my_tx, snap) is .Some(c) { return c }
     let total = s_atomic_load_u64(t.row_count, .Relaxed)
     let c = Collected.new()
     let top = p.order.len() > 0 && p.limit != std.u64.MAX
@@ -1261,17 +1282,17 @@ pub fn run_scan(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_
         if top && t.has_indexes() && p.limit < total {
             // A few rows by key are sorted quickly; otherwise an index in the right order comes first.
             ids = candidates(t, schema, w, std.num.min(cap, p.limit * 16 + 256))
-            if ids is .None && ordered_rows(t, schema, p, w, total / 32 + 32, my_tx, snap)? is .Some(r) { return r }
+            if ids is .None && ordered_rows(ss, t, schema, p, w, total / 32 + 32, my_tx, snap)? is .Some(r) { return r }
         }
-        if ids is .None && top && p.limit * 32 < total && first_window(t, p, my_tx, snap)? is .Some(r) { return r }
+        if ids is .None && top && p.limit < total / 32 && first_window(ss, t, p, my_tx, snap)? is .Some(r) { return r }
         if ids is .None { ids = candidates(t, schema, w, cap) }
     }
     if ids is .Some(list) {
-        visit_rows(t, p, list, my_tx, snap, mut c)?
+        visit_rows(ss, t, p, list, my_tx, snap, mut c)?
         if top { c.trim(p) }
         return c
     }
-    if top && p.skip >= 1000 && deep_page(t, schema, p, conj, my_tx, snap)? is .Some(r) { return r }
+    if top && p.skip >= 1000 && deep_page(ss, t, schema, p, conj, my_tx, snap)? is .Some(r) { return r }
     let next: u64 = 0
     let cost = p.row_cost()
     if top && p.lead is .Some(lead) {
@@ -1280,7 +1301,7 @@ pub fn run_scan(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_
         t.shard(0) { mut sh => done = try {
             let nb = sh.blocks.len()
             if nb > 0 && !sh.blocks[nb - 1].cols[lead].sorted && nb * BLOCK_SIZE * cost > 250_000 { return }
-            scan_shard(sh, p, 0, my_tx, snap, mut c)?
+            scan_shard(ss, sh, p, 0, my_tx, snap, mut c)?
             next = 1
         } }
         done?
@@ -1314,7 +1335,7 @@ pub fn run_scan(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_
         }
         let most = ways
         if p.agg is .Some(a) && a.group.len() > 0 && probe.groups.many() && total < INDEX_ROWS * 32 {
-            c.groups = scan_split(t, p, a, ways, my_tx, snap)?
+            c.groups = scan_split(ss, t, p, a, ways, my_tx, snap)?
             return c
         }
         if seen > 0 { ways = group_threads(probe.groups, seen, std.perf.now_ns() - t0, total, ways) }
@@ -1325,7 +1346,7 @@ pub fn run_scan(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_
     let single = if ways == 1 { TABLE_SHARDS } else if p.order.len() == 0 && p.limit != std.u64.MAX { 4 } else { 0 }
     while next < single {
         let done: Result<(), PgError> = .Ok(())
-        t.shard(next) { mut sh => done = try { scan_shard(sh, p, next, my_tx, snap, mut c)? } }
+        t.shard(next) { mut sh => done = try { scan_shard(ss, sh, p, next, my_tx, snap, mut c)? } }
         done?
         next += 1
         if p.order.len() == 0 && c.rows.len() >= p.limit { return c }
@@ -1339,7 +1360,7 @@ pub fn run_scan(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_
         let r: Result<Collected, PgError> = try {
             for i in share_start(left, n, k)..share_start(left, n, k + 1) {
                 let done: Result<(), PgError> = .Ok(())
-                t.shard(next + i) { mut sh => done = try { scan_shard(sh, p, next + i, my_tx, snap, mut own)? } }
+                t.shard(next + i) { mut sh => done = try { scan_shard(ss, sh, p, next + i, my_tx, snap, mut own)? } }
                 done?
             }
             own
@@ -1374,7 +1395,7 @@ priv fn count_upto(runs: Vec<Vec<i64>>, x: i64) -> u64 {
 
 /// ORDER BY an integer or time column with a large OFFSET: the values of that column alone tell which of
 /// them the page consists of; only rows with these are built. Skipped rows come back empty.
-priv fn deep_page(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_tx: u64, snap: u64) -> Option<Collected> needs { std.tasks.Tasks } fails { PgError } {
+priv fn deep_page(ss: Sessions, t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, my_tx: u64, snap: u64) -> Option<Collected> needs { std.tasks.Tasks } fails { PgError } {
     let .Some(lead) = p.lead else { return .None }
     let nulls = false
     for si in 0..TABLE_SHARDS { t.shard(si) { mut sh => for b in sh.blocks { if b.cols[lead].has_nulls { nulls = true } } } }
@@ -1390,7 +1411,7 @@ priv fn deep_page(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, m
         let own = Collected.new()
         let r: Result<Vec<i64>, PgError> = try {
             let done: Result<(), PgError> = .Ok(())
-            t.shard(si) { mut sh => done = try { scan_shard(sh, only, si, my_tx, snap, mut own)? } }
+            t.shard(si) { mut sh => done = try { scan_shard(ss, sh, only, si, my_tx, snap, mut own)? } }
             done?
             own.values.sort()
             own.values
@@ -1415,7 +1436,7 @@ priv fn deep_page(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, m
     page.preds = [Pred { fast: .Ints { col: lead, lo: a, hi: b }, expr: within }]
     page.preds.append_cloned(p.preds)
     for i in 0..p.cols.len() { if p.cols[i] == lead && !page.all_test_cols.contains(i) { page.all_test_cols.push(i) } }
-    let c = run_scan(t, schema, page, conj, my_tx, snap)?
+    let c = run_scan(ss, t, schema, page, conj, my_tx, snap)?
     let rows: Vec<Vec<Value>> = Vec.with_capacity(before + c.rows.len())
     for _ in 0..before { rows.push([]) }
     rows.append_move(move c.rows)
@@ -1426,7 +1447,7 @@ priv fn deep_page(t: Table, schema: TableSchema, p: ScanPlan, conj: Vec<Expr>, m
 priv fn typed_int(n: i64, ty: TypeId) -> Value { match ty { .Date => .Date(n), .Timestamp => .Ts(n), .Timestamptz => .TsTz(n), _ => .Int(n) } }
 
 /// `split_rows` for a table: first the ids of all qualifying rows by key, then the groups.
-priv fn scan_split(t: Table, p: ScanPlan, a: AggPlan, ways: u64, my_tx: u64, snap: u64) -> Groups needs { std.tasks.Tasks } fails { PgError } {
+priv fn scan_split(ss: Sessions, t: Table, p: ScanPlan, a: AggPlan, ways: u64, my_tx: u64, snap: u64) -> Groups needs { std.tasks.Tasks } fails { PgError } {
     // The first pass reads the columns of the conditions and of the key, the second all others need.
     let keys = p.clone()
     keys.split = ways
@@ -1444,7 +1465,7 @@ priv fn scan_split(t: Table, p: ScanPlan, a: AggPlan, ways: u64, my_tx: u64, sna
         own.parts = Vec.filled(ways, [])
         let r: Result<Vec<Vec<u32>>, PgError> = try {
             let done: Result<(), PgError> = .Ok(())
-            t.shard(si) { mut sh => done = try { scan_shard(sh, keys, si, my_tx, snap, mut own)? } }
+            t.shard(si) { mut sh => done = try { scan_shard(ss, sh, keys, si, my_tx, snap, mut own)? } }
             done?
             own.parts
         }
@@ -1460,7 +1481,7 @@ priv fn scan_split(t: Table, p: ScanPlan, a: AggPlan, ways: u64, my_tx: u64, sna
                 if found[(i + k * n / ways) % n] is .Ok(b) {
                     ids.clear()
                     for x in b[k] { ids.push(long_row(x)) }
-                    visit_rows(t, rows, ids, my_tx, snap, mut own)?
+                    visit_rows(ss, t, rows, ids, my_tx, snap, mut own)?
                 }
             }
             own.groups
@@ -1947,14 +1968,14 @@ priv fn slot_class(rows: [Vec<Value>], slot: u64) -> u32 {
 
 /// Join two sets of full-width rows; the values of `right` are in the slots `fill`.
 /// `keys` are pairs of slots (left, right) that must be equal, `rest` the remaining conditions.
-pub fn join_rows(left: Vec<Vec<Value>>, move right: Vec<Vec<Value>>, fill: Vec<u64>, keys: Vec<(u64, u64)>, rest: Vec<Expr>, kind: JoinKind, sink: ScanPlan) -> Collected needs { std.tasks.Tasks } fails { PgError } {
+pub fn join_rows(ss: Sessions, left: Vec<Vec<Value>>, move right: Vec<Vec<Value>>, fill: Vec<u64>, keys: Vec<(u64, u64)>, rest: Vec<Expr>, kind: JoinKind, sink: ScanPlan) -> Collected needs { std.tasks.Tasks } fails { PgError } {
     let keep_right = kind is .Right || kind is .Full
     let used: Vec<bool> = if keep_right { Vec.filled(right.len(), false) } else { [] }
     let j = Probing.new(right, fill, keys, rest, kind is .Left || kind is .Full, slot_classes(left, keys))
     let c = Collected.new()
     let ways = thread_count(left.len() * 150 + right.len() * 200, sink.active)
     if ways == 1 || keep_right || j.keys.len() == 0 {
-        for l in left { j.feed(l, right, sink, mut c, mut used)? }
+        for l in left { ss.check(sink.who)?; j.feed(l, right, sink, mut c, mut used)? }
     } else {
         let grouped = sink.agg is .Some(a) && a.has_groups()
         if grouped {
@@ -1969,7 +1990,7 @@ pub fn join_rows(left: Vec<Vec<Value>>, move right: Vec<Vec<Value>>, fill: Vec<u
             let own = Collected.new()
             let none: Vec<bool> = []
             let r: Result<Collected, PgError> = try {
-                for i in share_start(left.len(), n, k)..share_start(left.len(), n, k + 1) { j.feed(left[i], right, sink, mut own, mut none)? }
+                for i in share_start(left.len(), n, k)..share_start(left.len(), n, k + 1) { ss.check(sink.who)?; j.feed(left[i], right, sink, mut own, mut none)? }
                 own
             }
             r

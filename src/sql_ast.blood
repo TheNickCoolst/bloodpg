@@ -90,6 +90,8 @@ pub struct JoinClause {
     pub kind: JoinKind
     pub right: TableRef
     pub on: Option<Expr>
+    /// Columns of USING: `*` shows them once.
+    pub using: Vec<str> = []
 }
 
 pub struct OrderItem {
@@ -184,11 +186,13 @@ pub enum Stmt {
     Savepoint(str)
     RollbackTo(str)
     ReleaseSavepoint(str)
-    Set { name: str, value: str }
+    Set { name: str, value: str, local: bool }
     Show(str)
     Reset(str)
     Vacuum { table: Option<str> }
     Checkpoint
+    /// Write a copy of the database below the directory given by --backup-dir.
+    Backup
     Explain { analyze: bool, inner: Box<Stmt> }
     Analyze
     Discard
