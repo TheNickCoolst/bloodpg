@@ -90,6 +90,8 @@ pub struct JoinClause {
     pub kind: JoinKind
     pub right: TableRef
     pub on: Option<Expr>
+    /// Columns of USING: `*` shows them once.
+    pub using: Vec<str> = []
 }
 
 pub struct OrderItem {
@@ -178,17 +180,21 @@ pub enum Stmt {
     Delete { table: str, alias: str, where_expr: Option<Expr>, returning: Vec<SelectItem> }
     CopyFrom { table: str, cols: Option<Vec<str>>, from_stdin: bool, path: Option<str>, delimiter: u8 }
     CopyTo { table: str, cols: Option<Vec<str>>, to_stdout: bool, path: Option<str>, delimiter: u8 }
-    Begin { isolation: Option<IsolationLevel> }
+    Begin { isolation: Option<IsolationLevel>, read_only: Option<bool> }
+    /// SET TRANSACTION, or with `session` SET SESSION CHARACTERISTICS AS TRANSACTION.
+    SetTransaction { isolation: Option<IsolationLevel>, read_only: Option<bool>, session: bool }
     Commit
     Rollback
     Savepoint(str)
     RollbackTo(str)
     ReleaseSavepoint(str)
-    Set { name: str, value: str }
+    Set { name: str, value: str, local: bool }
     Show(str)
     Reset(str)
     Vacuum { table: Option<str> }
     Checkpoint
+    /// Write a copy of the database below the directory given by --backup-dir.
+    Backup
     Explain { analyze: bool, inner: Box<Stmt> }
     Analyze
     Discard

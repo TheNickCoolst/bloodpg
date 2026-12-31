@@ -1,20 +1,42 @@
 namespace bloodpg
 
-priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("bloodpg 0.1.0 - pure Blood PostgreSQL-compatible database server")
-    std.sys.Stdio.eprintln("Usage: bloodpg [OPTIONS]")
-    std.sys.Stdio.eprintln("  --data DIR      Data directory for durable WAL & checkpoints (default: memory)")
-    std.sys.Stdio.eprintln("  --host IP       Listen IPv4 address (default: 127.0.0.1)")
-    std.sys.Stdio.eprintln("  --port PORT     Listen TCP port (default: 5433)")
-    std.sys.Stdio.eprintln("  --sync on|off   Default synchronous_commit mode (default: on)")
-    std.sys.Stdio.eprintln("  --exec SQL      Run SQL statement(s) and exit")
-    std.sys.Stdio.eprintln("  --dump FILE|-   Export PostgreSQL 17.2 SQL dump to FILE or stdout ('-')")
-    std.sys.Stdio.eprintln("  --load FILE     Import PostgreSQL SQL dump (with COPY FROM stdin) into DIR")
-    std.sys.Stdio.eprintln("  --export DIR    Write schema.json and one COPY file per table to DIR")
-    std.sys.Stdio.eprintln("  --check         List values that occur more than once in a unique index, then exit")
-    std.sys.Stdio.eprintln("  --version       Print version and exit")
-    std.sys.Stdio.eprintln("  --help          Show this help and exit")
-}
+const VERSION: str = "bloodpg 0.2.0"
+
+const USAGE: str = """
+Usage: bloodpg [OPTIONS]
+
+Server:
+  --data DIR             Data directory for WAL and checkpoints (default: keep everything in memory)
+  --host IP              IPv4 address to listen on (default: 127.0.0.1)
+  --port PORT, -p PORT   TCP port (default: 5433)
+  --password-file FILE   Users and passwords, `name:password` or `name:SCRAM-SHA-256$...` per line (mode 600)
+  --trust                Let everybody in who can reach a --host other than 127.x.x.x
+  --max-connections N    (default: 200)
+  --sync on|off          Default of synchronous_commit (default: on)
+  --memory-limit SIZE    Resident memory from which on long statements are ended, such as 12G, or off
+                         (default: 80% of the memory of this machine or container)
+  --admin NAME           Only this user may SHUTDOWN, BACKUP, CHECKPOINT and cancel others; can be repeated
+                         (default: everybody)
+  --read-only NAME       This user may not change anything; can be repeated
+  --backup-dir DIR       Allow the statement BACKUP, which writes a copy of the database below DIR
+  --backup-every HOURS   Do that automatically
+  --backup-keep N        Automatic backups remove all but the newest N (default: 7)
+  --allow-server-files   Allow COPY with files of the server
+  --log-slow MS          Log statements that take at least this long
+
+Commands, for which no server may use the data directory:
+  --exec SQL, -c SQL     Run SQL and exit
+  --dump FILE|-          Write a PostgreSQL dump to FILE or stdout
+  --load FILE            Load a PostgreSQL dump into the data directory
+  --export DIR           Write schema.json and one COPY file per table to DIR
+  --check                Read everything and list values that occur more than once in a unique index
+
+Other:
+  --hash-password NAME   Read a password from stdin and print the line for the password file
+  --version, -V   --help, -h
+"""
+
+priv fn print_usage() needs { std.sys.Stdio } { std.sys.Stdio.eprintln(USAGE) }
 
 priv fn format_results_tsv(results: [QueryResult]) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
@@ -47,141 +69,212 @@ priv fn format_results_tsv(results: [QueryResult]) -> str {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
-        let args = std.os.args()
-        let data_dir = ""
-        let host = "127.0.0.1"
-        let port: u16 = 5433
-        let sync_on = true
-        let exec_sql_arg = ""
-        let has_exec = false
-        let dump_target = ""
-        let has_dump = false
-        let check = false
-        let load_path = ""
-        let has_load = false
-        let export_to = ""
-        let i: u64 = 0
-        while i < args.len() {
-            let a = args[i]
-            if a == "--help" || a == "-h" {
-                print_usage()
-                return 0
+    provide { std.sys.Host, std.tasks.PoolTasks, Sock, std.os.Libc } {
+        let o = RunOptions {}
+        match try read_options(std.os.args().view_of()) {
+            .Ok(x) => o = x
+            .Err(PgError { code: _, message }) => {
+                std.sys.Stdio.eprintln("bloodpg: $message")
+                std.sys.Stdio.eprintln("Try bloodpg --help")
+                return 2
             }
-            if a == "--version" || a == "-V" {
-                let _ = try std.sys.Stdio.write_out(b"bloodpg 0.1.0 (PostgreSQL 17.2 wire v3)\n")
-                return 0
-            }
-            if a == "--data" && i + 1 < args.len() {
-                data_dir = args[i + 1].clone()
-                i += 2
-                continue
-            }
-            if a == "--host" && i + 1 < args.len() {
-                host = args[i + 1].clone()
-                i += 2
-                continue
-            }
-            if (a == "--port" || a == "-p") && i + 1 < args.len() {
-                let pv = std.num.parse_u64(args[i + 1]) ?? 5433
-                port = pv.to_u16()
-                i += 2
-                continue
-            }
-            if a == "--sync" && i + 1 < args.len() {
-                let sv = to_ascii_lower(args[i + 1])
-                sync_on = sv != "off" && sv != "false" && sv != "0" && sv != "no"
-                i += 2
-                continue
-            }
-            if (a == "--exec" || a == "-c") && i + 1 < args.len() {
-                exec_sql_arg = args[i + 1].clone()
-                has_exec = true
-                i += 2
-                continue
-            }
-            if a == "--dump" && i + 1 < args.len() {
-                dump_target = args[i + 1].clone()
-                has_dump = true
-                i += 2
-                continue
-            }
-            if a == "--dump" {
-                dump_target = "-"
-                has_dump = true
-                i += 1
-                continue
-            }
-            if a == "--check" {
-                check = true
-                i += 1
-                continue
-            }
-            if a == "--load" && i + 1 < args.len() {
-                load_path = args[i + 1].clone()
-                has_load = true
-                i += 2
-                continue
-            }
-            if a == "--export" && i + 1 < args.len() {
-                export_to = args[i + 1].clone()
-                i += 2
-                continue
-            }
-            std.sys.Stdio.eprintln("bloodpg: unknown option: $a")
-            print_usage()
-            return 2
         }
-
-        let o = RunOptions { data_dir, host, port, sync_on, exec_sql_arg, has_exec, dump_target, has_dump, load_path, has_load, export_to, check }
-        if o.data_dir.len() == 0 { return run_database(o) }
-        if (o.has_dump || o.export_to.len() > 0 || o.check) && !(std.sys.Fs.exists(o.data_dir) ?? false) {
-            std.sys.Stdio.eprintln("bloodpg: data directory '${o.data_dir}' does not exist")
-            return 1
-        }
-        // Two processes on one data directory would overwrite each other's WAL.
-        let lr: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try {
-            std.sys.Fs.make_dir_all(o.data_dir)?
-            std.sys.Fs.try_lock_path(std.path.join(o.data_dir, "bloodpg.lock"))?
-        }
-        match move lr {
-            .Ok(got) => match move got {
-                .Some(lock) => {
-                    let code = run_database(o)
-                    std.sys.Fs.Lock.release(move lock)
-                    code
-                }
-                .None => {
-                    std.sys.Stdio.eprintln("bloodpg: data directory '${o.data_dir}' is in use by another bloodpg process")
-                    1
-                }
-            }
+        if o.help { print_usage(); return 0 }
+        if o.version { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$VERSION (PostgreSQL 17.2 wire v3)\n").view_of()); return 0 }
+        if o.hash_for.len() > 0 { return hash_password(o.hash_for) }
+        // Before the first thread starts, so that all of them leave the signals to the monitor.
+        let watch: Vec<std.sys.Signal> = if o.serving() { [.Term, .Int, .Hup] } else { [] }
+        let opened = try std.sys.Signals.open(watch)
+        match move opened {
+            .Ok(w) => with_directory(o, move w)
             .Err(_) => {
-                std.sys.Stdio.eprintln("bloodpg: cannot lock data directory '${o.data_dir}'")
+                std.sys.Stdio.eprintln("bloodpg: cannot watch for signals")
                 1
             }
         }
     }
 }
 
-priv struct RunOptions {
-    pub data_dir: str
-    pub host: str
-    pub port: u16
-    pub sync_on: bool
-    pub exec_sql_arg: str
-    pub has_exec: bool
-    pub dump_target: str
-    pub has_dump: bool
-    pub load_path: str
-    pub has_load: bool
-    pub export_to: str
-    pub check: bool
+priv fn usage_error(move text: str) -> PgError { pg_err_owned("22023", text) }
+
+priv fn read_options(args: [str]) -> RunOptions fails { PgError } {
+    let o = RunOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        match a {
+            "--help" | "-h" => { o.help = true; continue }
+            "--version" | "-V" => { o.version = true; continue }
+            "--check" => { o.check = true; continue }
+            "--trust" => { o.trust = true; continue }
+            "--allow-server-files" => { o.server.server_files = true; continue }
+            "--dump" if i >= args.len() || args[i].starts_with("--") => { o.has_dump = true; o.dump_target = "-"; continue }
+            "--data" | "--host" | "--port" | "-p" | "--sync" | "--exec" | "-c" | "--dump" | "--load" | "--export" | "--password-file" | "--max-connections" | "--backup-dir" | "--backup-every" | "--backup-keep" | "--admin" | "--read-only" | "--log-slow" | "--memory-limit" | "--hash-password" => ()
+            _ => fail usage_error("unknown option $a")
+        }
+        if i >= args.len() { fail usage_error("$a needs a value") }
+        let v = args[i].clone()
+        i += 1
+        match a {
+            "--data" => o.data_dir = v
+            "--host" => {
+                let .Some(ip) = parse_ipv4(v) else { fail usage_error("--host needs an IPv4 address, not \"$v\"") }
+                o.host = ip
+            }
+            "--port" | "-p" => {
+                let n = std.num.parse_u64(v) catch { _ => fail usage_error("\"$v\" is not a port") }
+                if n > 65535 { fail usage_error("\"$v\" is not a port") }
+                o.port = n.to_u16()
+            }
+            "--sync" => match to_ascii_lower(v) {
+                "on" | "true" | "1" | "yes" => o.sync_on = true
+                "off" | "false" | "0" | "no" => o.sync_on = false
+                _ => fail usage_error("--sync is on or off, not \"$v\"")
+            }
+            "--exec" | "-c" => { o.exec_sql_arg = v; o.has_exec = true }
+            "--dump" => { o.dump_target = v; o.has_dump = true }
+            "--load" => { o.load_path = v; o.has_load = true }
+            "--export" => o.export_to = v
+            "--password-file" => o.password_file = v
+            "--hash-password" => o.hash_for = v
+            "--backup-dir" => o.server.backup_dir = v
+            "--admin" => o.server.admins.push(v)
+            "--read-only" => o.server.readers.push(v)
+            "--backup-every" | "--backup-keep" => {
+                let n = std.num.parse_u64(v) ?? 0
+                if n == 0 || n > 10_000 { fail usage_error("$a is a number from 1 to 10000, not \"$v\"") }
+                if a == "--backup-keep" { o.server.backup_keep = n } else { o.server.backup_every = n * 3_600_000_000_000 }
+            }
+            "--max-connections" => {
+                let n = std.num.parse_u64(v) ?? 0
+                if n == 0 || n > MAX_SESSIONS { fail usage_error("--max-connections is a number from 1 to $MAX_SESSIONS, not \"$v\"") }
+                o.server.max_connections = n
+            }
+            "--log-slow" => o.server.log_slow_ms = std.num.parse_u64(v) catch { _ => fail usage_error("--log-slow needs milliseconds, not \"$v\"") }
+            _ => {
+                let .Some(n) = parse_size(v) else { fail usage_error("--memory-limit is a size such as 512M or 12G, or off, not \"$v\"") }
+                o.server.memory_limit = n
+                o.memory_given = true
+            }
+        }
+    }
+    if o.server.backup_every != 0 && o.server.backup_dir.len() == 0 { fail usage_error("--backup-every needs --backup-dir") }
+    if o.server.admins.len() + o.server.readers.len() > 0 && o.password_file.len() == 0 { fail usage_error("--admin and --read-only need --password-file") }
+    for n in o.server.readers { if o.server.admins.contains(n) { fail usage_error("\"$n\" cannot be both --admin and --read-only") } }
+    o
 }
 
-/// Open the database and serve it, or run the one-shot command that was asked for.
-priv fn run_database(o: RunOptions) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
-    let db_res: Result<Database, PgError> = if o.data_dir.len() > 0 {
+/// Bytes from `512M`, `12G`, `off`.
+priv fn parse_size(s: str) -> Option<u64> {
+    if s == "off" { return .Some(std.u64.MAX) }
+    if s.len() < 2 { return .None }
+    let unit: u64 = match s.byte(s.len() - 1) { 'K' | 'k' => 10, 'M' | 'm' => 20, 'G' | 'g' => 30, 'T' | 't' => 40, _ => return .None }
+    let n = std.num.parse_u64(s[0..s.len() - 1]) ?? 0
+    if n == 0 || n > 1 << 20 { return .None }
+    .Some(n << unit)
+}
+
+/// 80% of what this machine or container has; no limit where that is unknown.
+priv fn default_memory_limit() -> u64 needs { std.sys.Fs } {
+    let total = std.u64.MAX
+    let info: str = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    for l in info.lines() {
+        if !l.starts_with("MemTotal:") { continue }
+        let n = l[9..l.len()].trim().clone().replace(" kB", "")
+        let kb = std.num.parse_u64(n) ?? 0
+        if kb > 0 { total = kb * 1024 }
+        break
+    }
+    let own: str = std.sys.Fs.read_text("/sys/fs/cgroup/memory.max") ?? ""
+    let most = std.num.parse_u64(own.trim()) ?? 0
+    if most > 0 && most < total { total = most }
+    if total == std.u64.MAX { total } else { total / 10 * 8 }
+}
+
+/// A salted value that is as good as the password for this server but does not reveal it.
+priv fn hash_password(name: str) -> u8 needs { std.sys.Stdio, std.sys.Random } {
+    let raw = std.sys.Stdio.read_all_bytes(4096) catch { _ => { std.sys.Stdio.eprintln("bloodpg: cannot read the password from stdin"); return 1 } }
+    let text: str = raw.to_str() ?? ""
+    while text.ends_with("\n") || text.ends_with("\r") { text = text[0..text.len() - 1].clone() }
+    if text.len() == 0 || text.contains("\n") || name.contains(":") { std.sys.Stdio.eprintln("bloodpg: --hash-password needs a name without colon, and one line with a password on stdin"); return 1 }
+    let salt = std.sys.Random.bytes(16) catch { _ => { std.sys.Stdio.eprintln("bloodpg: no random numbers"); return 1 } }
+    let v = Verifier.of_password(text, salt.view_of()) catch { PgError { code: _, message } => { std.sys.Stdio.eprintln("bloodpg: $message"); return 1 } }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$name:${v.to_text()}\n").view_of())
+    0
+}
+
+/// Lock the data directory while the server or a command uses it.
+priv fn with_directory(o: RunOptions, move signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sock, std.os.Libc } {
+    if o.data_dir.len() == 0 { return run_database(o, move signals) }
+    let there = std.sys.Fs.exists(o.data_dir) ?? false
+    if (o.has_dump || o.export_to.len() > 0 || o.check) && !there {
+        close_watcher(move signals)
+        std.sys.Stdio.eprintln("bloodpg: data directory '${o.data_dir}' does not exist")
+        return 1
+    }
+    // Two processes on one data directory would overwrite each other's WAL.
+    let lr: Result<Option<std.sys.Fs.Lock>, std.sys.IoError> = try {
+        std.sys.Fs.make_dir_all(o.data_dir)?
+        if !there { make_private(o.data_dir) }
+        std.sys.Fs.try_lock_path(std.path.join(o.data_dir, "bloodpg.lock"))?
+    }
+    if there && (try std.sys.Fs.stat(o.data_dir)) is .Ok(st) && (st.mode & 0o077) != 0 {
+        std.sys.Stdio.eprintln("bloodpg: warning: other users of this machine can enter '${o.data_dir}': chmod 700")
+    }
+    match move lr {
+        .Ok(got) => match move got {
+            .Some(lock) => {
+                let code = run_database(o, move signals)
+                std.sys.Fs.Lock.release(move lock)
+                code
+            }
+            .None => {
+                close_watcher(move signals)
+                std.sys.Stdio.eprintln("bloodpg: data directory '${o.data_dir}' is in use by another bloodpg process")
+                1
+            }
+        }
+        .Err(_) => {
+            close_watcher(move signals)
+            std.sys.Stdio.eprintln("bloodpg: cannot lock data directory '${o.data_dir}'")
+            1
+        }
+    }
+}
+
+/// Nobody but the owner may enter a new data directory.
+priv fn make_private(dir: str) needs { std.sys.Fs, std.os.Libc } {
+    match move (try std.sys.Fs.open(dir, .Read)) {
+        .Ok(fd) => { let _ = try std.os.fchmod(fd.borrow().raw_fd(), 0o700); std.sys.Fs.close_quiet(move fd) }
+        .Err(_) => ()
+    }
+}
+
+priv struct RunOptions {
+    pub data_dir: str = ""
+    pub host: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0x7f00_0001 }
+    pub port: u16 = 5433
+    pub sync_on: bool = true
+    pub exec_sql_arg: str = ""
+    pub has_exec: bool = false
+    pub dump_target: str = ""
+    pub has_dump: bool = false
+    pub load_path: str = ""
+    pub has_load: bool = false
+    pub export_to: str = ""
+    pub check: bool = false
+    pub help: bool = false
+    pub version: bool = false
+    pub trust: bool = false
+    pub password_file: str = ""
+    pub hash_for: str = ""
+    pub memory_given: bool = false
+    pub server: ServerOptions = ServerOptions {}
+}
+
+priv fn open_database(o: RunOptions) -> Result<Database, PgError> needs { std.sys.Host, std.tasks.Tasks } {
+    if o.data_dir.len() > 0 {
         try {
             Database.open(o.data_dir, "postgres", o.sync_on) catch {
                 std.sys.IoError { .. } => fail pg_err("XX000", "failed to open data directory")
@@ -195,14 +288,35 @@ priv fn run_database(o: RunOptions) -> u8 needs { std.sys.Host, std.tasks.Tasks 
             }
         }
     }
-    let db = match move db_res {
+}
+
+/// Open the database and serve it, or run the one-shot command that was asked for.
+priv fn run_database(o: RunOptions, move signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sock } {
+    let t0 = std.perf.now_ns()
+    let db = match move open_database(o) {
         .Ok(d) => d
         .Err(e) => {
+            close_watcher(move signals)
             std.sys.Stdio.eprintln("bloodpg: startup error (${e.code}): ${e.message}")
             return 1
         }
     }
+    if !o.serving() {
+        close_watcher(move signals)
+        return run_command(move db, o)
+    }
+    if o.data_dir.len() > 0 { log_line("data directory ${o.data_dir} ready after ${(std.perf.now_ns() - t0) / 1_000_000} ms") }
+    let code = serve(mut db, o, move signals)
+    // The next start then has nothing to repeat.
+    if code == 0 && db.wal.since_checkpoint() > 0 && (try db.checkpoint()) is .Err(_) { std.sys.Stdio.eprintln("bloodpg: checkpoint at shutdown failed; the WAL is kept") }
+    Database.release(move db)
+    code
+}
 
+priv fn RunOptions.serving(o: RunOptions) -> bool { !o.has_exec && !o.has_dump && !o.has_load && !o.check && o.export_to.len() == 0 }
+
+/// --dump, --export, --check, --load and --exec.
+priv fn run_command(move db: Database, o: RunOptions) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     if o.has_dump || o.export_to.len() > 0 {
         let r: Result<(), std.sys.IoError> = try {
             if o.export_to.len() > 0 { export_dir(db, o.export_to)? }
@@ -269,15 +383,34 @@ priv fn run_database(o: RunOptions) -> u8 needs { std.sys.Host, std.tasks.Tasks 
         Database.release(move db)
         return exit_code
     }
-
-    let srv_res = try serve_tcp(db, o.host, o.port, o.sync_on)
-    // The next start then has nothing to repeat.
-    if db.wal.since_checkpoint() > 0 && (try db.checkpoint()) is .Err(_) { std.sys.Stdio.eprintln("bloodpg: checkpoint at shutdown failed; the WAL is kept") }
     Database.release(move db)
-    match move srv_res {
+    0
+}
+
+/// Take over the options. False: the server must not start like this.
+priv fn prepare_server(mut db: Database, o: RunOptions) -> bool needs { std.sys.Host, std.tasks.Tasks } {
+    db.options = o.server.clone()
+    if !o.memory_given { db.options.memory_limit = default_memory_limit() }
+    db.options.max_connections = connection_limit(o.server.max_connections)
+    if db.options.max_connections < o.server.max_connections { log_line("this machine has threads for ${db.options.max_connections} connections, not ${o.server.max_connections}") }
+    if o.password_file.len() > 0 {
+        match try load_passwords(db, o.password_file) {
+            .Ok(()) => ()
+            .Err(e) => { std.sys.Stdio.eprintln("bloodpg: ${e.message}"); return false }
+        }
+    } else if (o.host.addr >> 24) != 127 && !o.trust {
+        std.sys.Stdio.eprintln("bloodpg: refusing to listen on ${ipv4_text(o.host)} without passwords: use --password-file, or --trust if only trusted clients can reach it")
+        return false
+    }
+    true
+}
+
+priv fn serve(mut db: Database, o: RunOptions, move signals: std.sys.SignalWatcher) -> u8 needs { std.sys.Host, std.tasks.Tasks, Sock } {
+    if !prepare_server(mut db, o) { close_watcher(move signals); return 1 }
+    match try serve_tcp(db, o.host, o.port, o.sync_on, move signals, o.password_file) {
         .Ok(()) => 0
-        .Err(_) => {
-            std.sys.Stdio.eprintln("bloodpg: TCP server failed to start or crashed")
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bloodpg: cannot listen on ${ipv4_text(o.host)}:${o.port}: ${std.text.show(e)}")
             1
         }
     }

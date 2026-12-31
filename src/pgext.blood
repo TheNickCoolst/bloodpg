@@ -366,7 +366,8 @@ pub fn ext_function(name: str, v: Vec<Value>) -> Option<Value> fails { PgError }
 
 /// A lock held until its transaction ends. Keys of one bigint and of two integers do not meet.
 pub struct AdvisoryLock {
-    pub pair: bool
+    /// 0 one bigint, 1 two integers, 2 the turn of a serializable transaction.
+    pub space: u8
     pub key: i64
     pub owner: u64
 }
@@ -376,19 +377,43 @@ const ADVISORY_WAIT_NS: u64 = 60_000_000_000
 /// Take an advisory lock for the open transaction. Without one it would end with the statement, so
 /// waiting for the current holder is all there is to do. False: `wait` is off and it is taken.
 pub fn advisory_lock(db: Database, mut sess: SessionState, pair: bool, key: i64, wait: bool) -> bool needs { std.tasks.Tasks } fails { PgError } {
+    let space: u8 = if pair { 1 } else { 0 }
     let me = if sess.tx.active && !sess.tx.implicit { sess.tx.tx_id } else { 0 }
     let t0 = std.perf.now_ns()
     loop {
         let free = true
         Shared.with_mutex(db.advisory) { mut held =>
             for l in held {
-                if l.pair == pair && l.key == key { if l.owner == me { return }; free = false }
+                if l.space == space && l.key == key { if l.owner == me { return }; free = false }
             }
-            if free && me != 0 { held.push(AdvisoryLock { pair, key, owner: me }); sess.advisory = true }
+            if free && me != 0 { held.push(AdvisoryLock { space, key, owner: me }); sess.advisory = true }
         }
         if free { return true }
         if !wait { return false }
+        db.sessions.check(sess.who)?
+        if sess.lock_limit != 0 && std.perf.now_ns() - t0 > sess.lock_limit { fail pg_err("55P03", "canceling statement due to lock timeout") }
         if std.perf.now_ns() - t0 > ADVISORY_WAIT_NS { fail pg_err("55P03", "could not obtain advisory lock: another transaction holds it") }
+        let _ = try std.tasks.sleep(std.time.Duration { ns: 200_000 })
+    }
+}
+
+/// Serializable transactions that may write run one after the other: each sees everything the ones before it
+/// did, and nothing changes behind its back. PostgreSQL lets them overlap and ends one of them (40001) where that
+/// went wrong. The caller takes a new snapshot afterwards. Kept until the transaction ends.
+pub fn take_serial_turn(db: Database, mut sess: SessionState) needs { std.tasks.Tasks } fails { PgError } {
+    let me = sess.tx.tx_id
+    let t0 = std.perf.now_ns()
+    loop {
+        let free = true
+        Shared.with_mutex(db.advisory) { mut held =>
+            for l in held { if l.space == 2 && l.owner != me { free = false } }
+            if free { held.push(AdvisoryLock { space: 2, key: 0, owner: me }); sess.advisory = true }
+        }
+        if free { return }
+        db.sessions.check(sess.who)?
+        let took = std.perf.now_ns() - t0
+        if sess.lock_limit != 0 && took > sess.lock_limit { fail pg_err("55P03", "canceling statement due to lock timeout") }
+        if took > ADVISORY_WAIT_NS { fail pg_err("40001", "could not serialize access: another serializable transaction is still open") }
         let _ = try std.tasks.sleep(std.time.Duration { ns: 200_000 })
     }
 }

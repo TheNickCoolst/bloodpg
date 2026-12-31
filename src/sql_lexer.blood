@@ -184,6 +184,7 @@ pub fn lex_sql(src: [u8]) -> Vec<Token> fails { PgError } {
             let num: i64 = 0
             while i < n && src[i] >= '0' && src[i] <= '9' {
                 num = num * 10 + (src[i] - '0').to_i64()
+                if num > 65535 { fail pg_err("42601", "parameter number too large") }
                 i += 1
             }
             tokens.push(Token { kind: .Param, start, end: i, int_val: num })

@@ -1,5 +1,25 @@
 namespace bloodpg
 
+/// How the server was started.
+pub struct ServerOptions {
+    pub max_connections: u64 = 200
+    /// COPY may read and write files of the server.
+    pub server_files: bool = false
+    /// Where BACKUP writes; empty: not allowed.
+    pub backup_dir: str = ""
+    /// Time between two automatic backups in ns (0: none), and how many are kept.
+    pub backup_every: u64 = 0
+    pub backup_keep: u64 = 7
+    /// If there are any, only these may shut down, back up and end the work of others.
+    pub admins: Vec<str> = []
+    /// Users who may not change anything.
+    pub readers: Vec<str> = []
+    /// Statements that take at least this long are logged, in ms.
+    pub log_slow_ms: u64 = std.u64.MAX
+    /// Resident memory from which on long statements are ended, in bytes.
+    pub memory_limit: u64 = std.u64.MAX
+}
+
 pub struct CatalogCore {
     pub tables_by_name: Map<str, u32>
     pub tables: Vec<Table>
@@ -70,6 +90,9 @@ pub linear struct Database {
     pub ckpt_size: Shared<Atomic<u64>>
     /// pg_advisory_xact_lock() holders.
     pub advisory: Shared<Mutex<Vec<AdvisoryLock>>>
+    pub sessions: Sessions
+    pub auth: Shared<Mutex<AuthConfig>>
+    pub options: ServerOptions = ServerOptions {}
 }
 
 /// 32 unpredictable bytes: BLAKE3 keyed with a per-process secret over a counter.
@@ -104,11 +127,14 @@ pub fn Database.share(db: Database) -> Database {
         rand_ctr: db.rand_ctr.share(),
         ckpt_size: db.ckpt_size.share(),
         advisory: db.advisory.share(),
+        sessions: db.sessions.share(),
+        auth: db.auth.share(),
+        options: db.options.clone(),
     }
 }
 
 pub fn Database.release(move db: Database) needs { std.sys.Fs } {
-    let Database { catalog, wal, tx_mgr, plan_cache, data_dir: _, db_name: _, active_conns, total_queries, shutdown_flag, listen_port, rand_key: _, rand_ctr, ckpt_size, advisory } = db
+    let Database { catalog, wal, tx_mgr, plan_cache, data_dir: _, db_name: _, active_conns, total_queries, shutdown_flag, listen_port, rand_key: _, rand_ctr, ckpt_size, advisory, sessions, auth, options: _ } = db
     Shared.release_mutex_with(move catalog) { move core =>
         let CatalogCore { tables_by_name: _, tables, indexes_by_name: _, index_schemas: _, db_name: _, data_dir: _ } = core
         Vec.drain_with(move tables) { move t => Table.release(move t) }
@@ -123,6 +149,8 @@ pub fn Database.release(move db: Database) needs { std.sys.Fs } {
     Shared.release_atomic(move rand_ctr)
     Shared.release_atomic(move ckpt_size)
     Shared.release_mutex(move advisory)
+    Sessions.release(move sessions)
+    Shared.release_mutex(move auth)
 }
 
 /// Create a pure in-memory database (no disk I/O).
@@ -151,12 +179,18 @@ pub fn Database.memory(db_name: str) -> Database needs { std.sys.Random } fails 
         rand_ctr: Shared.new_atomic(0),
         ckpt_size: Shared.new_atomic(0),
         advisory: Shared.new_mutex([]),
+        sessions: Sessions.new(),
+        auth: Shared.new_mutex(AuthConfig {}),
     }
 }
 
 /// Open or initialize a durable database directory, loading checkpoint + replaying committed WAL records.
 pub fn Database.open(data_dir: str, db_name: str, sync_on: bool) -> Database needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, PgError } {
     std.sys.Fs.make_dir_all(data_dir)?
+    // A server that ended while it wrote a checkpoint leaves a file as large as the database behind.
+    for e in std.sys.Fs.list(data_dir)? {
+        if e.name.starts_with(".checkpoint.bpg.blood-tmp-") || e.name.starts_with(".pg_wal.log.blood-tmp-") { std.sys.Fs.remove(std.path.join(data_dir, e.name))? }
+    }
     let rand_key = new_rand_key()?
     let wal_path = std.path.join(data_dir, "pg_wal.log")
     let ckpt_path = std.path.join(data_dir, "checkpoint.bpg")
@@ -183,6 +217,8 @@ pub fn Database.open(data_dir: str, db_name: str, sync_on: bool) -> Database nee
         rand_ctr: Shared.new_atomic(0),
         ckpt_size: Shared.new_atomic(0),
         advisory: Shared.new_mutex([]),
+        sessions: Sessions.new(),
+        auth: Shared.new_mutex(AuthConfig {}),
     }
     let got = Recovered {}
     let lr: Result<WalWriter, PgError> = try {

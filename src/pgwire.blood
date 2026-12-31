@@ -2,10 +2,12 @@ namespace bloodpg
 
 // PostgreSQL Wire Protocol v3 framing & connection handler.
 // Supports real `psql`, `pgbench` (-M simple / extended / prepared), COPY IN/OUT,
-// multi-statement simple queries, SSLRequest decline, Trust auth, and CancelRequest.
+// multi-statement simple queries, SCRAM-SHA-256 logins and CancelRequest. SSLRequest is declined.
 
 pub struct PreparedStmt {
     pub sql: str
+    /// Parameters it needs.
+    pub nparams: u64 = 0
     pub param_oids: Vec<u32>
     pub stmts: Vec<Stmt>
     pub cached_schema_ver: u64 = 0
@@ -86,12 +88,17 @@ pub fn encode_ready(mut out: std.bytes.Bytes, tx: TxState) {
     out.push_byte(st)
 }
 
-pub fn encode_error(mut out: std.bytes.Bytes, code: str, msg: str) {
+pub fn encode_error(mut out: std.bytes.Bytes, code: str, msg: str) { encode_failure(mut out, "ERROR", code, msg) }
+
+/// An error after which the server closes the connection.
+pub fn encode_fatal(mut out: std.bytes.Bytes, code: str, msg: str) { encode_failure(mut out, "FATAL", code, msg) }
+
+priv fn encode_failure(mut out: std.bytes.Bytes, severity: str, code: str, msg: str) {
     let la = push_msg_hdr(mut out, 'E')
     out.push_byte('S')
-    push_cstr(mut out, "ERROR")
+    push_cstr(mut out, severity)
     out.push_byte('V')
-    push_cstr(mut out, "ERROR")
+    push_cstr(mut out, severity)
     out.push_byte('C')
     push_cstr(mut out, code)
     out.push_byte('M')
@@ -340,14 +347,14 @@ priv fn send_all_buf(fd: std.os.Fd, mut out: std.bytes.Bytes) needs { std.sys.Ne
     let sent: u64 = 0
     while sent < out.len() {
         let n = std.sys.Net.send_from(fd, out, sent)?
-        if n == 0 {
-            out.clear()
-            return
-        }
+        if n == 0 { fail std.sys.IoError { kind: .Other { code: 32 }, path: "client" } }
         sent += n
     }
-    out.clear()
+    // One large result must not occupy memory for as long as the connection lasts.
+    if out.len() > BUFFER_KEPT { out = std.bytes.Bytes.with_capacity(4096) } else { out.clear() }
 }
+
+const BUFFER_KEPT: u64 = 4_194_304
 
 priv fn ensure_bytes(fd: std.os.Fd, mut rx: std.bytes.Bytes, need: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     while rx.len() < need {
@@ -422,17 +429,174 @@ priv fn cleanup_conn_state(
     let _ = s_atomic_add_u64(db.active_conns, 0u64.wrapping_sub(1), .Relaxed)
 }
 
-/// Handle a single blocking PostgreSQL wire-protocol v3 client connection.
+/// Connections beyond `max_connections` that are let in far enough to be told so, or to cancel a statement.
+const SPARE_CONNECTIONS: u64 = 8
+
+/// A line in the log of the server.
+pub fn log_line(text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    std.sys.Stdio.eprintln("${std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })} bloodpg: $text")
+}
+
+/// The next message with the tag `p`, which carries a password or SASL data.
+priv fn read_password_message(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.sys.Net } {
+    if !(ensure_bytes(fd, mut rx, 5) ?? false) || rx.view_of()[0] != 'p' { return .None }
+    let n = read_u32_be(rx.view_of(), 1).to_u64()
+    if n < 4 || n > 8192 || !(ensure_bytes(fd, mut rx, n + 1) ?? false) { return .None }
+    let body = rx.view_range(5, n + 1).to_vec()
+    rx.consume(n + 1)
+    .Some(body)
+}
+
+priv fn encode_sasl(mut out: std.bytes.Bytes, kind: u32, data: str) {
+    let la = push_msg_hdr(mut out, 'R')
+    out.push_u32_be(kind)
+    out.push_str(data)
+    finish_msg(mut out, la)
+}
+
+/// SCRAM-SHA-256. False: the client did not get in, or went away.
+priv fn log_in(db: Database, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, user: str) -> bool needs { std.sys.Net } fails { PgError, std.sys.IoError } {
+    let state = Option<Scram>.None
+    Shared.with_mutex(db.auth) { mut c => if c.required { state = .Some(Scram.new(c, user, db)) } }
+    let .Some(login) = state else { return true }
+    encode_sasl(mut tx, 10, "SCRAM-SHA-256\0\0")
+    send_all_buf(fd, mut tx)?
+    let .Some(first) = read_password_message(fd, mut rx) else { return false }
+    let pos: u64 = 0
+    let mechanism = read_cstr_from(first.view_of(), mut pos)
+    if mechanism != "SCRAM-SHA-256" || pos + 4 > first.len() { fail pg_err("28000", "this server expects SCRAM-SHA-256 authentication") }
+    let text = std.text.from_utf8_slice(first.view_of()[pos + 4..first.len()]) catch { _ => fail pg_err("08P01", "malformed SCRAM message") }
+    encode_sasl(mut tx, 11, login.begin(text)?)
+    send_all_buf(fd, mut tx)?
+    let .Some(last) = read_password_message(fd, mut rx) else { return false }
+    let proof = std.text.from_utf8_slice(last.view_of()) catch { _ => fail pg_err("08P01", "malformed SCRAM message") }
+    let .Some(done) = login.finish(proof)? else { fail pg_err_owned("28P01", "password authentication failed for user \"$user\"") }
+    encode_sasl(mut tx, 12, done)
+    true
+}
+
+/// Settings a client passes along when it connects: `-c name=value` and `--name=value`.
+priv fn start_options(raw: str) -> Vec<(str, str)> fails { PgError } {
+    let words: Vec<str> = []
+    let w = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i <= raw.len() {
+        let b: u8 = if i < raw.len() { raw.byte(i) } else { ' ' }
+        if b == ' ' && i >= raw.len() || b == ' ' || b == '\t' || b == '\n' { if w.len() > 0 { words.push(w.to_str() ?? ""); w.clear() }; i += 1; continue }
+        if b == '\\' && i + 1 < raw.len() { w.push_byte(raw.byte(i + 1)); i += 2; continue }
+        w.push_byte(b)
+        i += 1
+    }
+    let out: Vec<(str, str)> = []
+    let k: u64 = 0
+    while k < words.len() {
+        let one: str = if words[k] == "-c" && k + 1 < words.len() { k += 1; words[k].clone() } else if words[k].starts_with("--") { words[k][2..words[k].len()].clone() } else if words[k].starts_with("-c") { words[k][2..words[k].len()].clone() } else { "" }
+        let .Ok(at) = try one.find("=") else { fail pg_err_owned("22023", "invalid command-line argument for the server: ${words[k]}") }
+        out.push((one[0..at].clone().replace("-", "_"), one[at + 1..one.len()].clone()))
+        k += 1
+    }
+    out
+}
+
+/// Everything before the first statement. False: this connection ends here.
+priv fn start_session(db: Database, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut sess: SessionState, secret: i32) -> bool needs { std.sys.Net } fails { PgError, std.sys.IoError } {
+    let settings: Vec<(str, str)> = []
+    let unknown: Vec<str> = []
+    let minor: u32 = 0
+    loop {
+        if !ensure_bytes(fd, mut rx, 8)? { return false }
+        let msg_len = read_u32_be(rx.view_of(), 0).to_u64()
+        let code = read_u32_be(rx.view_of(), 4)
+        if msg_len < 8 || msg_len > 16384 || !ensure_bytes(fd, mut rx, msg_len)? { return false }
+        if code == 80877103 || code == 80877104 {
+            // SSLRequest, GSSENCRequest: no.
+            rx.consume(msg_len)
+            tx.push_byte('N')
+            send_all_buf(fd, mut tx)?
+            continue
+        }
+        if code == 80877102 {
+            if msg_len == 16 { let _ = db.sessions.cancel(read_u32_be(rx.view_of(), 8).to_i32(), .Some(read_u32_be(rx.view_of(), 12).to_i32())) }
+            return false
+        }
+        if (code >> 16) != 3 { fail pg_err_owned("0A000", "unsupported frontend protocol ${code >> 16}.${code & 0xFFFF}: server supports 3.0") }
+        minor = code & 0xFFFF
+        let pos: u64 = 8
+        let v = rx.view_range(0, msg_len)
+        while pos < msg_len && v[pos] != 0 {
+            let k = read_cstr_from(v, mut pos)
+            let val = read_cstr_from(v, mut pos)
+            match k {
+                "user" => sess.user = val
+                "database" => sess.database = val
+                "options" => settings.append_cloned(start_options(val)?)
+                "replication" => { if val != "false" && val != "off" && val != "0" && val != "no" { fail pg_err("0A000", "bloodpg does not support replication connections") } }
+                _ => { if k.starts_with("_pq_.") { unknown.push(k) } else { settings.push((k, val)) } }
+            }
+        }
+        rx.consume(msg_len)
+        break
+    }
+    if s_atomic_load_u64(db.shutdown_flag, .Acquire) != 0 { fail pg_err("57P03", "the database system is shutting down") }
+    if db.sessions.count() > db.options.max_connections { fail pg_err("53300", "sorry, too many clients already") }
+    if minor > 0 || unknown.len() > 0 {
+        let la = push_msg_hdr(mut tx, 'v')
+        tx.push_u32_be(0)
+        tx.push_u32_be(unknown.len().to_u32())
+        for u in unknown { push_cstr(mut tx, u) }
+        finish_msg(mut tx, la)
+    }
+    if !log_in(db, fd, mut rx, mut tx, sess.user)? { return false }
+    sess.admin = db.options.admins.len() == 0 || db.options.admins.contains(sess.user)
+    sess.reader = db.options.readers.contains(sess.user)
+    for (k, v) in settings { let _ = change_setting(db, mut sess, k, v, false)? }
+
+    encode_auth_ok(mut tx)
+    encode_param_status(mut tx, "server_version", "17.2")
+    encode_param_status(mut tx, "client_encoding", "UTF8")
+    encode_param_status(mut tx, "server_encoding", "UTF8")
+    encode_param_status(mut tx, "DateStyle", "ISO, MDY")
+    encode_param_status(mut tx, "IntervalStyle", "postgres")
+    encode_param_status(mut tx, "integer_datetimes", "on")
+    encode_param_status(mut tx, "standard_conforming_strings", "on")
+    encode_param_status(mut tx, "TimeZone", "UTC")
+    encode_param_status(mut tx, "is_superuser", if sess.admin { "on" } else { "off" })
+    encode_param_status(mut tx, "session_authorization", sess.user)
+    encode_param_status(mut tx, "application_name", sess.app_name)
+    encode_backend_key(mut tx, sess.client_pid, secret)
+    encode_ready(mut tx, sess.tx)
+    send_all_buf(fd, mut tx)?
+    true
+}
+
+/// Serve one client until it leaves.
 pub fn handle_connection(
     db: Database,
     fd: std.os.Fd,
     pid: i32,
     default_sync: bool,
-) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let r = db.random_bytes()
+    let secret = read_u32_be(r[0..4], 0).to_i32()
+    let who = db.sessions.open(pid, secret, fd.borrow().raw_fd(), db.options.max_connections + SPARE_CONNECTIONS)
+    if who == 0 { refuse_connection(fd); return }
+    serve_session(db, fd, pid, who, secret, default_sync)
+    db.sessions.close(who)
+}
+
+priv fn serve_session(
+    db: Database,
+    fd: std.os.Fd,
+    pid: i32,
+    who: u64,
+    secret: i32,
+    default_sync: bool,
+) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
     let rx = std.bytes.Bytes.with_capacity(4096)
     let tx = std.bytes.Bytes.with_capacity(4096)
     let cell_buf = std.bytes.Bytes.with_capacity(256)
     let sess = SessionState.new(default_sync, pid, db.db_name)
+    sess.who = who
     let stmts_map: Map<str, PreparedStmt> = Map.new()
     let portals: Map<str, PortalState> = Map.new()
     let unnamed_portal = PortalState { stmt_name: "", params: [], result_formats: [] }
@@ -447,41 +611,18 @@ pub fn handle_connection(
     let no_fmts: [i16] = []
     let ignore_until_sync = false
 
-    // 1. Startup handshake loop (handles optional SSLRequest 'N' decline and CancelRequest)
-    let ok = true
-    let started = false
-    while !started {
-        let k1 = ensure_bytes(fd, mut rx, 8) ?? false
-        if !k1 { ok = false; break }
-        let msg_len = read_u32_be(rx.view_of(), 0).to_u64()
-        let code = read_u32_be(rx.view_of(), 4)
-        if msg_len < 8 || msg_len > 16384 { ok = false; break }
-        let k2 = ensure_bytes(fd, mut rx, msg_len) ?? false
-        if !k2 { ok = false; break }
-        if code == 80877103 {
-            // SSLRequest: decline gracefully with 'N'
-            rx.consume(msg_len)
-            tx.push_byte('N')
-            let _ = try send_all_buf(fd, mut tx)
-            continue
-        }
-        if code == 80877102 {
-            // CancelRequest: close cleanly
-            ok = false
-            break
-        }
-        // Parse startup key=value pairs
-        let pos: u64 = 8
-        let v = rx.view_range(0, msg_len)
-        while pos < msg_len && v[pos] != 0 {
-            let k = read_cstr_from(v, mut pos)
-            let val = read_cstr_from(v, mut pos)
-            if k == "user" { sess.user = val }
-            else if k == "database" { sess.database = val }
-            else if k == "application_name" { sess.app_name = val }
-        }
-        rx.consume(msg_len)
-        started = true
+    let refused: Option<PgError> = .None
+    let ok = start_session(db, fd, mut rx, mut tx, mut sess, secret) catch {
+        PgError { code, message } => { refused = .Some(PgError { code, message }); false }
+        std.sys.IoError { .. } => false
+    }
+    if refused.is_none() && !ok { refused = db.sessions.ended_by(who) }
+    if refused is .Some(e) {
+        // Slow down guessing.
+        if e.code == "28P01" { log_line(e.message); let _ = try std.tasks.sleep(std.time.Duration { ns: 500_000_000 }) }
+        tx.clear()
+        encode_fatal(mut tx, e.code, e.message)
+        let _ = try send_all_buf(fd, mut tx)
     }
     if !ok {
         abort_copy_opt(move copy_stream, db, mut sess)
@@ -489,28 +630,17 @@ pub fn handle_connection(
         return
     }
 
-    // 2. Send Trust AuthenticationOk + ParameterStatus + BackendKeyData + ReadyForQuery
-    encode_auth_ok(mut tx)
-    encode_param_status(mut tx, "server_version", "17.2")
-    encode_param_status(mut tx, "client_encoding", "UTF8")
-    encode_param_status(mut tx, "server_encoding", "UTF8")
-    encode_param_status(mut tx, "DateStyle", "ISO, MDY")
-    encode_param_status(mut tx, "integer_datetimes", "on")
-    encode_param_status(mut tx, "standard_conforming_strings", "on")
-    encode_param_status(mut tx, "TimeZone", "UTC")
-    encode_backend_key(mut tx, pid, 1234567)
-    encode_ready(mut tx, sess.tx)
-    if (try send_all_buf(fd, mut tx)) is .Err(_) {
-        abort_copy_opt(move copy_stream, db, mut sess)
-        ConnTableCache.release(move tcache)
-        return
-    }
-
-    // 3. Main message dispatch loop
+    // Main message dispatch loop
     let _ = s_atomic_add_u64(db.active_conns, 1, .Relaxed)
     loop {
-        let ok = ensure_bytes(fd, mut rx, 5) ?? false
-        if !ok { break }
+        if rx.len() < 5 {
+            db.sessions.doing(who, if sess.tx.active { DO_IDLE_TX } else { DO_IDLE })
+            if !(ensure_bytes(fd, mut rx, 5) ?? false) {
+                if db.sessions.ended_by(who) is .Some(e) { encode_fatal(mut tx, e.code, e.message); let _ = try send_all_buf(fd, mut tx) }
+                break
+            }
+            db.sessions.doing(who, DO_RUN)
+        }
         let tag = rx.view_of()[0]
         let mlen = read_u32_be(rx.view_of(), 1).to_u64()
         if mlen < 4 || mlen > 67108864 { break }
@@ -519,7 +649,7 @@ pub fn handle_connection(
         if !ok2 { break }
 
         if s_atomic_load_u64(db.shutdown_flag, .Acquire) != 0 && tag != 'X' {
-            encode_error(mut tx, "57P01", "terminating connection due to administrator command")
+            encode_fatal(mut tx, "57P01", "terminating connection due to administrator command")
             let _ = try send_all_buf(fd, mut tx)
             break
         }
@@ -593,6 +723,13 @@ pub fn handle_connection(
                 encode_ready(mut tx, sess.tx)
                 if (try send_all_buf(fd, mut tx)) is .Err(_) { break }
                 continue
+            } else if tag == 'H' || tag == 'S' {
+                rx.consume(total)
+                continue
+            } else if tag != 'X' {
+                encode_fatal(mut tx, "08P01", "unexpected message during COPY from stdin")
+                let _ = try send_all_buf(fd, mut tx)
+                break
             }
         }
 
@@ -604,6 +741,8 @@ pub fn handle_connection(
             }
             'Q' => {
                 // Simple Query (supports multi-statement SQL and COPY!)
+                db.sessions.doing(who, DO_RUN)
+                let t0 = if db.options.log_slow_ms == std.u64.MAX { 0 } else { std.perf.now_ns() }
                 let end = total
                 if end > 5 && rx.view_of()[end - 1] == 0 { end -= 1 }
                 let sql_slice = rx.view_range(5, end)
@@ -650,18 +789,12 @@ pub fn handle_connection(
                                     }
                                     break
                                 } else {
+                                    if r.tag == "DISCARD ALL" || r.tag == "DEALLOCATE ALL" { stmts_map = Map.new(); portals = Map.new(); cursors = Map.new(); has_unnamed_portal = false }
                                     let is_sd = r.tag == "SHUTDOWN"
                                     encode_query_result(mut tx, r, no_fmts, mut cell_buf)
                                     if is_sd {
                                         encode_ready(mut tx, sess.tx)
                                         let _ = try send_all_buf(fd, mut tx)
-                                        let lp = s_atomic_load_u64(db.listen_port, .Acquire).to_u16()
-                                        if lp > 0 {
-                                            let waddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: lp }
-                                            if (try std.sys.Net.connect(waddr, .None)) is .Ok(wfd) {
-                                                std.sys.Net.close_quiet(move wfd)
-                                            }
-                                        }
                                         cleanup_conn_state(db, mut sess, move tcache, move copy_stream)
                                         return
                                     }
@@ -674,6 +807,7 @@ pub fn handle_connection(
                         }
                     }
                 }
+                if t0 != 0 { log_slow(db, sess, t0, sql_slice) }
                 rx.consume(total)
                 if !in_copy_in {
                     encode_ready(mut tx, sess.tx)
@@ -715,6 +849,7 @@ pub fn handle_connection(
                         match move cols {
                             .Ok(c) => {
                                 stmts_map.insert(move stmt_name, PreparedStmt {
+                                    nparams: count_params(sql_str) ?? 0,
                                     sql: sql_str,
                                     param_oids: poids,
                                     stmts: parsed,
@@ -770,6 +905,9 @@ pub fn handle_connection(
                     bind_err = .Some(pg_err("08P01", "insufficient data left in message"))
                     0
                 }
+                if stmts_map.get_view(stmt_name) is .Some(ps) {
+                    if ps.nparams != n_pvals && !(ps.nparams < n_pvals && n_pvals <= ps.param_oids.len()) { bind_err = .Some(pg_err_owned("08P01", "bind message supplies $n_pvals parameters, but prepared statement \"$stmt_name\" requires ${ps.nparams}")) }
+                } else { bind_err = .Some(pg_err_owned("26000", "prepared statement \"$stmt_name\" does not exist")) }
                 if n_pfmts > 1 && n_pfmts != n_pvals {
                     bind_err = .Some(pg_err("08P01", "bind message has incorrect format code count"))
                 }
@@ -911,6 +1049,8 @@ pub fn handle_connection(
                         if portals.get_view(portal_name) is .Some(pv) { pv.result_formats.view_of() } else { no_fmts }
                     }
                     if stmts_map.get_view(pt_stmt) is .Some(ps) {
+                        let t0 = if db.options.log_slow_ms == std.u64.MAX { 0 } else { std.perf.now_ns() }
+                        defer if t0 != 0 { log_slow(db, sess, t0, ps.sql) }
                         if ps.stmts.len() == 0 {
                             encode_empty_query(mut tx)
                         } else {
@@ -948,6 +1088,12 @@ pub fn handle_connection(
                                     match move eres {
                                         .Ok(results) => {
                                             for i in 0..results.len() {
+                                                if results[i].is_copy_in {
+                                                    if sess.tx.active { sess.tx.aborted = true }
+                                                    encode_error(mut tx, "0A000", "COPY FROM STDIN needs the simple query protocol in bloodpg")
+                                                    ignore_until_sync = true
+                                                    break
+                                                }
                                                 let r = std.mem.replace(mut results[i], QueryResult.empty(""))
                                                 // Types as announced: the client decodes by them.
                                                 if ps.cols is .Some(cs) && r.cols.len() == cs.len() { r.cols = cs.clone() }
@@ -1005,6 +1151,12 @@ pub fn handle_connection(
                 // Sync
                 rx.consume(total)
                 ignore_until_sync = false
+                // Portals end with their transaction.
+                if !sess.tx.active {
+                    if portals.len() > 0 { portals = Map.new() }
+                    if cursors.len() > 0 { cursors = Map.new() }
+                }
+                db.sessions.doing(who, DO_RUN)
                 encode_ready(mut tx, sess.tx)
                 if (try send_all_buf(fd, mut tx)) is .Err(_) { break }
             }
@@ -1105,137 +1257,267 @@ priv fn decode_wire_param(raw: [u8], fmt: i16, oid: u32) -> Value fails { PgErro
     .Text(move s)
 }
 
-/// Start a multi-threaded PostgreSQL v3 TCP server accepting concurrent clients via PoolTasks.
-const MAX_CONNECTIONS: u64 = 1000
+/// A statement that took longer than --log-slow. The text can hold anything a client sent: no line breaks.
+priv fn log_slow(db: Database, sess: SessionState, t0: u64, sql: [u8]) needs { std.sys.Stdio, std.sys.Clock } {
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    if ms < db.options.log_slow_ms { return }
+    let b = std.bytes.Bytes.with_capacity(1100)
+    for c in sql { if b.len() >= 1000 { break }; b.push_byte(if c < ' ' || c == 127 { ' ' } else { c }) }
+    // The cut may have hit the middle of a character.
+    let text: str = ""
+    for _ in 0..4 { text = b.to_str() ?? ""; if text.len() > 0 || b.len() == 0 { break }; b.truncate(b.len() - 1) }
+    log_line("slow statement, $ms ms, pid ${sess.client_pid}, user ${sess.user}: $text")
+}
 
 priv fn refuse_connection(fd: std.os.Fd) needs { std.sys.Net } {
     let out = std.bytes.Bytes.new()
-    encode_error(mut out, "53300", "sorry, too many clients already")
+    encode_fatal(mut out, "53300", "sorry, too many clients already")
     let _ = try send_all_buf(fd, mut out)
 }
 
+/// Find out after a minute or two that a client is gone, instead of keeping its connection forever.
+priv fn keep_alive(fd: std.os.Fd) needs { Sock } {
+    let raw = fd.borrow().raw_fd()
+    let linux = std.os.target() is .Linux
+    let _ = Sock.setsockopt(raw, std.os.SOL_SOCKET, if linux { 9 } else { 8 }, SockInt { value: 1 }, 4)
+    if linux {
+        // TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT
+        for (name, x) in [(4i32, 60i32), (5, 10), (6, 6)] { let _ = Sock.setsockopt(raw, 6, name, SockInt { value: x }, 4) }
+    }
+}
+
+/// How long running statements may take to finish at shutdown, and how long the others get to notice the flag.
+const SHUTDOWN_ROUNDS: u64 = 120
+const STOP_ROUNDS: u64 = 80
+
+/// Every connection holds a thread of the pool while it waits; so do the acceptor, the checkpointer and the
+/// monitor. More connections than threads would wait forever without a word.
+pub fn connection_limit(wanted: u64) -> u64 needs { std.tasks.Tasks } {
+    let room = std.tasks.Tasks.carrier_limit()
+    let most = if room > SPARE_CONNECTIONS + 12 { room - SPARE_CONNECTIONS - 8 } else { 4 }
+    std.num.min(std.num.min(wanted, most), MAX_SESSIONS - SPARE_CONNECTIONS)
+}
+
+/// Serve clients until SIGTERM, SIGINT or the statement SHUTDOWN. `signals` was opened before the first
+/// thread started.
 pub fn serve_tcp(
     db: Database,
-    host: str,
+    addr: std.sys.Ipv4Addr,
     port: u16,
     default_sync: bool,
-) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let ip = parse_ipv4(host)
-    let addr = std.sys.SocketAddr.V4 { ip, port }
+    move signals: std.sys.SignalWatcher,
+    password_file: str,
+) needs { std.sys.Net, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.sys.Signals, Sock } fails { std.sys.IoError } {
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1024 }
-    let listener = std.sys.Net.listen(addr, opts)?
+    let listener = match move (try std.sys.Net.listen(.V4 { ip: addr, port }, opts)) {
+        .Ok(fd) => fd
+        .Err(e) => { close_watcher(move signals); fail e }
+    }
     let actual_port = std.sys.Net.local_port(listener) ?? port
     s_atomic_store_u64(db.listen_port, actual_port.to_u64(), .Release)
-    std.sys.Stdio.eprintln("bloodpg 0.1.0 listening on $host:$actual_port (PostgreSQL 17.2 wire v3, sync=${default_sync})")
-    let pid_counter = Shared.new_atomic(1000i32)
+    log_line("$VERSION listening on ${ipv4_text(addr)}:$actual_port (PostgreSQL 17.2 wire v3, sync=${default_sync}, up to ${db.options.max_connections} connections)")
+    let most = db.options.max_connections + SPARE_CONNECTIONS
     // One worker per connection, started when all existing ones are busy.
     let open_conns = Shared.new_atomic(0u64)
-    let accept_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(MAX_CONNECTIONS)
-    let db_ch: std.sync.Channel<Database> = std.sync.Channel.new(MAX_CONNECTIONS + 1)
+    let accept_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(most)
+    let db_ch: std.sync.Channel<Database> = std.sync.Channel.new(most + 2)
+    let pid_counter = Shared.new_atomic(1000i32)
+    let watcher_ch: std.sync.Channel<std.sys.SignalWatcher> = std.sync.Channel.new(1)
+    match move watcher_ch.send(move signals) { .Ok(()) => (), .Err(.Closed { item }) => close_watcher(move item), .Err(.Full { item }) => close_watcher(move item) }
+    // An address that reaches the listener from this machine.
+    let near = if addr.addr == 0 { std.sys.Ipv4Addr { addr: 0x7f00_0001 } } else { addr }
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         let workers: u64 = 0
-        // Keeps the WAL short in the background; sessions go on meanwhile.
-        match move db_ch.try_send(db.share()) {
-            .Ok(()) => ()
-            .Err(.Closed { item }) => Database.release(move item)
-            .Err(.Full { item }) => Database.release(move item)
-        }
+        // Every thread gets a handle of its own.
+        hand_over(db_ch, db)
+        hand_over(db_ch, db)
         tasks.push_linear(fork {
-            match move (try db_ch.recv()) {
-                .Ok(d) => {
-                    let pause: u64 = 0
-                    while s_atomic_load_u64(d.shutdown_flag, .Acquire) == 0 {
-                        let f = std.sync.WaitFlag.new()
-                        let _ = f.wait_timeout(100_000_000)
-                        std.sync.WaitFlag.close(move f)
-                        if pause > 0 { pause -= 1; continue }
-                        if d.checkpoint_due() && (try d.checkpoint()) is .Err(_) {
-                            std.sys.Stdio.eprintln("bloodpg: automatic checkpoint failed; the WAL is kept, next attempt in 30 s")
-                            pause = 300
-                        }
-                    }
-                    Database.release(move d)
-                }
-                .Err(_) => ()
+            if move (try db_ch.recv()) is .Ok(d) {
+                checkpoint_loop(d)
+                Database.release(move d)
             }
         })
-        loop {
-            let acc_res = try std.sys.Net.accept(listener)
-            let .Ok(client_fd) = acc_res else {
-                break
-            }
-            if s_atomic_load_u64(db.shutdown_flag, .Acquire) != 0 {
-                std.sys.Net.close_quiet(move client_fd)
-                break
-            }
-            if s_atomic_add_u64(open_conns, 1, .AcqRel) >= MAX_CONNECTIONS {
-                refuse_connection(client_fd)
-                std.sys.Net.close_quiet(move client_fd)
-                let _ = s_atomic_add_u64(open_conns, 0u64.wrapping_sub(1), .AcqRel)
-                continue
-            }
-            if s_atomic_load_u64(open_conns, .Acquire) > workers {
-                match move db_ch.try_send(db.share()) {
-                    .Ok(()) => ()
-                    .Err(.Closed { item }) => Database.release(move item)
-                    .Err(.Full { item }) => Database.release(move item)
+        tasks.push_linear(fork {
+            if move (try db_ch.recv()) is .Ok(d) {
+                if move (try watcher_ch.recv()) is .Ok(w) {
+                    monitor(d, w, password_file)
+                    close_watcher(move w)
                 }
-                workers += 1
-                tasks.push_linear(fork {
-                    match move (try db_ch.recv()) {
-                        .Ok(db_w) => {
-                            loop {
-                                let fd_res = try accept_ch.recv()
-                                let .Ok(fd) = fd_res else { break }
-                                let pid = Shared.with(pid_counter) { a => a.fetch_add(1, .Relaxed) }
-                                handle_connection(db_w, fd, pid, default_sync)
-                                std.sys.Net.close_quiet(move fd)
-                                let _ = s_atomic_add_u64(open_conns, 0u64.wrapping_sub(1), .AcqRel)
-                            }
-                            Database.release(move db_w)
-                        }
-                        .Err(_) => ()
+                // The thread below waits for a connection: here is one.
+                if move (try std.sys.Net.connect(.V4 { ip: near, port: actual_port }, .None)) is .Ok(wake) { std.sys.Net.close_quiet(move wake) }
+                Database.release(move d)
+            }
+        })
+        while accept_one(db, listener, open_conns, accept_ch) {
+            if s_atomic_load_u64(open_conns, .Acquire) <= workers { continue }
+            hand_over(db_ch, db)
+            workers += 1
+            tasks.push_linear(fork {
+                if move (try db_ch.recv()) is .Ok(own) {
+                    loop {
+                        let .Ok(fd) = try accept_ch.recv() else { break }
+                        let pid = Shared.with(pid_counter) { a => a.fetch_add(1, .Relaxed) }
+                        handle_connection(own, fd, pid & 0x7FFF_FFFF, default_sync)
+                        std.sys.Net.close_quiet(move fd)
+                        let _ = s_atomic_add_u64(open_conns, 0u64.wrapping_sub(1), .AcqRel)
                     }
-                })
-            }
-            match move accept_ch.send(move client_fd) {
-                .Ok(()) => ()
-                .Err(.Closed { item }) => {
-                    std.sys.Net.close_quiet(move item)
-                    break
+                    Database.release(move own)
                 }
-                .Err(.Full { item }) => {
-                    std.sys.Net.close_quiet(move item)
-                }
-            }
+            })
         }
         accept_ch.close()
-        db_ch.close()
-        // Let running statements finish, then end the waits of idle connections.
-        for _ in 0..150 {
-            if db.tx_mgr.active_snapshots() == 0 { break }
-            let _ = try std.tasks.sleep(std.time.Duration { ns: 20_000_000 })
+        // Let running statements finish, stop the others, then end the waits of idle connections.
+        for i in 0..SHUTDOWN_ROUNDS + STOP_ROUNDS {
+            if db.sessions.running() == 0 { break }
+            if i >= SHUTDOWN_ROUNDS { db.sessions.stop_all() }
+            let _ = try std.tasks.sleep(std.time.Duration { ns: 25_000_000 })
         }
+        db_ch.close()
         std.tasks.scope_token().cancel()
         Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
     }
+    std.sync.Channel.close_drain(move watcher_ch) { move w => close_watcher(move w) }
     std.sync.Channel.close_drain(move accept_ch) { move fd => std.sys.Net.close_quiet(move fd) }
     std.sync.Channel.close_drain(move db_ch) { move d => Database.release(move d) }
     Shared.release_atomic(move pid_counter)
     Shared.release_atomic(move open_conns)
     std.sys.Net.close_quiet(move listener)
+    log_line("shut down")
 }
 
-pub fn parse_ipv4(s: str) -> std.sys.Ipv4Addr {
-    let parts = s.split(".")
-    if parts.len() == 4 {
-        let a = std.num.parse_u64(parts[0]) ?? 127
-        let b = std.num.parse_u64(parts[1]) ?? 0
-        let c = std.num.parse_u64(parts[2]) ?? 0
-        let d = std.num.parse_u64(parts[3]) ?? 1
-        let raw = (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
-        return std.sys.Ipv4Addr { addr: raw }
+pub fn close_watcher(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.Signals.close(move w) }
+
+/// Wait for a client and queue its connection. False when the server shuts down.
+priv fn accept_one(db: Database, listener: std.os.Fd, open_conns: Shared<Atomic<u64>>, accept_ch: std.sync.Channel<std.os.Fd>) -> bool needs { std.sys.Net, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, Sock } {
+    let acc = try std.sys.Net.accept(listener)
+    if s_atomic_load_u64(db.shutdown_flag, .Acquire) != 0 || std.tasks.scope_cancelled() {
+        match move acc { .Ok(fd) => std.sys.Net.close_quiet(move fd), .Err(_) => () }
+        return false
     }
-    std.sys.Ipv4Addr { addr: 0x7f00_0001 }
+    match move acc {
+        .Ok(fd) => {
+            keep_alive(fd)
+            if s_atomic_add_u64(open_conns, 1, .AcqRel) >= db.options.max_connections + SPARE_CONNECTIONS {
+                refuse_connection(fd)
+                std.sys.Net.close_quiet(move fd)
+                let _ = s_atomic_add_u64(open_conns, 0u64.wrapping_sub(1), .AcqRel)
+                return true
+            }
+            match move accept_ch.send(move fd) {
+                .Ok(()) => ()
+                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+                .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+            }
+        }
+        .Err(e) => {
+            // The client gave up, or this process is out of files or memory: that passes.
+            log_line("cannot accept a connection: ${std.text.show(e)}")
+            let _ = try std.tasks.sleep(std.time.Duration { ns: 250_000_000 })
+        }
+    }
+    true
+}
+
+/// A handle of the database for another thread.
+priv fn hand_over(ch: std.sync.Channel<Database>, db: Database) needs { std.sys.Fs } {
+    match move ch.try_send(db.share()) {
+        .Ok(()) => ()
+        .Err(.Closed { item }) => Database.release(move item)
+        .Err(.Full { item }) => Database.release(move item)
+    }
+}
+
+/// Back up if it is time to. False: it did not work and should be tried again later.
+priv fn automatic_backup(db: Database) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } {
+    if !(backup_due(db) ?? true) { return true }
+    match try make_backup(db) {
+        .Ok((dir, size)) => log_line("backup written to $dir, $size bytes")
+        .Err(e) => { log_line("automatic backup failed: ${e.message}; next attempt in 10 minutes"); return false }
+    }
+    // Only after a new one is there.
+    match try prune_backups(db) {
+        .Ok(gone) => { for i in 0..gone.len() { log_line("old backup ${gone[i]} removed") } }
+        .Err(e) => log_line("cannot remove old backups: ${std.text.show(e)}")
+    }
+    true
+}
+
+/// Keeps the WAL short in the background; sessions go on meanwhile.
+priv fn checkpoint_loop(db: Database) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } {
+    let pause: u64 = 0
+    // Rounds until the next look at the backups.
+    let wait: u64 = 0
+    let halted = false
+    while s_atomic_load_u64(db.shutdown_flag, .Acquire) == 0 {
+        if (try std.tasks.sleep(std.time.Duration { ns: 100_000_000 })) is .Err(_) { return }
+        if !halted && s_atomic_load_u64(db.tx_mgr.halted, .Acquire) != 0 {
+            halted = true
+            log_line("the WAL cannot be written (is the disk full?): no change is accepted until the server is restarted")
+        }
+        if pause > 0 { pause -= 1; continue }
+        if db.options.backup_every != 0 {
+            if wait > 0 { wait -= 1 } else { wait = if automatic_backup(db) { 600 } else { 6000 } }
+        }
+        if db.checkpoint_due() && (try db.checkpoint()) is .Err(_) {
+            log_line("automatic checkpoint failed; the WAL is kept, next attempt in 30 s")
+            pause = 300
+        }
+    }
+}
+
+/// Signals, timeouts and the memory limit. Returns when the server is to shut down.
+priv fn monitor(db: Database, signals: std.sys.SignalWatcher, password_file: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Signals, Sock } {
+    let short = false
+    let round: u64 = 0
+    loop {
+        if s_atomic_load_u64(db.shutdown_flag, .Acquire) != 0 { return }
+        match (try std.sys.Signals.wait(signals, .Some(MONITOR_NS))).ok() ?? .None {
+            .Some(.Hup) => {
+                if password_file.len() == 0 { continue }
+                match try load_passwords(db, password_file) {
+                    .Ok(()) => log_line("password file read again")
+                    .Err(e) => log_line("password file not read again, the old one stays: ${e.message}")
+                }
+            }
+            .Some(_) => {
+                log_line("shutdown requested by a signal")
+                s_atomic_store_u64(db.shutdown_flag, 1, .Release)
+                return
+            }
+            .None => ()
+        }
+        round += 1
+        if db.options.memory_limit != std.u64.MAX && round % 4 == 0 {
+            let over = (std.perf.rss_bytes() ?? 0) > db.options.memory_limit
+            if over && !short { log_line("memory limit reached: statements that run longer than 0.25 s are ended") }
+            short = over
+        }
+        let _ = db.sessions.watch(short)
+    }
+}
+
+pub fn load_passwords(db: Database, path: str) needs { std.sys.Fs } fails { PgError } {
+    let st = std.sys.Fs.stat(path) catch { _ => fail pg_err_owned("58P01", "cannot read \"$path\"") }
+    if (st.mode & 0o077) != 0 { fail pg_err_owned("F0000", "\"$path\" can be read by other users of this machine: chmod 600") }
+    let text = std.sys.Fs.read_text(path) catch { _ => fail pg_err_owned("58P01", "cannot read \"$path\"") }
+    let c = AuthConfig.parse(text, db)?
+    for n in db.options.admins { if !c.users.contains(n) { fail pg_err_owned("F0000", "administrator \"$n\" has no line in the password file") } }
+    for n in db.options.readers { if !c.users.contains(n) { fail pg_err_owned("F0000", "read-only user \"$n\" has no line in the password file") } }
+    Shared.with_mutex(db.auth) { mut a => a = c.clone() }
+}
+
+pub fn ipv4_text(a: std.sys.Ipv4Addr) -> str { "${a.addr >> 24}.${(a.addr >> 16) & 255}.${(a.addr >> 8) & 255}.${a.addr & 255}" }
+
+pub fn parse_ipv4(s: str) -> Option<std.sys.Ipv4Addr> {
+    if s == "localhost" { return .Some(std.sys.Ipv4Addr { addr: 0x7f00_0001 }) }
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let raw: u32 = 0
+    for p in parts {
+        let n = std.num.parse_u64(p) ?? 256
+        if n > 255 { return .None }
+        raw = (raw << 8) | n.to_u32()
+    }
+    .Some(std.sys.Ipv4Addr { addr: raw })
 }

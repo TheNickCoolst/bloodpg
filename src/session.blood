@@ -1,0 +1,230 @@
+namespace bloodpg
+
+// Open sessions and what other threads may ask of them: cancel a statement, enforce timeouts, end a
+// connection. A session only publishes what it is doing; the monitor thread looks at that every
+// MONITOR_NS and raises a flag, and the loops of the executor look at the flag.
+
+/// The connections of a server; more than this are never accepted.
+pub const MAX_SESSIONS: u64 = 1000
+const CELLS: u64 = 8
+/// Cells of a session: the flag, what the session is doing, and its limits in ns (0: none).
+const C_STOP: u64 = 0
+const C_DOING: u64 = 1
+const C_STMT_LIMIT: u64 = 2
+const C_IDLE_LIMIT: u64 = 3
+
+/// `C_DOING` is a counter times 4 plus one of these.
+pub const DO_IDLE: u64 = 0
+pub const DO_RUN: u64 = 1
+pub const DO_IDLE_TX: u64 = 2
+pub const DO_LOGIN: u64 = 3
+
+/// The flag is the value of `C_DOING` it is meant for times 8 plus one of these. A request that arrives
+/// late therefore never hits the next statement.
+pub const STOP_CANCEL: u64 = 1
+pub const STOP_TIMEOUT: u64 = 2
+pub const STOP_MEMORY: u64 = 3
+pub const STOP_SHUTDOWN: u64 = 4
+pub const STOP_IDLE: u64 = 5
+
+/// How often the monitor looks, and with that how exact the timeouts are.
+pub const MONITOR_NS: u64 = 25_000_000
+/// A client has this long to say who it is.
+const LOGIN_NS: u64 = 30_000_000_000
+/// Short of memory, statements that run longer than this are ended.
+const MEMORY_GRACE_NS: u64 = 250_000_000
+
+@derive(Copy)
+priv struct SessionCard {
+    pub pid: i32 = 0
+    /// pg_terminate_backend() asked for the end of this connection.
+    pub doomed: bool = false
+    pub secret: i32 = 0
+    pub fd: i32 = -1
+    /// What the monitor saw last, and since when.
+    pub doing: u64 = 0
+    pub since: u64 = 0
+}
+
+pub linear struct Sessions {
+    pub cells: Shared<Vec<Atomic<u64>>>
+    /// Taken when a session begins or ends, by cancel requests and by the monitor.
+    pub cards: Shared<Mutex<Vec<SessionCard>>>
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SockInt { pub value: i32 }
+
+pub shareable extern service Sock {
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown"
+    fn setsockopt(fd: i32, level: i32, name: i32, value: SockInt, len: u32) -> i32 = "setsockopt"
+}
+
+pub fn Sessions.new() -> Sessions {
+    Sessions { cells: Shared.new(Vec.zeroed_atomic_u64((MAX_SESSIONS + 1) * CELLS)), cards: Shared.new_mutex(Vec.filled(MAX_SESSIONS + 1, SessionCard {})) }
+}
+
+pub fn Sessions.share(s: Sessions) -> Sessions { Sessions { cells: s.cells.share(), cards: s.cards.share() } }
+
+pub fn Sessions.release(move s: Sessions) {
+    let Sessions { cells, cards } = s
+    Shared.release(move cells)
+    Shared.release_mutex(move cards)
+}
+
+@inline
+priv fn Sessions.get(s: Sessions, who: u64, cell: u64) -> u64 { Shared.with(s.cells) { v => v[who * CELLS + cell].load(.Acquire) } }
+
+@inline
+priv fn Sessions.put(s: Sessions, who: u64, cell: u64, x: u64) { Shared.with(s.cells) { v => v[who * CELLS + cell].store(x, .Release) } }
+
+/// Register a connection. Returns its number, or 0 if there are `most` already. Number 0 stands for work
+/// without a connection, which nobody can stop.
+pub fn Sessions.open(s: Sessions, pid: i32, secret: i32, fd: i32, most: u64) -> u64 {
+    let who: u64 = 0
+    Shared.with_mutex(s.cards) { mut cards =>
+        let used: u64 = 0
+        for i in 1..cards.len() { if cards[i].pid != 0 { used += 1 } else if who == 0 { who = i } }
+        if used >= most { who = 0 }
+        if who == 0 { return }
+        let doing = (s.get(who, C_DOING) / 4 + 1) * 4 + DO_LOGIN
+        s.put(who, C_STOP, 0)
+        s.put(who, C_STMT_LIMIT, 0)
+        s.put(who, C_IDLE_LIMIT, 0)
+        s.put(who, C_DOING, doing)
+        cards[who] = SessionCard { pid, secret, fd, doing, since: std.perf.now_ns() }
+    }
+    who
+}
+
+/// Call this before the socket is closed: afterwards its number may belong to another connection.
+pub fn Sessions.close(s: Sessions, who: u64) {
+    if who == 0 { return }
+    Shared.with_mutex(s.cards) { mut cards => cards[who] = SessionCard {} }
+}
+
+/// Statements that run right now.
+pub fn Sessions.running(s: Sessions) -> u64 {
+    let n: u64 = 0
+    Shared.with_mutex(s.cards) { mut cards => for i in 1..cards.len() { if cards[i].pid != 0 && s.get(i, C_DOING) % 4 == DO_RUN { n += 1 } } }
+    n
+}
+
+pub fn Sessions.count(s: Sessions) -> u64 {
+    let n: u64 = 0
+    Shared.with_mutex(s.cards) { mut cards => for c in cards { if c.pid != 0 { n += 1 } } }
+    n
+}
+
+/// Say what the session does from now on (DO_...).
+@inline
+pub fn Sessions.doing(s: Sessions, who: u64, what: u64) {
+    if who != 0 { s.put(who, C_DOING, (s.get(who, C_DOING) / 4 + 1) * 4 + what) }
+}
+
+/// Limits for a statement and for waiting inside a transaction, in ns; 0 is no limit.
+pub fn Sessions.limits(s: Sessions, who: u64, statement: u64, idle_tx: u64) {
+    if who == 0 { return }
+    s.put(who, C_STMT_LIMIT, statement)
+    s.put(who, C_IDLE_LIMIT, idle_tx)
+}
+
+/// Has somebody asked this session to stop its statement? Cheap enough for every block of rows.
+@inline
+pub fn Sessions.check(s: Sessions, who: u64) fails { PgError } {
+    if s.get(who, C_STOP) != 0 { s.stopped(who)? }
+}
+
+@inline(never)
+priv fn Sessions.stopped(s: Sessions, who: u64) fails { PgError } {
+    let flag = s.get(who, C_STOP)
+    if flag / 8 != s.get(who, C_DOING) { return }
+    match flag % 8 {
+        STOP_TIMEOUT => fail pg_err("57014", "canceling statement due to statement timeout")
+        STOP_MEMORY => fail pg_err("53200", "out of memory: the server is at its memory limit and ends long statements")
+        STOP_SHUTDOWN => fail pg_err("57P01", "terminating connection due to administrator command")
+        _ => fail pg_err("57014", "canceling statement due to user request")
+    }
+}
+
+/// Raise the flag for whatever the session is running right now; false if it is not running anything.
+/// Why a connection was ended from outside while it waited for its client.
+pub fn Sessions.ended_by(s: Sessions, who: u64) -> Option<PgError> {
+    let flag = s.get(who, C_STOP)
+    if who == 0 || flag / 8 != s.get(who, C_DOING) { return .None }
+    match flag % 8 {
+        STOP_IDLE => .Some(if s.get(who, C_DOING) % 4 == DO_LOGIN { pg_err("57014", "canceling authentication due to timeout") } else { pg_err("25P03", "terminating connection due to idle-in-transaction timeout") })
+        STOP_SHUTDOWN => .Some(pg_err("57P01", "terminating connection due to administrator command"))
+        _ => .None
+    }
+}
+
+priv fn Sessions.stop(s: Sessions, who: u64, why: u64) -> bool {
+    let doing = s.get(who, C_DOING)
+    if doing % 4 != DO_RUN { return false }
+    s.put(who, C_STOP, doing * 8 + why)
+    true
+}
+
+/// A CancelRequest. `secret` is None for pg_cancel_backend(), which comes from a session that is logged in.
+pub fn Sessions.cancel(s: Sessions, pid: i32, secret: Option<i32>) -> bool {
+    let hit = false
+    Shared.with_mutex(s.cards) { mut cards =>
+        for i in 1..cards.len() {
+            if cards[i].pid != pid || pid == 0 { continue }
+            if secret is .Some(x) && x != cards[i].secret { continue }
+            let _ = s.stop(i, STOP_CANCEL)
+            hit = true
+        }
+    }
+    hit
+}
+
+/// End a connection from outside: its next read reports the end of the stream. It can still send, so the
+/// client learns the reason.
+priv fn Sessions.hang_up(s: Sessions, who: u64, fd: i32, why: u64) needs { Sock } {
+    s.put(who, C_STOP, s.get(who, C_DOING) * 8 + why)
+    let _ = Sock.shutdown(fd, 0)
+}
+
+/// pg_terminate_backend(): stop the statement; the monitor ends the connection in its next round.
+pub fn Sessions.end_later(s: Sessions, pid: i32) -> bool {
+    let hit = false
+    Shared.with_mutex(s.cards) { mut cards => for i in 1..cards.len() { if cards[i].pid == pid && pid != 0 { cards[i].doomed = true; let _ = s.stop(i, STOP_SHUTDOWN); hit = true } } }
+    hit
+}
+
+pub fn Sessions.stop_all(s: Sessions) {
+    Shared.with_mutex(s.cards) { mut cards => for i in 1..cards.len() { if cards[i].pid != 0 { let _ = s.stop(i, STOP_SHUTDOWN) } } }
+}
+
+/// One round of the monitor. `short`: the process is at its memory limit.
+pub fn Sessions.watch(s: Sessions, short: bool) -> u64 needs { Sock } {
+    let ended: u64 = 0
+    Shared.with_mutex(s.cards) { mut cards =>
+        let now = std.perf.now_ns()
+        for i in 1..cards.len() {
+            if cards[i].pid == 0 { continue }
+            let doing = s.get(i, C_DOING)
+            if s.get(i, C_STOP) == doing * 8 + STOP_IDLE { continue }
+            if cards[i].doomed { s.hang_up(i, cards[i].fd, STOP_SHUTDOWN); ended += 1; continue }
+            if doing != cards[i].doing { cards[i].doing = doing; cards[i].since = now; continue }
+            let took = now - cards[i].since
+            match doing % 4 {
+                DO_RUN => {
+                    let limit = s.get(i, C_STMT_LIMIT)
+                    if limit != 0 && took >= limit { let _ = s.stop(i, STOP_TIMEOUT) }
+                    else if short && took >= MEMORY_GRACE_NS { let _ = s.stop(i, STOP_MEMORY) }
+                }
+                DO_IDLE_TX => {
+                    let limit = s.get(i, C_IDLE_LIMIT)
+                    if limit != 0 && took >= limit { s.hang_up(i, cards[i].fd, STOP_IDLE); ended += 1 }
+                }
+                DO_LOGIN => { if took >= LOGIN_NS { s.hang_up(i, cards[i].fd, STOP_IDLE); ended += 1 } }
+                _ => ()
+            }
+        }
+    }
+    ended
+}
