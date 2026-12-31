@@ -21,10 +21,13 @@ Server:
   --backup-dir DIR       Allow the statement BACKUP, which writes a copy of the database below DIR
   --backup-every HOURS   Do that automatically
   --backup-keep N        Automatic backups remove all but the newest N (default: 7)
+  --archive              Also copy the WAL to DIR/wal every second, so that --restore can go to any point in time
   --allow-server-files   Allow COPY with files of the server
   --log-slow MS          Log statements that take at least this long
 
 Commands, for which no server may use the data directory:
+  --restore DIR          Build the new directory given by --data from the backups and the archive in DIR
+  --until TIME           ... as of this time in UTC, such as '2026-12-31 23:59:00' (default: the end)
   --exec SQL, -c SQL     Run SQL and exit
   --dump FILE|-          Write a PostgreSQL dump to FILE or stdout
   --load FILE            Load a PostgreSQL dump into the data directory
@@ -82,6 +85,7 @@ pub fn main() -> u8 {
         if o.help { print_usage(); return 0 }
         if o.version { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$VERSION (PostgreSQL 17.2 wire v3)\n").view_of()); return 0 }
         if o.hash_for.len() > 0 { return hash_password(o.hash_for) }
+        if o.restore.len() > 0 { return restore(o) }
         // Before the first thread starts, so that all of them leave the signals to the monitor.
         let watch: Vec<std.sys.Signal> = if o.serving() { [.Term, .Int, .Hup] } else { [] }
         let opened = try std.sys.Signals.open(watch)
@@ -108,9 +112,10 @@ priv fn read_options(args: [str]) -> RunOptions fails { PgError } {
             "--version" | "-V" => { o.version = true; continue }
             "--check" => { o.check = true; continue }
             "--trust" => { o.trust = true; continue }
+            "--archive" => { o.server.archive = true; continue }
             "--allow-server-files" => { o.server.server_files = true; continue }
             "--dump" if i >= args.len() || args[i].starts_with("--") => { o.has_dump = true; o.dump_target = "-"; continue }
-            "--data" | "--host" | "--port" | "-p" | "--sync" | "--exec" | "-c" | "--dump" | "--load" | "--export" | "--password-file" | "--max-connections" | "--backup-dir" | "--backup-every" | "--backup-keep" | "--admin" | "--read-only" | "--log-slow" | "--memory-limit" | "--hash-password" => ()
+            "--data" | "--host" | "--port" | "-p" | "--sync" | "--exec" | "-c" | "--dump" | "--load" | "--export" | "--password-file" | "--max-connections" | "--backup-dir" | "--backup-every" | "--backup-keep" | "--restore" | "--until" | "--admin" | "--read-only" | "--log-slow" | "--memory-limit" | "--hash-password" => ()
             _ => fail usage_error("unknown option $a")
         }
         if i >= args.len() { fail usage_error("$a needs a value") }
@@ -139,6 +144,11 @@ priv fn read_options(args: [str]) -> RunOptions fails { PgError } {
             "--password-file" => o.password_file = v
             "--hash-password" => o.hash_for = v
             "--backup-dir" => o.server.backup_dir = v
+            "--restore" => o.restore = v
+            "--until" => {
+                let .Some(us) = parse_ts_text(std.bytes.of_str(v).view_of(), true) else { fail usage_error("--until is a time such as '2026-12-31 23:59:00', not \"$v\"") }
+                o.until = .Some(us)
+            }
             "--admin" => o.server.admins.push(v)
             "--read-only" => o.server.readers.push(v)
             "--backup-every" | "--backup-keep" => {
@@ -159,6 +169,12 @@ priv fn read_options(args: [str]) -> RunOptions fails { PgError } {
             }
         }
     }
+    if o.server.archive {
+        if o.server.backup_dir.len() == 0 || o.data_dir.len() == 0 { fail usage_error("--archive needs --backup-dir and --data") }
+        if o.server.backup_every == 0 { o.server.backup_every = 24 * 3_600_000_000_000 }
+    }
+    if o.until.is_some() && o.restore.len() == 0 { fail usage_error("--until belongs to --restore") }
+    if o.restore.len() > 0 && o.data_dir.len() == 0 { fail usage_error("--restore needs --data with the directory to create") }
     if o.server.backup_every != 0 && o.server.backup_dir.len() == 0 { fail usage_error("--backup-every needs --backup-dir") }
     if o.server.admins.len() + o.server.readers.len() > 0 && o.password_file.len() == 0 { fail usage_error("--admin and --read-only need --password-file") }
     for n in o.server.readers { if o.server.admins.contains(n) { fail usage_error("\"$n\" cannot be both --admin and --read-only") } }
@@ -202,6 +218,24 @@ priv fn hash_password(name: str) -> u8 needs { std.sys.Stdio, std.sys.Random } {
     let v = Verifier.of_password(text, salt.view_of()) catch { PgError { code: _, message } => { std.sys.Stdio.eprintln("bloodpg: $message"); return 1 } }
     let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$name:${v.to_text()}\n").view_of())
     0
+}
+
+/// Restore, and open the result once: that repeats the WAL and shows that it is whole.
+priv fn restore(o: RunOptions) -> u8 needs { std.sys.Host, std.tasks.Tasks, std.os.Libc } {
+    let there = std.sys.Fs.exists(o.data_dir) ?? false
+    let said = restore_archive(o.restore, o.data_dir, o.until) catch { PgError { code: _, message } => { std.sys.Stdio.eprintln("bloodpg: $message"); return 1 } }
+    if !there { make_private(o.data_dir) }
+    std.sys.Stdio.eprintln("bloodpg: $said")
+    match move open_database(o) {
+        .Ok(db) => {
+            let r = try db.checkpoint()
+            Database.release(move db)
+            if r is .Err(_) { std.sys.Stdio.eprintln("bloodpg: could not finish ${o.data_dir}"); return 1 }
+            std.sys.Stdio.eprintln("bloodpg: ${o.data_dir} is ready")
+            0
+        }
+        .Err(e) => { std.sys.Stdio.eprintln("bloodpg: the restored database does not open (${e.code}): ${e.message}"); 1 }
+    }
 }
 
 /// Lock the data directory while the server or a command uses it.
@@ -269,6 +303,8 @@ priv struct RunOptions {
     pub trust: bool = false
     pub password_file: str = ""
     pub hash_for: str = ""
+    pub restore: str = ""
+    pub until: Option<i64> = .None
     pub memory_given: bool = false
     pub server: ServerOptions = ServerOptions {}
 }
@@ -307,6 +343,7 @@ priv fn run_database(o: RunOptions, move signals: std.sys.SignalWatcher) -> u8 n
     }
     if o.data_dir.len() > 0 { log_line("data directory ${o.data_dir} ready after ${(std.perf.now_ns() - t0) / 1_000_000} ms") }
     let code = serve(mut db, o, move signals)
+    if code == 0 { archive_rest(db) }
     // The next start then has nothing to repeat.
     if code == 0 && db.wal.since_checkpoint() > 0 && (try db.checkpoint()) is .Err(_) { std.sys.Stdio.eprintln("bloodpg: checkpoint at shutdown failed; the WAL is kept") }
     Database.release(move db)

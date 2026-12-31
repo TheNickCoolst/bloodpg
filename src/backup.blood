@@ -4,7 +4,7 @@ namespace bloodpg
 
 const BACKUP_PREFIX: str = "bloodpg-"
 
-priv fn backup_name(ns: i64) -> str needs { std.sys.Clock } {
+pub fn backup_name(ns: i64) -> str {
     let stamp = std.time.format_rfc3339(std.time.Timestamp { ns })
     let day = stamp[0..19].clone().replace("-", "").replace(":", "")
     "$BACKUP_PREFIX$day"
@@ -19,9 +19,16 @@ priv fn is_backup_name(s: str) -> bool {
 
 /// Write a backup of the database as of now. Returns its directory and size.
 pub fn make_backup(db: Database) -> (str, u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
-    let dir = std.path.join(db.options.backup_dir, backup_name(std.time.wall_ns()))
-    if std.sys.Fs.exists(dir) ?? true { fail pg_err_owned("58P02", "\"$dir\" already exists") }
-    let size = db.backup(dir) catch { _ => fail pg_err_owned("58030", "could not write the backup to \"$dir\"") }
+    // Two in the same second would have the same name: wait for the next one.
+    let dir = ""
+    for i in 0..30 {
+        dir = std.path.join(db.options.backup_dir, backup_name(std.time.wall_ns()))
+        if !(std.sys.Fs.exists(dir) ?? true) { break }
+        if i == 29 || (try std.tasks.sleep(std.time.Duration { ns: 100_000_000 })) is .Err(_) { fail pg_err_owned("58P02", "\"$dir\" already exists") }
+    }
+    let (size, at) = db.backup(dir) catch { std.sys.IoError { path, .. } => fail pg_err_owned("58030", "could not write the backup to \"$dir\": $path") }
+    let timeline = Shared.with_mutex(db.archive) { s => s.timeline.clone() }
+    if db.options.archive && timeline.len() > 0 { write_origin(dir, timeline, at) catch { _ => fail pg_err_owned("58030", "could not write to \"$dir\"") } }
     (dir, size)
 }
 
@@ -38,9 +45,14 @@ priv fn list_backups(root: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fai
     (done, broken)
 }
 
+pub fn finished_backups(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { list_backups(root)?.0 }
+
 /// Is it time for the next automatic backup? Backups made by hand count, and so do those before a restart.
 pub fn backup_due(db: Database) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let (done, _) = list_backups(db.options.backup_dir)?
+    // The archiver makes the first backup of a timeline itself.
+    let timeline = Shared.with_mutex(db.archive) { s => s.timeline.clone() }
+    if db.options.archive && timeline.len() == 0 { return false }
     done.len() == 0 || done[done.len() - 1] <= backup_name(std.time.wall_ns() - db.options.backup_every.to_i64())
 }
 
@@ -55,10 +67,11 @@ pub fn prune_backups(db: Database) -> Vec<str> needs { std.sys.Fs } fails { std.
     for name in gone {
         let dir = std.path.join(root, name)
         let ours = true
-        for e in std.sys.Fs.list(dir)? { if e.name != "checkpoint.bpg" && !e.name.starts_with(".checkpoint.bpg.blood-tmp-") { ours = false } }
+        for e in std.sys.Fs.list(dir)? { if e.name != "checkpoint.bpg" && e.name != "origin" && !e.name.starts_with(".checkpoint.bpg.blood-tmp-") { ours = false } }
         if !ours { continue }
         std.sys.Fs.remove_tree(dir)?
         out.push(name.clone())
     }
+    if db.options.archive { prune_archive(root, finished_backups(root)?, Shared.with_mutex(db.archive) { s => s.timeline.clone() })? }
     out
 }

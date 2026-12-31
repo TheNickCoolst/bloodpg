@@ -56,6 +56,11 @@ pub struct SessionState {
     pub default_ro: bool = false
     /// How long to wait for a lock, in ns; 0 is no limit of its own.
     pub lock_limit: u64 = 0
+    /// When the current wait for a row began, whether the transaction is in Database.waits, and since when it seems to
+    /// be in a deadlock (note_wait).
+    pub wait_since: u64 = 0
+    pub waited: bool = false
+    pub suspect: u64 = 0
     /// Settings before the open transaction changed the first one, and those it set with SET LOCAL.
     pub before: Option<Settings> = .None
     pub local_sets: Vec<str> = []
@@ -452,17 +457,26 @@ pub fn gate_leave(db: Database, mut sess: SessionState, own: bool) {
 
 /// Wait for another transaction to finish with a row. The gate is released meanwhile, otherwise that
 /// transaction could never commit behind a waiting checkpoint.
-priv fn wait_for_row(db: Database, mut sess: SessionState, mut spins: u64) needs { std.tasks.Tasks } fails { PgError } {
-    if sess.gated { db.tx_mgr.leave_write() }
+priv fn wait_for_row(db: Database, mut sess: SessionState, t: Table, gid: u64, mut spins: u64) needs { std.tasks.Tasks } fails { PgError } {
+    if spins == 0 { sess.wait_since = std.perf.now_ns() }
     spins += 1
-    if spins >= 16 {
-        let _ = try std.tasks.sleep(std.time.Duration { ns: 100_000 })
-    }
-    if sess.gated { db.tx_mgr.enter_write() }
     db.sessions.check(sess.who)?
-    // A turn takes a little longer than the 0.1 ms it sleeps.
-    if sess.lock_limit != 0 && spins * 110_000 > sess.lock_limit { fail pg_err("55P03", "canceling statement due to lock timeout") }
-    if spins > 50000 { fail pg_err("40P01", "lock timeout waiting for a row held by another transaction") }
+    // Most waits are over at once.
+    if spins < 16 {
+        if sess.gated { db.tx_mgr.leave_write(); db.tx_mgr.enter_write() }
+        return
+    }
+    let bi = row_block(global_local(gid))
+    let sl = row_slot(global_local(gid))
+    let holder: u64 = 0
+    t.shard(global_shard(gid)) { mut sh =>
+        if bi < sh.blocks.len() && sl < sh.blocks[bi].row_count && (sh.blocks[bi].flags[sl] & ROW_LOCKED) != 0 { holder = sh.blocks[bi].get_owner(sl) }
+    }
+    note_wait(db, mut sess, holder)?
+    if sess.lock_limit != 0 && std.perf.now_ns() - sess.wait_since > sess.lock_limit { fail pg_err("55P03", "canceling statement due to lock timeout") }
+    if sess.gated { db.tx_mgr.leave_write() }
+    let _ = try std.tasks.sleep(std.time.Duration { ns: if spins < 100 { 100_000 } else { 1_000_000 } })
+    if sess.gated { db.tx_mgr.enter_write() }
 }
 
 pub fn begin_tx(db: Database, mut sess: SessionState, isolation: IsolationLevel, implicit: bool) needs { std.sys.Clock } {
@@ -587,19 +601,25 @@ pub fn exec_sql(
             }
         }
     }
-    // Several plain statements in one message form one transaction, as in PostgreSQL.
-    let batch = stmts.len() > 1 && !sess.tx.active
-    for st in stmts {
-        match st {
-            .Select(_) | .Insert { .. } | .InsertSelect { .. } | .Update { .. } | .Delete { .. } | .Values(_) | .Set { .. } | .Show(_) | .Empty => ()
-            _ => batch = false
+    // Several statements in one message form one transaction, as in PostgreSQL. Statements that change tables take
+    // effect at once, so what came before them is committed first and what follows is a transaction of its own.
+    let open = false
+    let run: Result<(), PgError> = try {
+        for stmt in stmts {
+            let plain = match stmt {
+                .Select(_) | .Insert { .. } | .InsertSelect { .. } | .Update { .. } | .Delete { .. } | .Values(_) | .Set { .. } | .Show(_) | .Empty => true
+                _ => false
+            }
+            if plain { if stmts.len() > 1 && !sess.tx.active { open = begin_implicit(db, mut sess) } }
+            else if open {
+                // BEGIN takes over what the message has done so far; COMMIT and ROLLBACK end it.
+                open = false
+                match stmt { .Begin { .. } | .Commit | .Rollback => (), _ => end_implicit(db, mut sess, true, true)? }
+            }
+            results.push(exec_stmt(db, mut sess, stmt, params)?)
         }
     }
-    let own = batch && begin_implicit(db, mut sess)
-    let run: Result<(), PgError> = try {
-        for stmt in stmts { results.push(exec_stmt(db, mut sess, stmt, params)?) }
-    }
-    if own { end_implicit(db, mut sess, true, run.is_ok())? }
+    if open { end_implicit(db, mut sess, true, run.is_ok())? }
     run?
     results
 }
@@ -762,6 +782,7 @@ priv fn point_update_locked(
     loop {
         // 0 done, 1 row held by another transaction, 2 serialization conflict, 3 overflow
         let state: u8 = 0
+        let held: u64 = 0
         t.shard(si) { mut sh =>
             if sh.pk_int.get(pk_val) is .Some(lr) {
                 let bi = row_block(lr)
@@ -770,6 +791,7 @@ priv fn point_update_locked(
                 let owner = sh.blocks[bi].get_owner(sl)
                 let rr = !autocommit && !(sess.tx.isolation is .ReadCommitted)
                 if (f & ROW_LOCKED) != 0 && owner != my_tx {
+                    held = lr
                     state = if rr { 2 } else { 1 }
                     return
                 }
@@ -818,7 +840,7 @@ priv fn point_update_locked(
             0 => break
             2 => fail pg_err("40001", "could not serialize access due to concurrent update")
             3 => fail pg_err("22003", "integer out of range")
-            _ => wait_for_row(db, mut sess, mut spins)?
+            _ => wait_for_row(db, mut sess, t, pack_global_row(si, held), mut spins)?
         }
     }
     updated
@@ -1577,7 +1599,8 @@ priv fn exec_ddl(db: Database, mut sess: SessionState, stmt: Stmt, params: [Valu
         }
         if !busy { return res? }
         waits += 1
-        if waits > 3000 { fail pg_err("55P03", "table is in use by another transaction") }
+        db.sessions.check(sess.who)?
+        if waits > 3000 || (sess.lock_limit != 0 && waits * 10_000_000 > sess.lock_limit) { fail pg_err("55P03", "table is in use by another transaction") }
         let _ = try std.tasks.sleep(std.time.Duration { ns: 10_000_000 })
     }
 }
@@ -1715,8 +1738,11 @@ priv fn exec_stmt_inner(
         .Begin { isolation, read_only } => {
             let r = QueryResult.empty("BEGIN")
             if sess.tx.active && !sess.tx.implicit { r.notice = "there is already a transaction in progress"; return r }
-            begin_tx(db, mut sess, .ReadCommitted, false)
-            if (try set_modes(db, mut sess, isolation ?? sess.isolation, read_only ?? sess.default_ro)) is .Err(e) { rollback_tx(db, mut sess); fail e }
+            // Earlier statements of the same message belong to the transaction.
+            if sess.tx.active { sess.tx.implicit = false } else { begin_tx(db, mut sess, .ReadCommitted, false) }
+            let level = isolation ?? sess.isolation
+            if sess.tx.touched.len() > 0 && !(level is .ReadCommitted) { rollback_tx(db, mut sess); fail pg_err("25001", "a transaction isolation level must be set before any query") }
+            if (try set_modes(db, mut sess, level, read_only ?? sess.default_ro)) is .Err(e) { rollback_tx(db, mut sess); fail e }
             r
         }
         .SetTransaction { isolation, read_only, session } => {
@@ -1742,12 +1768,14 @@ priv fn exec_stmt_inner(
             QueryResult.empty("ROLLBACK")
         }
         .Savepoint(name) => {
+            if !sess.tx.active || sess.tx.implicit { fail pg_err("25P01", "SAVEPOINT can only be used in transaction blocks") }
             if sess.tx.active {
                 sess.tx.savepoints.push((name.clone(), sess.tx.touched.len(), sess.tx.wal_buf.len(), sess.tx.touched_ranges.len()))
             }
             QueryResult.empty("SAVEPOINT")
         }
         .RollbackTo(name) => {
+            if !sess.tx.active || sess.tx.implicit { fail pg_err("25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks") }
             if sess.tx.active {
                 let found: Option<u64> = .None
                 let i = sess.tx.savepoints.len()
@@ -1772,6 +1800,7 @@ priv fn exec_stmt_inner(
             QueryResult.empty("ROLLBACK")
         }
         .ReleaseSavepoint(name) => {
+            if !sess.tx.active || sess.tx.implicit { fail pg_err("25P01", "RELEASE SAVEPOINT can only be used in transaction blocks") }
             if sess.tx.active {
                 let i = sess.tx.savepoints.len()
                 while i > 0 {
@@ -2002,6 +2031,7 @@ pub fn commit_tx_cached(db: Database, mut sess: SessionState, mut tcache: ConnTa
     let r = try commit_open_tx(db, mut sess, mut tcache)
     // Whoever waits for an advisory lock must see what this transaction wrote.
     advisory_release(db, mut sess, id)
+    forget_wait(db, mut sess, id)
     settle_settings(db, mut sess, r.is_ok())
     r?
 }
@@ -2146,6 +2176,7 @@ pub fn rollback_tx(db: Database, mut sess: SessionState) {
     gate_leave(db, mut sess, own)
     snap_drop(db, mut sess)
     advisory_release(db, mut sess, id)
+    forget_wait(db, mut sess, id)
     settle_settings(db, mut sess, false)
 }
 
@@ -2171,19 +2202,20 @@ priv fn insert_row_into_table(
     loop {
         // 0 inserted, 1 duplicate, 2 key held by another transaction
         let state: u8 = 0
+        let held: u64 = 0
         t.shard(si) { mut sh =>
             if schema.pk_col is .Some(pk_c) && pk_lookup_in_shard(sh, vals[pk_c]) is .Some(lr) {
                 let bi = row_block(lr)
                 let sl = row_slot(lr)
                 let f = sh.blocks[bi].flags[sl]
-                if (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != my_tx { state = 2; return }
+                if (f & ROW_LOCKED) != 0 && sh.blocks[bi].get_owner(sl) != my_tx { state = 2; held = lr; return }
                 if (f & ROW_DELETED) == 0 { state = 1; conflict = pack_global_row(si, lr); return }
             }
             local_row = sh.insert_row(schema, vals, my_tx, 0)
         }
         if state == 0 { break }
         if state == 1 { fail pg_err_owned("23505", "duplicate key value violates unique constraint \"${schema.name}_pkey\"") }
-        wait_for_row(db, mut sess, mut spins)?
+        wait_for_row(db, mut sess, t, pack_global_row(si, held), mut spins)?
     }
     let gid = pack_global_row(si, local_row)
     let mark = sess.tx.touched.len()
@@ -2307,7 +2339,7 @@ priv fn arbiter_row(db: Database, mut sess: SessionState, t: Table, schema: Tabl
                 t.shard(si) { mut sh =>
                     let .Some(lr) = pk_lookup_in_shard(sh, row[pk]) else { return }
                     let f = sh.blocks[row_block(lr)].flags[row_slot(lr)]
-                    if (f & ROW_LOCKED) != 0 && sh.blocks[row_block(lr)].get_owner(row_slot(lr)) != my_tx { state = 2; return }
+                    if (f & ROW_LOCKED) != 0 && sh.blocks[row_block(lr)].get_owner(row_slot(lr)) != my_tx { state = 2; holder = pack_global_row(si, lr); return }
                     if (f & ROW_DELETED) == 0 { state = 1; holder = pack_global_row(si, lr) }
                 }
             }
@@ -2321,7 +2353,7 @@ priv fn arbiter_row(db: Database, mut sess: SessionState, t: Table, schema: Tabl
         }
         if state == 0 { return .None }
         if state == 1 { return .Some(holder) }
-        wait_for_row(db, mut sess, mut spins)?
+        wait_for_row(db, mut sess, t, holder, mut spins)?
     }
 }
 
@@ -2361,7 +2393,7 @@ priv fn add_index_entries(
         }
         if state == 0 { return }
         if state == 1 { fail pg_err_owned("23505", "duplicate key value violates unique constraint \"$cname\"") }
-        wait_for_row(db, mut sess, mut spins)?
+        wait_for_row(db, mut sess, t, conflict, mut spins)?
     }
 }
 
@@ -2738,6 +2770,8 @@ priv fn insert_rows_into(
     }
     let inserted: u64 = 0
     let ret_rows: Vec<Vec<Value>> = []
+    // Rows ON CONFLICT DO UPDATE has written: meeting one of them again would make the result depend on the order.
+    let written: Set<u64> = Set.new()
     for srow in src {
         db.sessions.check(sess.who)?
         if srow.len() > col_map.len() { fail pg_err("42601", "INSERT has more expressions than target columns") }
@@ -2759,8 +2793,9 @@ priv fn insert_rows_into(
             let ir = try insert_row_into_table(db, mut sess, t, schema, row.view_of(), mut conflict)
             gate_leave(db, mut sess, g)
             match ir {
-                .Ok(_) => {
+                .Ok(gid) => {
                     inserted += 1
+                    if on_conflict is .DoUpdate { .. } && src.len() > 1 { let _ = written.insert(gid) }
                     if returning.len() > 0 { ret_rows.push(ret.row(db, mut sess, row.view_of())?) }
                     break
                 }
@@ -2781,10 +2816,12 @@ priv fn insert_rows_into(
                         .None => fail e
                         .DoNothing { target: _ } => break
                         .DoUpdate { target: _, sets, where_expr } => {
+                            if written.contains(conflict) { fail pg_err("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time") }
                             let changed: Vec<Value> = []
                             let done = upsert_row(db, mut sess, t, schema, conflict, sets, where_expr, row, defaults, params, mut changed)?
                             if done == 1 {
                                 inserted += 1
+                                if src.len() > 1 { let _ = written.insert(conflict) }
                                 if returning.len() > 0 { ret_rows.push(ret.row(db, mut sess, changed.view_of())?) }
                             }
                             if done != 2 { break }
@@ -2836,7 +2873,7 @@ priv fn upsert_row(
             out_row = plan.new_row
             return 1
         }
-        wait_for_row(db, mut sess, mut spins)?
+        wait_for_row(db, mut sess, t, gid, mut spins)?
     }
 }
 
@@ -2917,7 +2954,7 @@ priv fn plan_row(
         }
         if state == 0 { return .None }
         if state == 1 { break }
-        wait_for_row(db, mut sess, mut spins)?
+        wait_for_row(db, mut sess, t, pack_global_row(si, lr), mut spins)?
     }
     let row = plan.old_row.clone()
     for v in extra_row { row.push(v.clone()) }
@@ -3071,7 +3108,7 @@ priv fn row_changes_on(
                 }
                 break
             }
-            wait_for_row(db, mut sess, mut spins)?
+            wait_for_row(db, mut sess, t, pack_global_row(si, lr), mut spins)?
         }
     }
     QueryResult { cols: ret.cols, rows: ret_rows, tag: "${if is_delete { "DELETE" } else { "UPDATE" }} $changed", copy_out: std.bytes.Bytes.new() }
@@ -3123,7 +3160,7 @@ priv fn lock_rows_of(db: Database, mut sess: SessionState, t: Table, alias: str,
             loop {
                 let .Some(p) = plan_row(db, mut sess, t, schema, si, lr, cond, cols, exprs, false, defaults, scope, no_row)? else { break }
                 if apply_row_locked(db, mut sess, t, schema, p, false, cols)? { taken += 1; break }
-                wait_for_row(db, mut sess, mut spins)?
+                wait_for_row(db, mut sess, t, pack_global_row(si, lr), mut spins)?
             }
         }
         if !sess.fresh || !(sess.tx.isolation is .ReadCommitted) { return }
