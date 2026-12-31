@@ -214,7 +214,7 @@ the COPY functions of drivers use.
 
 ## Differences from PostgreSQL
 
-- DDL takes effect immediately. `DROP TABLE` and `DROP COLUMN` on tables with rows are refused inside a transaction block.
+- DDL takes effect immediately, also in the middle of a message with several statements, which otherwise is one transaction. `DROP TABLE` and `DROP COLUMN` on tables with rows are refused inside a transaction block.
 - A function bloodpg does not know is an error (`42883`), except for `pg_…` catalog helpers, which give NULL.
 - Types without native support (enums, arrays, `json`, `time`, `interval`, ...) are stored as text exactly as written.
   Arrays have one dimension.

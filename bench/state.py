@@ -68,6 +68,26 @@ class Script:
                          f'exists (select 1 from {g.b} x where x.aid = {g.a}.id and x.w > 5)', f'id in (select aid from {g.b})', f"d > '2024-01-01'", f's like \'long%\''])
     def next(g):
         """(statement, rows for COPY or None)"""
+        if not g.tx and g.r.random() < 0.06: return g.message(), None
+        return g.single()
+    def message(g):
+        """Several statements at once, which belong together, with or without a transaction block in between."""
+        def some():
+            out = []
+            while len(out) < g.r.choice([1, 2, 3]):
+                shape = list(g.extra), g.n
+                q, rows = g.single()
+                if rows is None and q.split()[0] in ('insert', 'update', 'delete', 'select'): out.append(q)
+                # Not sent, so it did not happen.
+                else: (g.extra, g.n), g.tx, g.saves = shape, False, []
+            return out
+        k = g.r.random()
+        if k < 0.6: return '; '.join(some() + some())
+        if k < 0.8: return '; '.join(some() + ['begin'] + some() + [g.r.choice(['commit', 'rollback'])] + some())
+        q = '; '.join(some() + ['begin'] + some())
+        g.tx = True
+        return q
+    def single(g):
         r, a, b, k = g.r, g.a, g.b, g.r.random()
         cols = ['id', 'u', 'k', 's', 'n', 'd', 'ok'] + g.extra
         ret = r.choice(['', '', ' returning *', ' returning id, k + 1, s'])
@@ -166,6 +186,8 @@ def work(pg, seed, w, seconds, out):
                     note(bad, sql, x, y)
                     fresh()
                     continue
+                # A message that failed half-way may not have come to its BEGIN.
+                if p.pg.tx == b'I': g.tx, g.saves = False, []
                 # After an error the transaction only takes a rollback.
                 if p.pg.tx == b'E': 
                     q = f'rollback to {g.saves[-1]}' if g.saves and r.random() < 0.6 else 'rollback'

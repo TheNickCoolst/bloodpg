@@ -601,19 +601,25 @@ pub fn exec_sql(
             }
         }
     }
-    // Several plain statements in one message form one transaction, as in PostgreSQL.
-    let batch = stmts.len() > 1 && !sess.tx.active
-    for st in stmts {
-        match st {
-            .Select(_) | .Insert { .. } | .InsertSelect { .. } | .Update { .. } | .Delete { .. } | .Values(_) | .Set { .. } | .Show(_) | .Empty => ()
-            _ => batch = false
+    // Several statements in one message form one transaction, as in PostgreSQL. Statements that change tables take
+    // effect at once, so what came before them is committed first and what follows is a transaction of its own.
+    let open = false
+    let run: Result<(), PgError> = try {
+        for stmt in stmts {
+            let plain = match stmt {
+                .Select(_) | .Insert { .. } | .InsertSelect { .. } | .Update { .. } | .Delete { .. } | .Values(_) | .Set { .. } | .Show(_) | .Empty => true
+                _ => false
+            }
+            if plain { if stmts.len() > 1 && !sess.tx.active { open = begin_implicit(db, mut sess) } }
+            else if open {
+                // BEGIN takes over what the message has done so far; COMMIT and ROLLBACK end it.
+                open = false
+                match stmt { .Begin { .. } | .Commit | .Rollback => (), _ => end_implicit(db, mut sess, true, true)? }
+            }
+            results.push(exec_stmt(db, mut sess, stmt, params)?)
         }
     }
-    let own = batch && begin_implicit(db, mut sess)
-    let run: Result<(), PgError> = try {
-        for stmt in stmts { results.push(exec_stmt(db, mut sess, stmt, params)?) }
-    }
-    if own { end_implicit(db, mut sess, true, run.is_ok())? }
+    if open { end_implicit(db, mut sess, true, run.is_ok())? }
     run?
     results
 }
@@ -1732,8 +1738,11 @@ priv fn exec_stmt_inner(
         .Begin { isolation, read_only } => {
             let r = QueryResult.empty("BEGIN")
             if sess.tx.active && !sess.tx.implicit { r.notice = "there is already a transaction in progress"; return r }
-            begin_tx(db, mut sess, .ReadCommitted, false)
-            if (try set_modes(db, mut sess, isolation ?? sess.isolation, read_only ?? sess.default_ro)) is .Err(e) { rollback_tx(db, mut sess); fail e }
+            // Earlier statements of the same message belong to the transaction.
+            if sess.tx.active { sess.tx.implicit = false } else { begin_tx(db, mut sess, .ReadCommitted, false) }
+            let level = isolation ?? sess.isolation
+            if sess.tx.touched.len() > 0 && !(level is .ReadCommitted) { rollback_tx(db, mut sess); fail pg_err("25001", "a transaction isolation level must be set before any query") }
+            if (try set_modes(db, mut sess, level, read_only ?? sess.default_ro)) is .Err(e) { rollback_tx(db, mut sess); fail e }
             r
         }
         .SetTransaction { isolation, read_only, session } => {
@@ -1759,12 +1768,14 @@ priv fn exec_stmt_inner(
             QueryResult.empty("ROLLBACK")
         }
         .Savepoint(name) => {
+            if !sess.tx.active || sess.tx.implicit { fail pg_err("25P01", "SAVEPOINT can only be used in transaction blocks") }
             if sess.tx.active {
                 sess.tx.savepoints.push((name.clone(), sess.tx.touched.len(), sess.tx.wal_buf.len(), sess.tx.touched_ranges.len()))
             }
             QueryResult.empty("SAVEPOINT")
         }
         .RollbackTo(name) => {
+            if !sess.tx.active || sess.tx.implicit { fail pg_err("25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks") }
             if sess.tx.active {
                 let found: Option<u64> = .None
                 let i = sess.tx.savepoints.len()
@@ -1789,6 +1800,7 @@ priv fn exec_stmt_inner(
             QueryResult.empty("ROLLBACK")
         }
         .ReleaseSavepoint(name) => {
+            if !sess.tx.active || sess.tx.implicit { fail pg_err("25P01", "RELEASE SAVEPOINT can only be used in transaction blocks") }
             if sess.tx.active {
                 let i = sess.tx.savepoints.len()
                 while i > 0 {

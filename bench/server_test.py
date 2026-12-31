@@ -559,6 +559,20 @@ def test_archive_that_fails(d):
     with Server('--data', d + '/r') as s: assert Conn(s.port).q('select a from t order by a') == [['1'], ['2'], ['3'], ['4']], r
 
 
+def test_one_message_is_one_transaction(d):
+    with Server() as s:
+        c = Conn(s.port)
+        for q, code, want in [('insert into z values (1); insert into z values (1)', '23505', [5, 6]), ('delete from z where id = 5; insert into z values (6)', '23505', [5, 6]), ('insert into z values (2); selec 1', '42601', [5, 6]), ('insert into z values (2); insert into z values (3)', None, [2, 3, 5, 6]),
+                              ('insert into z values (7); begin; insert into z values (8); rollback', None, [5, 6]), ('insert into z values (7); begin; insert into z values (8); commit; insert into z values (6)', '23505', [5, 6, 7, 8]), ('begin; insert into z values (3); commit; insert into z values (6)', '23505', [3, 5, 6]),
+                              # A table is there at once, but the rows after it still belong together.
+                              ('create table y(a int); insert into z values (1); insert into z values (1)', '23505', [5, 6]), ('insert into z values (1); create table y(a int); insert into z values (2); drop table y', None, [1, 2, 5, 6]),
+                              ('create table y(a int); insert into y values (1); create index y_a on y(a); insert into z values (9)', None, [5, 6, 9])]:
+            c.q('drop table if exists z; drop table if exists y; create table z(id int primary key); insert into z values (5), (6)')
+            if code: fails(code, c.q, q)
+            else: c.q(q)
+            assert c.tx == b'I' and [int(x[0]) for x in c.q('select id from z order by id')] == want, (q, c.q('select id from z order by id'))
+
+
 def test_deadlocks(d):
     with Server() as s:
         cs = [Conn(s.port, timeout=30) for _ in range(6)]

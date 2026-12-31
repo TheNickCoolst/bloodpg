@@ -17,7 +17,9 @@ SETUP = "create table t(id int primary key, k int, s text); create index t_k on 
 
 
 def update(c, r, n): c.q(f"update t set k = {r.randrange(100)}, s = 'text {r.random()} that is longer than what fits into the value itself' where id between {(a := r.randrange(19900))} and {a + 50}")
-def replace(c, r, n): c.q(f'delete from t where id = {(a := r.randrange(1, 20001))}; insert into t values ({a}, {a % 100}, \'again {n} and some more text to fill it up\')')
+def replace(c, r, n):
+    """Every client has rows of its own: two that replace the same one would rightly get a duplicate key."""
+    c.q(f'delete from t where id = {(a := r.randrange(5000) * 4 + n % 4 + 1)}; insert into t values ({a}, {a % 100}, \'again {n} and some more text to fill it up\')')
 def serial_queue(c, r, n):
     """A queue: new rows at one end, old ones leave at the other."""
     a = 1_000_000 + n * 20

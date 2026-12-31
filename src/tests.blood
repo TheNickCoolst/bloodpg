@@ -2066,7 +2066,8 @@ test "backup: a copy opens as a database of its own" {
 priv fn copy_opens(dir: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { PgError } {
     let db = open_for_test("$dir/db")?
     let sess = SessionState.new(true, 1, "postgres")
-    let _ = must_q(db, mut sess, "create table t(id serial primary key, s text); create index t_s on t(s); insert into t(s) select 'v' || g from generate_series(1, 500) g; begin; insert into t(s) values ('open')")
+    let _ = must_q(db, mut sess, "create table t(id serial primary key, s text); create index t_s on t(s); insert into t(s) select 'v' || g from generate_series(1, 500) g")
+    let _ = must_q(db, mut sess, "begin; insert into t(s) values ('open')")
     let (size, _) = db.backup("$dir/copy") catch { std.sys.IoError { path, .. } => { dbg("backup failed: $path"); (0u64, 0u64) } }
     let _ = must_q(db, mut sess, "commit; insert into t(s) values ('later')")
     assert(size > 0 && first_text(must_q(db, mut sess, "select count(*) from t")) == "502")
