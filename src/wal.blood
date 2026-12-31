@@ -138,6 +138,8 @@ pub struct WalCore {
     pub failed: bool = false
     /// Bytes written since the last checkpoint.
     pub since_ckpt: u64 = 0
+    /// Where the part before the last rotation ends.
+    pub old_end: u64 = 0
     /// Commits waiting for the next fsync, and how many of those the last one confirmed are not back yet.
     pub arrived: u64 = 0
     pub returning: u64 = 0
@@ -190,6 +192,8 @@ pub linear struct WalWriter {
     pub io_lock: Shared<Mutex<WalFdCell>>
     pub durable_lsn: Shared<Atomic<u64>>
     pub written_lsn: Shared<Atomic<u64>>
+    /// The WAL before this position is archived. Without an archive that is all of it.
+    pub archived: Shared<Atomic<u64>>
 }
 
 pub fn WalWriter.share(w: WalWriter) -> WalWriter {
@@ -198,6 +202,7 @@ pub fn WalWriter.share(w: WalWriter) -> WalWriter {
         io_lock: w.io_lock.share(),
         durable_lsn: w.durable_lsn.share(),
         written_lsn: w.written_lsn.share(),
+        archived: w.archived.share(),
     }
 }
 
@@ -231,6 +236,7 @@ pub fn WalWriter.open(path: str, initial_lsn: u64, sync_on: bool, size: u64) -> 
         io_lock: Shared.new_mutex(WalFdCell { fd: .Some(move fd), end, size: end }),
         durable_lsn: Shared.new_atomic(initial_lsn),
         written_lsn: Shared.new_atomic(initial_lsn),
+        archived: Shared.new_atomic(std.u64.MAX),
     }
 }
 
@@ -258,6 +264,7 @@ pub fn WalWriter.memory() -> WalWriter {
         io_lock: Shared.new_mutex(WalFdCell { fd: .None }),
         durable_lsn: Shared.new_atomic(0),
         written_lsn: Shared.new_atomic(0),
+        archived: Shared.new_atomic(std.u64.MAX),
     }
 }
 
@@ -269,7 +276,7 @@ pub fn WalWriter.is_enabled(w: WalWriter) -> bool {
 
 pub fn WalWriter.release(move w: WalWriter) needs { std.sys.Fs } {
     let _ = try w.flush_all()
-    let WalWriter { core, io_lock, durable_lsn, written_lsn } = w
+    let WalWriter { core, io_lock, durable_lsn, written_lsn, archived } = w
     Shared.release_mutex_with(move core) { move c =>
         Shared.release_with(move c.wait_flag) { move f => std.sync.WaitFlag.close(move f) }
         Shared.release_with(move c.gather_flag) { move f => std.sync.WaitFlag.close(move f) }
@@ -283,6 +290,7 @@ pub fn WalWriter.release(move w: WalWriter) needs { std.sys.Fs } {
     }
     Shared.release_atomic(move durable_lsn)
     Shared.release_atomic(move written_lsn)
+    Shared.release_atomic(move archived)
 }
 
 @inline
@@ -623,11 +631,39 @@ pub fn WalWriter.rotate(w: WalWriter) -> u64 needs { std.sys.Fs } fails { std.sy
         cell.end = 0
         cell.size = 0
     }
-    Shared.with_mutex(w.core) { mut c => c.since_ckpt = 0 }
+    Shared.with_mutex(w.core) { mut c => c.since_ckpt = 0; c.old_end = lsn }
     lsn
 }
 
 priv fn old_wal_path(live: str) -> str { live.replace("pg_wal.log", "pg_wal.old") }
+
+/// The position the next record gets.
+pub fn WalWriter.position(w: WalWriter) -> u64 {
+    let n: u64 = 0
+    Shared.with_mutex(w.core) { c => n = c.next_lsn }
+    n
+}
+
+/// Bring everything written so far to the disk, also commits with synchronous_commit = off. Returns the position
+/// up to which that is so.
+pub fn WalWriter.make_durable(w: WalWriter) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.flush_all()?
+    let written = s_atomic_load_u64(w.written_lsn, .Acquire)
+    if s_atomic_load_u64(w.durable_lsn, .Acquire) < written { w.sync_only(written, .Ordered)? }
+    s_atomic_load_u64(w.durable_lsn, .Acquire)
+}
+
+pub fn WalWriter.set_archived(w: WalWriter, at: u64) { s_atomic_store_u64(w.archived, at, .Release) }
+
+/// After a start with an unfinished checkpoint.
+pub fn WalWriter.set_old_end(w: WalWriter, at: u64) { Shared.with_mutex(w.core) { mut c => c.old_end = at } }
+
+/// The part before the last rotation is still needed for the archive.
+pub fn WalWriter.old_is_wanted(w: WalWriter) -> bool {
+    let end: u64 = 0
+    Shared.with_mutex(w.core) { c => end = c.old_end }
+    s_atomic_load_u64(w.archived, .Acquire) < end
+}
 
 /// The checkpoint is complete: the WAL before it is not needed any more.
 pub fn WalWriter.drop_old(w: WalWriter) needs { std.sys.Fs } fails { std.sys.IoError } {

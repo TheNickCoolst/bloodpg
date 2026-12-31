@@ -1,0 +1,462 @@
+namespace bloodpg
+
+// The continuous archive below --backup-dir: with a backup and the WAL since then, a database can be restored to
+// any second, on another machine if need be.
+//
+//   wal/<timeline>-<position>.seg     the WAL from <position> on, byte for byte
+//   wal/<timeline>-<position>.times   `<unix µs> <position>`: by that time, the WAL up to <position> was on disk
+//   bloodpg-<time>/origin             `<timeline> <position>`: where the WAL of this backup goes on
+//
+// A timeline is one history of a database. A data directory that was restored or copied, or whose WAL does not go on
+// where the archive ends, starts a new one, so that the archive never mixes two histories. Only what is durable in
+// the data directory is archived: the archive is never ahead of it.
+
+/// How often the WAL is copied: the most that is lost with the data directory.
+const SHIP_NS: i64 = 1_000_000_000
+const SHIP_RETRY_NS: i64 = 10_000_000_000
+/// Size from which the next copy begins a new file.
+const SEGMENT_BYTES: u64 = 67_108_864
+const SHIP_PIECE: u64 = 16_777_216
+
+/// What sessions can see of the archive (pg_stat_archiver).
+pub struct ArchiveState {
+    pub timeline: str = ""
+    pub copies: i64 = 0
+    pub last_us: i64 = 0
+    pub failures: i64 = 0
+    pub failed_us: i64 = 0
+}
+
+priv struct Archiver {
+    pub timeline: str
+    /// The WAL before this position is in the archive.
+    pub shipped: u64
+    /// The file that grows, by the position it starts with; None: begin a new one.
+    pub segment: Option<u64> = .None
+    pub len: u64 = 0
+}
+
+priv struct Segment {
+    pub timeline: str
+    pub start: u64
+    pub len: u64
+}
+
+pub fn hex16(n: u64) -> str {
+    let out: str = ""
+    for i in 0..16 { let d = (n >> (60 - i * 4)) & 15; out.push("0123456789abcdef"[d..d + 1]) }
+    out
+}
+
+priv fn parse_hex16(s: str) -> Option<u64> {
+    if s.len() != 16 { return .None }
+    let n: u64 = 0
+    for i in 0..16 {
+        let b = s.byte(i)
+        let d: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return .None }
+        n = (n << 4) | d.to_u64()
+    }
+    .Some(n)
+}
+
+/// PostgreSQL's notation of a position.
+pub fn lsn_text(n: u64) -> str {
+    "${short_hex(n >> 32)}/${short_hex(n & 0xFFFF_FFFF)}"
+}
+
+priv fn short_hex(n: u64) -> str {
+    let h = hex16(n)
+    let i: u64 = 0
+    while i < 15 && h.byte(i) == '0' { i += 1 }
+    to_ascii_upper(h[i..16].clone())
+}
+
+priv fn wal_dir(root: str) -> str { std.path.join(root, "wal") }
+
+priv fn segment_path(root: str, timeline: str, start: u64, ext: str) -> str { std.path.join(wal_dir(root), "$timeline-${hex16(start)}.$ext") }
+
+/// All segments of the archive, by timeline and position.
+priv fn list_segments(root: str) -> Vec<Segment> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Segment> = []
+    if !std.sys.Fs.exists(wal_dir(root))? { return out }
+    for e in std.sys.Fs.list(wal_dir(root))? {
+        if e.name.len() != 37 || !e.name.ends_with(".seg") || e.name.byte(16) != '-' { continue }
+        let .Some(start) = parse_hex16(e.name[17..33].clone()) else { continue }
+        if parse_hex16(e.name[0..16].clone()) is .None { continue }
+        out.push(Segment { timeline: e.name[0..16].clone(), start, len: std.sys.Fs.stat(std.path.join(wal_dir(root), e.name))?.len })
+    }
+    out.sort_by { a, b => if a.timeline != b.timeline { a.timeline.cmp(b.timeline) } else { a.start.cmp(b.start) } }
+    out
+}
+
+/// Position of the first record in a WAL file; None if it has none yet.
+priv fn first_position(fd: std.os.Fd) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(16)
+    if std.sys.Fs.read_at(fd, 0, 12, mut b)? != 12 { return .None }
+    let p: u64 = 0
+    if (read_u32_le(b.view_of(), mut p) ?? 0) != WAL_MAGIC { return .None }
+    (try read_u64_le(b.view_of(), mut p)).ok()
+}
+
+/// Read the WAL [from, to) of the data directory. Returns how much there was: less at the end of a file, and
+/// nothing if a checkpoint has already dropped it.
+priv fn read_own_wal(db: Database, from: u64, to: u64, mut out: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["pg_wal.log", "pg_wal.old"] {
+        let path = std.path.join(db.data_dir, name)
+        if !std.sys.Fs.exists(path)? { continue }
+        let fd = std.sys.Fs.open(path, .Read)?
+        let r: Result<u64, std.sys.IoError> = try {
+            match first_position(fd)? {
+                .Some(start) if start <= from => {
+                    let size = std.sys.Fs.size(fd)?
+                    if from - start >= size { 0 } else { std.sys.Fs.read_at(fd, from - start, std.num.min(to - from, size - (from - start)), mut out)? }
+                }
+                _ => 0
+            }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        let n = r?
+        if n > 0 { return n }
+    }
+    0
+}
+
+/// The end of the valid records in a segment, and the last one of them as bytes.
+priv fn check_segment(path: str) -> (u64, std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let last = std.bytes.Bytes.new()
+    let r: Result<u64, std.sys.IoError> = try {
+        let at: u64 = 0
+        let buf = std.bytes.Bytes.new()
+        let recs: Vec<WalRecord> = []
+        let base: u64 = 0
+        while read_wal(fd, mut at, mut buf, mut recs)? {
+            let z = recs[recs.len() - 1]
+            last.clear()
+            last.push_bytes(buf.view_range(z.payload_start - WAL_HDR_LEN, z.payload_start + z.payload_len))
+            base = at
+        }
+        // The copy was interrupted in the middle of a record.
+        if base < std.sys.Fs.size(fd)? { std.sys.Fs.truncate(fd, base)?; std.sys.Fs.sync(fd, .Ordered)? }
+        base
+    }
+    std.sys.Fs.close_quiet(move fd)
+    (r?, last)
+}
+
+/// Go on where the archive ends, or begin a new timeline.
+priv fn attach(db: Database) -> Archiver needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = db.options.backup_dir
+    std.sys.Fs.make_dir_all(wal_dir(root))?
+    let mark = std.path.join(db.data_dir, "timeline")
+    let head = db.wal.position()
+    let known: str = if std.sys.Fs.exists(mark)? { (std.sys.Fs.read_text(mark) ?? "").trim().clone() } else { "" }
+    if parse_hex16(known) is .Some(_) {
+        let mine = list_segments(root)?.filter { s => s.timeline == known }
+        if mine.len() > 0 {
+            let s = mine[mine.len() - 1]
+            let (len, last) = check_segment(segment_path(root, known, s.start, "seg"))?
+            let shipped = s.start + len
+            let same = shipped <= head
+            // The last record in the archive has to be the one this database wrote there.
+            if same && last.len() > 0 {
+                let own = std.bytes.Bytes.new()
+                let n = read_own_wal(db, shipped - last.len(), shipped, mut own)?
+                if n > 0 && own.view_of() != last.view_of() { same = false }
+            }
+            if same && shipped < head { let probe = std.bytes.Bytes.new(); if read_own_wal(db, shipped, shipped + 1, mut probe)? == 0 { same = false } }
+            if same { return Archiver { timeline: known, shipped, segment: .Some(s.start), len } }
+        }
+    }
+    let r = db.random_bytes()
+    let p: u64 = 0
+    let id = hex16(read_u64_le(r[0..8], mut p) ?? 0)
+    // The first file marks where the timeline begins, even if nothing is ever written to it.
+    for ext in ["times", "seg"] { std.sys.Fs.write_durable(segment_path(root, id, head, ext), b"", .Ordered)? }
+    std.sys.Fs.write_durable(mark, std.bytes.of_str("$id\n").view_of(), .Ordered)?
+    Archiver { timeline: id, shipped: head, segment: .Some(head) }
+}
+
+/// Go on or begin, and see to it that the timeline has a backup to start from: without one its WAL is worth nothing.
+priv fn begin_archive(db: Database) -> Archiver needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { std.sys.IoError } {
+    let a = attach(db)?
+    Shared.with_mutex(db.archive) { mut s => s.timeline = a.timeline.clone() }
+    let root = db.options.backup_dir
+    for b in finished_backups(root)? { if read_origin(std.path.join(root, b)) is .Some((t, _)) && t == a.timeline { return a } }
+    // Two backups cannot have the same second in their names.
+    let turns: u64 = 0
+    loop {
+        match try make_backup(db) {
+            .Ok(_) => return a
+            .Err(e) => { turns += 1; if e.code != "58P02" || turns > 20 || (try std.tasks.sleep(std.time.Duration { ns: 100_000_000 })) is .Err(_) { fail std.sys.IoError { kind: .Other { code: 5 }, path: e.message } } }
+        }
+    }
+}
+
+/// Copy everything that is durable by now. False: the data directory no longer has the WAL that comes next.
+priv fn Archiver.ship(mut a: Archiver, db: Database) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let root = db.options.backup_dir
+    let to = db.wal.make_durable()?
+    // Everything before `to` had happened by this time.
+    let now = std.time.wall_ns() / 1000
+    if a.shipped < to {
+        if a.segment is .None || a.len >= SEGMENT_BYTES {
+            std.sys.Fs.write_durable(segment_path(root, a.timeline, a.shipped, "seg"), b"", .Ordered)?
+            std.sys.Fs.write_durable(segment_path(root, a.timeline, a.shipped, "times"), b"", .Ordered)?
+            a.segment = .Some(a.shipped)
+            a.len = 0
+        }
+        let start = a.segment ?? 0
+        let fd = std.sys.Fs.open(segment_path(root, a.timeline, start, "seg"), .ReadWrite)?
+        let whole = true
+        let r: Result<(), std.sys.IoError> = try {
+            let buf = std.bytes.Bytes.new()
+            while a.shipped < to {
+                buf.clear()
+                let n = read_own_wal(db, a.shipped, std.num.min(to, a.shipped + SHIP_PIECE), mut buf)?
+                if n == 0 { whole = false; break }
+                let _ = std.sys.Fs.write_at(fd, a.len, buf.view_of())?
+                a.len += n
+                a.shipped += n
+            }
+            std.sys.Fs.sync(fd, .Ordered)?
+        }
+        std.sys.Fs.close_quiet(move fd)
+        r?
+        if !whole { return false }
+        let times = std.sys.Fs.open(segment_path(root, a.timeline, start, "times"), .ReadWrite)?
+        let t: Result<(), std.sys.IoError> = try {
+            let _ = std.sys.Fs.write_at(times, std.sys.Fs.size(times)?, std.bytes.of_str("$now ${a.shipped}\n").view_of())?
+            std.sys.Fs.sync(times, .Ordered)?
+        }
+        std.sys.Fs.close_quiet(move times)
+        t?
+    }
+    db.wal.set_archived(a.shipped)
+    Shared.with_mutex(db.archive) { mut s =>
+        s.timeline = a.timeline.clone()
+        s.copies += 1
+        s.last_us = now
+    }
+    true
+}
+
+/// Archive until the server shuts down.
+pub fn archive_loop(db: Database) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } {
+    let failing = false
+    while s_atomic_load_u64(db.shutdown_flag, .Acquire) == 0 {
+        // Another server on the same directory would write into the same files.
+        let lr = try lock_archive(db)
+        match move lr {
+            .Ok(.Some(lock)) => {
+                let a: Option<Archiver> = .None
+                while s_atomic_load_u64(db.shutdown_flag, .Acquire) == 0 {
+                    let known = Shared.with_mutex(db.archive) { s => s.timeline.clone() }
+                    let r: Result<bool, std.sys.IoError> = try {
+                        if a is .None {
+                            let fresh = begin_archive(db)?
+                            if fresh.timeline != known { log_line("archiving the WAL to ${wal_dir(db.options.backup_dir)}, timeline ${fresh.timeline}") }
+                            a = .Some(fresh)
+                        }
+                        let whole = true
+                        if a is .Some(x) { let y = x.clone(); whole = y.ship(db)?; a = .Some(y) }
+                        whole
+                    }
+                    match r {
+                        .Ok(true) => {
+                            if failing { failing = false; log_line("the archive works again") }
+                            if nap(SHIP_NS) { break }
+                        }
+                        // attach() finds out that the archive cannot go on and begins a new timeline.
+                        .Ok(false) => a = .None
+                        .Err(e) => {
+                            a = .None
+                            Shared.with_mutex(db.archive) { mut s => s.failures += 1; s.failed_us = std.time.wall_ns() / 1000 }
+                            if !failing { failing = true; log_line("cannot archive the WAL: ${std.text.show(e)}; the WAL is kept until that works again") }
+                            if nap(SHIP_RETRY_NS) { break }
+                        }
+                    }
+                }
+                std.sys.Fs.Lock.release(move lock)
+            }
+            .Ok(.None) => { log_line("another server uses the archive in ${db.options.backup_dir}: nothing is archived"); if nap(SHIP_RETRY_NS) { return } }
+            .Err(e) => { if !failing { failing = true; log_line("cannot archive the WAL: ${std.text.show(e)}") }; if nap(SHIP_RETRY_NS) { return } }
+        }
+    }
+}
+
+/// True if the server shuts down.
+priv fn nap(ns: i64) -> bool needs { std.tasks.Tasks } { (try std.tasks.sleep(std.time.Duration { ns })) is .Err(_) }
+
+priv fn lock_archive(db: Database) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(wal_dir(db.options.backup_dir))?
+    std.sys.Fs.try_lock_path(std.path.join(wal_dir(db.options.backup_dir), "archive.lock"))?
+}
+
+/// The last copy, when nobody writes any more.
+pub fn archive_rest(db: Database) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } {
+    if !db.options.archive { return }
+    match move (try lock_archive(db)) {
+        .Ok(.Some(lock)) => {
+            let r: Result<bool, std.sys.IoError> = try { let a = begin_archive(db)?; a.ship(db)? }
+            if !(r is .Ok(true)) { log_line("the last part of the WAL is not in the archive; it is kept for the next start") }
+            std.sys.Fs.Lock.release(move lock)
+        }
+        .Ok(.None) => ()
+        .Err(_) => log_line("the last part of the WAL is not in the archive; it is kept for the next start")
+    }
+}
+
+// ---------------------------------------------------------------- backups in the archive
+
+/// Timeline and position of a backup; None for one that was made without the archive.
+pub fn read_origin(dir: str) -> Option<(str, u64)> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(std.path.join(dir, "origin")) ?? ""
+    let w = text.trim().split(" ")
+    if w.len() != 2 || parse_hex16(w[0]) is .None { return .None }
+    let .Some(at) = parse_hex16(w[1]) else { return .None }
+    .Some((w[0].clone(), at))
+}
+
+pub fn write_origin(dir: str, timeline: str, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(std.path.join(dir, "origin"), std.bytes.of_str("$timeline ${hex16(at)}\n").view_of(), .Ordered)?
+}
+
+/// Remove the WAL before the oldest backup that is left of each timeline, and timelines without any.
+pub fn prune_archive(root: str, backups: Vec<str>, current: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let oldest: Map<str, u64> = Map.new()
+    for b in backups {
+        if read_origin(std.path.join(root, b)) is .Some((t, at)) { if (oldest.lookup(t) ?? std.u64.MAX) > at { oldest.insert(t, at) } }
+    }
+    for s in list_segments(root)? {
+        let gone = match oldest.lookup(s.timeline) { .Some(at) => s.start + s.len <= at, .None => s.timeline != current }
+        // The last one of the current timeline is still being written.
+        if !gone || (s.timeline == current && s.len < SEGMENT_BYTES) { continue }
+        for ext in ["seg", "times"] {
+            let p = segment_path(root, s.timeline, s.start, ext)
+            if std.sys.Fs.exists(p)? { std.sys.Fs.remove(p)? }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- restoring
+
+priv fn restore_error(move text: str) -> PgError { pg_err_owned("58P01", text) }
+
+/// The position to stop at: the last one that was on disk by `until`.
+priv fn position_at(root: str, segs: Vec<Segment>, from: u64, until: i64) -> u64 needs { std.sys.Fs } {
+    let best = from
+    for s in segs {
+        let text: str = std.sys.Fs.read_text(segment_path(root, s.timeline, s.start, "times")) ?? ""
+        for l in text.lines() {
+            let w = l.split(" ")
+            if w.len() != 2 { continue }
+            let us = std.num.parse_i64(w[0]) ?? std.i64.MAX
+            let at = std.num.parse_u64(w[1]) ?? 0
+            if us <= until && at > best { best = at }
+        }
+    }
+    best
+}
+
+/// Build the data directory `target` from the archive: the newest backup that is not too new, and the WAL from there
+/// on. Starting a server on it repeats that WAL as after a crash. Returns a line that says what was done.
+pub fn restore_archive(root: str, target: str, until: Option<i64>) -> str needs { std.sys.Fs, std.sys.Clock } fails { PgError } {
+    restore_files(root, target, until) catch {
+        PgError { code, message } => fail PgError { code, message }
+        std.sys.IoError { path, .. } => fail restore_error("could not read or write \"$path\"")
+    }
+}
+
+priv fn restore_files(root: str, target: str, until: Option<i64>) -> str needs { std.sys.Fs, std.sys.Clock } fails { PgError, std.sys.IoError } {
+    if std.sys.Fs.exists(target)? && std.sys.Fs.list(target)?.len() > 0 { fail restore_error("\"$target\" is not empty: restore into a new directory") }
+    let latest: str = if until is .Some(u) { backup_name(u * 1000) } else { "~" }
+    let base: str = ""
+    for b in finished_backups(root)? { if b <= latest { base = b.clone() } }
+    if base.len() == 0 { fail restore_error(if until is .Some(_) { "\"$root\" has no backup from before that time" } else { "\"$root\" has no backup" }) }
+    let from_dir = std.path.join(root, base)
+    std.sys.Fs.make_dir_all(target)?
+    copy_file(std.path.join(from_dir, "checkpoint.bpg"), std.path.join(target, "checkpoint.bpg"))?
+    let .Some((timeline, at)) = read_origin(from_dir) else { return "restored backup $base; it was made without the archive, so nothing after it is included" }
+
+    let segs = list_segments(root)?.filter { s => s.timeline == timeline && s.start + s.len > at }
+    let stop = if until is .Some(u) { position_at(root, segs, at, u) } else { std.u64.MAX }
+    // Everything goes into one file that starts at the position of the backup.
+    let wal = std.path.join(target, "pg_wal.log")
+    std.sys.Fs.write_durable(wal, b"", .Ordered)?
+    let out = std.sys.Fs.open(wal, .ReadWrite)?
+    let done = at
+    let hole = false
+    let r: Result<(), std.sys.IoError> = try {
+        let buf = std.bytes.Bytes.new()
+        for s in segs {
+            if done >= stop { break }
+            if s.start > done { hole = true; break }
+            let fd = std.sys.Fs.open(segment_path(root, timeline, s.start, "seg"), .Read)?
+            let c: Result<(), std.sys.IoError> = try {
+                let end = std.num.min(s.start + s.len, stop)
+                while done < end {
+                    buf.clear()
+                    let n = std.sys.Fs.read_at(fd, done - s.start, std.num.min(end - done, SHIP_PIECE), mut buf)?
+                    if n == 0 { break }
+                    let _ = std.sys.Fs.write_at(out, done - at, buf.view_of())?
+                    done += n
+                }
+            }
+            std.sys.Fs.close_quiet(move fd)
+            c?
+        }
+        std.sys.Fs.sync(out, .Ordered)?
+    }
+    std.sys.Fs.close_quiet(move out)
+    r?
+    if hole { fail restore_error("the archive has a hole after position ${lsn_text(done)}: a file of timeline $timeline is missing") }
+    "restored backup $base and ${done - at} bytes of WAL up to position ${lsn_text(done)}${newer_history(root, timeline, until)?}"
+}
+
+/// A warning if the archive goes on in another timeline that has no backup yet: then this is not the last state.
+priv fn newer_history(root: str, used: str, until: Option<i64>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let based: Vec<str> = [used.clone()]
+    for b in finished_backups(root)? { if read_origin(std.path.join(root, b)) is .Some((t, _)) { based.push(t) } }
+    let last: i64 = 0
+    for s in list_segments(root)? { if s.timeline == used { last = std.num.max(last, last_time(root, s)) } }
+    for s in list_segments(root)? {
+        let t = last_time(root, s)
+        if !based.contains(s.timeline) && t > last && !(until is .Some(u) && u < t) { return "\nbloodpg: WARNING: this is not the latest state: the archive has newer WAL (timeline ${s.timeline}) without a backup to start from" }
+    }
+    ""
+}
+
+/// When the last part of a segment was written, in µs; 0 if it is empty.
+priv fn last_time(root: str, s: Segment) -> i64 needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(segment_path(root, s.timeline, s.start, "times")) ?? ""
+    let t: i64 = 0
+    for l in text.lines() { let w = l.split(" "); if w.len() == 2 { t = std.num.parse_i64(w[0]) ?? t } }
+    t
+}
+
+priv fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_durable(to, b"", .Ordered)?
+    let a = std.sys.Fs.open(from, .Read)?
+    let br = try std.sys.Fs.open(to, .ReadWrite)
+    match move br {
+        .Ok(b) => {
+            let r: Result<(), std.sys.IoError> = try {
+                let buf = std.bytes.Bytes.new()
+                let at: u64 = 0
+                loop {
+                    buf.clear()
+                    let n = std.sys.Fs.read_at(a, at, SHIP_PIECE, mut buf)?
+                    if n == 0 { break }
+                    let _ = std.sys.Fs.write_at(b, at, buf.view_of())?
+                    at += n
+                }
+                std.sys.Fs.sync(b, .Ordered)?
+            }
+            std.sys.Fs.close_quiet(move a)
+            std.sys.Fs.close_quiet(move b)
+            r?
+        }
+        .Err(e) => { std.sys.Fs.close_quiet(move a); fail e }
+    }
+}

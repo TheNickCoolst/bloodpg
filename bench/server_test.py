@@ -456,6 +456,109 @@ def test_automatic_backup(d):
     with Server('--data', f'{root}/{new}') as s: assert Conn(s.port).one('select a from t') == '1'
 
 
+def test_archive(d):
+    root, run = d + '/b', ('--data', d + '/db', '--backup-dir', d + '/b', '--archive')
+    assert tool('--archive', '--data', d + '/x').returncode == 2 and tool('--restore', root).returncode == 2
+    def archived(c):
+        """Wait until everything up to now is in the archive."""
+        at, end = c.one('select pg_current_wal_lsn()'), time.time() + 15
+        num = lambda x: int(x.split('/')[0], 16) << 32 | int(x.split('/')[1], 16)
+        while num(c.one("select coalesce(last_archived_wal, '0/0') from pg_stat_archiver")) < num(at): assert time.time() < end, s.text(); time.sleep(0.02)
+    def based():
+        end = time.time() + 15
+        while not [x for x in os.listdir(root) if os.path.exists(f'{root}/{x}/origin')]: assert time.time() < end, s.text(); time.sleep(0.05)
+    count = [0]
+    def restored(sql, *more):
+        count[0] += 1
+        to = f'{d}/r{count[0]}'
+        r = tool('--restore', root, '--data', to, *more)
+        assert r.returncode == 0, r
+        with Server('--data', to) as z: return Conn(z.port).q(sql)
+    utc = lambda: time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime()) + f'.{int(time.time() % 1 * 1e6):06d}'
+    sums = 'select count(*), sum(v), max(id) from t'
+    with Server(*run) as s:
+        c = Conn(s.port)
+        c.q('create table t(id serial primary key, v int); create index t_v on t(v)')
+        based()
+        c.q('insert into t(v) select g from generate_series(1, 5000) g; update t set v = v + 1 where id % 3 = 0; delete from t where id = 7')
+        # Not even synchronous_commit = off may keep something out.
+        c.q('set synchronous_commit = off; insert into t(v) values (-1)')
+        good = c.q(sums)
+        archived(c)
+        time.sleep(0.05)
+        before = utc()
+        time.sleep(1.2)
+        # The accident, and life after it. The checkpoint drops the WAL from the data directory.
+        c.q('delete from t where id > 10; checkpoint; alter table t add column w text; insert into t(v, w) values (1, \'new\')')
+        o = Conn(s.port)
+        o.q('begin; insert into t(v) values (777)')
+        last = c.q(sums)
+        archived(c)
+        assert restored(sums, '--until', before) == good
+        assert restored(sums) == last, 'the server still runs: only the archive counts'
+        assert restored("select w from t where w is not null") == [['new']]
+        o.q('commit')
+        last = c.q(sums)
+        assert 'nothing' in tool('--restore', root, '--data', d + '/db').stderr or tool('--restore', root, '--data', d + '/db').returncode == 1
+        assert 'no backup from before' in tool('--restore', root, '--data', d + '/early', '--until', '2020-01-01 00:00:00').stderr
+    # What came last is copied at shutdown, and the next start goes on in the same timeline.
+    assert restored(sums) == last
+    lines = {x[:16] for x in os.listdir(root + '/wal') if x.endswith('.seg')}
+    with Server(*run) as s:
+        c = Conn(s.port)
+        c.q('insert into t(v) values (5)')
+        archived(c)
+        assert {x[:16] for x in os.listdir(root + '/wal') if x.endswith('.seg')} == lines and restored(sums) == c.q(sums)
+        assert 'another server' in (lambda z: (time.sleep(0.6), z.text(), z.stop())[1])(Server('--data', d + '/other', '--backup-dir', root, '--archive'))
+    # The data directory is replaced by an older state: a new history, which must not mix with the old one.
+    n = tool('--restore', root, '--data', d + '/again', '--until', before)
+    assert n.returncode == 0, n
+    with Server('--data', d + '/again', '--backup-dir', root, '--archive') as s:
+        c = Conn(s.port)
+        assert c.q(sums) == good
+        time.sleep(1.1)
+        c.q("insert into t(v) values (42)")
+        end = time.time() + 15
+        while len({x[:16] for x in os.listdir(root + '/wal') if x.endswith('.seg')}) < 2 or len([x for x in os.listdir(root) if os.path.exists(f'{root}/{x}/origin')]) < 2: assert time.time() < end, s.text(); time.sleep(0.05)
+        archived(c)
+        assert restored(sums) == c.q(sums)
+    # A missing file is noticed.
+    keep = sorted(x for x in os.listdir(root + '/wal') if x.endswith('.seg'))
+    with open(f'{root}/wal/{keep[0]}', 'rb') as f: raw = f.read()
+    line, start = keep[0][:16], int(keep[0][17:33], 16)
+    for x in os.listdir(root):
+        if os.path.exists(f'{root}/{x}/origin') and open(f'{root}/{x}/origin').read().split()[0] != line: shutil.rmtree(f'{root}/{x}')
+    cut = len(raw) // 2
+    os.unlink(f'{root}/wal/{keep[0]}')
+    open(f'{root}/wal/{line}-{start + cut:016x}.seg', 'wb').write(raw[cut:])
+    r = tool('--restore', root, '--data', d + '/hole')
+    assert r.returncode == 1 and 'hole' in r.stderr, r
+
+
+def test_archive_that_fails(d):
+    """An archive that cannot be written must not lose anything, nor stop the server."""
+    root = d + '/b'
+    with Server('--data', d + '/db', '--backup-dir', root, '--archive') as s:
+        c = Conn(s.port)
+        c.q('create table t(a int); insert into t values (1)')
+        end = time.time() + 15
+        while not os.path.exists(root) or not [x for x in os.listdir(root) if os.path.exists(f'{root}/{x}/origin')]: assert time.time() < end; time.sleep(0.05)
+        os.rename(root + '/wal', d + '/away')
+        open(root + '/wal', 'w').close()
+        for i in range(3): c.q(f'insert into t values ({i + 2}); checkpoint'); time.sleep(0.4)
+        end = time.time() + 10
+        while 'cannot archive' not in s.text(): assert time.time() < end, s.text(); time.sleep(0.05)
+        assert int(c.one('select failed_count from pg_stat_archiver')) > 0 and os.path.exists(d + '/db/pg_wal.old')
+        os.unlink(root + '/wal')
+        os.rename(d + '/away', root + '/wal')
+        end = time.time() + 25
+        while 'works again' not in s.text(): assert time.time() < end, s.text(); time.sleep(0.05)
+        c.q('checkpoint')
+        assert not os.path.exists(d + '/db/pg_wal.old')
+    r = tool('--restore', root, '--data', d + '/r')
+    with Server('--data', d + '/r') as s: assert Conn(s.port).q('select a from t order by a') == [['1'], ['2'], ['3'], ['4']], r
+
+
 def test_server_files(d):
     with Server() as s:
         c = Conn(s.port)

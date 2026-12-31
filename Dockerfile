@@ -19,4 +19,4 @@ EXPOSE 5433
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=10s --timeout=3s CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/5433"]
 ENTRYPOINT ["bloodpg"]
-CMD ["--host", "0.0.0.0", "--data", "/var/lib/bloodpg/data", "--backup-dir", "/var/lib/bloodpg/backups", "--backup-every", "24", "--password-file", "/etc/bloodpg/passwords"]
+CMD ["--host", "0.0.0.0", "--data", "/var/lib/bloodpg/data", "--backup-dir", "/var/lib/bloodpg/backups", "--backup-every", "24", "--archive", "--password-file", "/etc/bloodpg/passwords"]

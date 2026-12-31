@@ -137,7 +137,7 @@ def work(pg, seed, w, seconds, out):
     d = tempfile.mkdtemp(prefix='bloodpg-state-', dir=os.environ.get('STATE_DIR'))
     end = time.time() + seconds
     try:
-        with Server('--data', d + '/db') as s:
+        with Server('--data', d + '/db', '--backup-dir', d + '/b', '--archive', '--backup-keep', 3) as s:
             p, g, log = Pair(pg, s.port, w), Script(r, w), []
             def note(kind, sql, x, y):
                 wrong.setdefault(kind, (seed, log[-12:], sql, str(x)[:300], str(y)[:300]))
@@ -177,8 +177,21 @@ def work(pg, seed, w, seconds, out):
                         x, y = p.both(q)
                         if isinstance(x, Failed) or isinstance(y, Failed) or x != y: note('rows after ' + ' '.join(log[-1].split()[:2]) + ': ' + q.replace(g.a, 'a').replace(g.b, 'b')[:40], q, x, y); fresh(); break
                 elif not g.tx and r.random() < 0.02:
-                    crash_copy(d + '/db', d + '/copy')
+                    # Either the files of the server as they are, or what the archive has a moment later.
                     crashes += 1
+                    if r.random() < 0.3:
+                        if r.random() < 0.3:
+                            try: p.b.q('backup')
+                            except Failed as e: assert e.code == '58P02', e
+                        num = lambda x: int(x.split('/')[0], 16) << 32 | int(x.split('/')[1], 16)
+                        at, give_up = num(p.b.one('select pg_current_wal_lsn()')), time.time() + 20
+                        while num(p.b.one("select coalesce(last_archived_wal, '0/0') from pg_stat_archiver")) < at:
+                            assert time.time() < give_up, s.text()
+                            time.sleep(0.05)
+                        shutil.rmtree(d + '/copy', ignore_errors=True)
+                        t = server_test.tool('--restore', d + '/b', '--data', d + '/copy')
+                        assert t.returncode == 0 and 'WARNING' not in t.stderr, t
+                    else: crash_copy(d + '/db', d + '/copy')
                     with Server('--data', d + '/copy') as z:
                         c = Conn(z.port)
                         for q in g.checks():
