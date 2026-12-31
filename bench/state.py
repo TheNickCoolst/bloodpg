@@ -153,7 +153,7 @@ def crash_copy(data, to):
 
 
 def work(pg, seed, w, seconds, out):
-    r, wrong, n, crashes = random.Random(seed), {}, 0, 0
+    r, wrong, n, crashes, order = random.Random(seed), {}, 0, 0, 0
     d = tempfile.mkdtemp(prefix='bloodpg-state-', dir=os.environ.get('STATE_DIR'))
     end = time.time() + seconds
     try:
@@ -173,8 +173,10 @@ def work(pg, seed, w, seconds, out):
                 x, y = p.both(sql, rows)
                 n += 1
                 bad = None
-                # Changing several rows of a unique column can fail or not, depending on which one comes first.
-                if isinstance(x, Failed) != isinstance(y, Failed) and (x if isinstance(x, Failed) else y).code == '23505' and sql.startswith('update'): fresh(); continue
+                # Changing several rows of a unique column can fail or not, depending on which one comes first: of two rows
+                # that swap a value, PostgreSQL itself refuses one order and accepts the other. They are counted, because
+                # many of them would be a mistake after all.
+                if isinstance(x, Failed) != isinstance(y, Failed) and (x if isinstance(x, Failed) else y).code == '23505' and 'update st_a' in sql: order += 1; fresh(); continue
                 if isinstance(x, Failed) != isinstance(y, Failed): bad = 'one fails: ' + (f'PostgreSQL {x.code}' if isinstance(x, Failed) else f'bloodpg {y.code}')
                 elif isinstance(x, Failed):
                     # Of several mistakes in one statement either may be reported.
@@ -224,7 +226,7 @@ def work(pg, seed, w, seconds, out):
         import traceback
         wrong.setdefault('exception ' + repr(e)[:260], (seed, log[-12:], '', traceback.format_exc()[-600:], ''))
     shutil.rmtree(d, ignore_errors=True)
-    out.put((n, crashes, wrong))
+    out.put((n, crashes, wrong, order))
 
 
 def main():
@@ -243,17 +245,18 @@ def main():
     out = mp.Queue()
     ps = [mp.Process(target=work, args=(a.pg, a.seed + i, i, a.seconds, out)) for i in range(a.workers)]
     for p in ps: p.start()
-    n, crashes, wrong = 0, 0, {}
+    n, crashes, wrong, order = 0, 0, {}, 0
     for _ in ps:
         x = out.get(timeout=a.seconds + 60)
-        n, crashes, wrong = n + x[0], crashes + x[1], {**x[2], **wrong}
+        n, crashes, wrong, order = n + x[0], crashes + x[1], {**x[2], **wrong}, order + x[3]
     for k in sorted(wrong):
         seed, log, sql, x, y = wrong[k]
         print(f'{k}   (seed {seed})')
         for q in log: print('      ' + q[:260])
         print(f'    -> {sql[:260]}\n    PostgreSQL {x}\n    bloodpg    {y}')
-    print(f'state: {n} statements, {crashes} crashes, seed {a.seed}: {len(wrong)} kinds of differences')
-    return not wrong
+    many = order > 10 + n / 1000
+    print(f'state: {n} statements, {crashes} crashes, seed {a.seed}: {len(wrong)} kinds of differences; {order} updates depended on the order of the rows' + (', which is too many' if many else ''))
+    return not wrong and not many
 
 
 if __name__ == '__main__': sys.exit(0 if main() else 1)
