@@ -95,6 +95,7 @@ pub linear struct Database {
     pub sessions: Sessions
     pub auth: Shared<Mutex<AuthConfig>>
     pub archive: Shared<Mutex<ArchiveState>>
+    pub waits: Shared<Mutex<Map<u64, Waiting>>>
     pub options: ServerOptions = ServerOptions {}
 }
 
@@ -133,12 +134,13 @@ pub fn Database.share(db: Database) -> Database {
         sessions: db.sessions.share(),
         auth: db.auth.share(),
         archive: db.archive.share(),
+        waits: db.waits.share(),
         options: db.options.clone(),
     }
 }
 
 pub fn Database.release(move db: Database) needs { std.sys.Fs } {
-    let Database { catalog, wal, tx_mgr, plan_cache, data_dir: _, db_name: _, active_conns, total_queries, shutdown_flag, listen_port, rand_key: _, rand_ctr, ckpt_size, advisory, sessions, auth, archive, options: _ } = db
+    let Database { catalog, wal, tx_mgr, plan_cache, data_dir: _, db_name: _, active_conns, total_queries, shutdown_flag, listen_port, rand_key: _, rand_ctr, ckpt_size, advisory, sessions, auth, archive, waits, options: _ } = db
     Shared.release_mutex_with(move catalog) { move core =>
         let CatalogCore { tables_by_name: _, tables, indexes_by_name: _, index_schemas: _, db_name: _, data_dir: _ } = core
         Vec.drain_with(move tables) { move t => Table.release(move t) }
@@ -156,6 +158,7 @@ pub fn Database.release(move db: Database) needs { std.sys.Fs } {
     Sessions.release(move sessions)
     Shared.release_mutex(move auth)
     Shared.release_mutex(move archive)
+    Shared.release_mutex(move waits)
 }
 
 /// Create a pure in-memory database (no disk I/O).
@@ -187,6 +190,7 @@ pub fn Database.memory(db_name: str) -> Database needs { std.sys.Random } fails 
         sessions: Sessions.new(),
         auth: Shared.new_mutex(AuthConfig {}),
         archive: Shared.new_mutex(ArchiveState {}),
+        waits: Shared.new_mutex(Map.new()),
     }
 }
 
@@ -226,6 +230,7 @@ pub fn Database.open(data_dir: str, db_name: str, sync_on: bool) -> Database nee
         sessions: Sessions.new(),
         auth: Shared.new_mutex(AuthConfig {}),
         archive: Shared.new_mutex(ArchiveState {}),
+        waits: Shared.new_mutex(Map.new()),
     }
     let got = Recovered {}
     let lr: Result<WalWriter, PgError> = try {

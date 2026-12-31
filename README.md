@@ -194,7 +194,9 @@ such value and changes nothing: which row is right only you can tell. Give one o
 ## Locks, JSON and arrays
 
 - `pg_advisory_xact_lock` and `pg_try_advisory_xact_lock` hold until the transaction ends, also after `ROLLBACK TO SAVEPOINT`.
-  Session-level and shared advisory locks are refused. Waiting ends after 60 s with error `55P03`.
+  Session-level and shared advisory locks are refused.
+- Waiting for a row or an advisory lock ends when the lock is free, or with `lock_timeout`. If transactions wait for each other in a
+  circle, the youngest one fails with `40P01` within milliseconds.
 - `SELECT … FOR UPDATE` locks the rows of a single table. Joins, `NOWAIT` and `SKIP LOCKED` are refused. `FOR SHARE` locks like
   `FOR UPDATE`. With `LIMIT`, all rows that meet the condition are locked.
 - `jsonb` is stored in PostgreSQL's canonical form, so equal values compare equal. `->`, `->>` and `jsonb_typeof` work;

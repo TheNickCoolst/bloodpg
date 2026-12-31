@@ -1,0 +1,50 @@
+namespace bloodpg
+
+// Who waits for whom. A transaction that waits for a row or an advisory lock says here which transaction holds it.
+// If that closes a circle, nobody in it can go on: the youngest one gives up (40P01), and the others continue.
+
+pub struct Waiting {
+    pub holder: u64
+    /// When it last looked and still had to wait. An entry that is not refreshed is over and means nothing.
+    pub at: u64
+}
+
+/// How long a circle has to be seen before it counts.
+const DEADLOCK_NS: u64 = 5_000_000
+
+/// Note that the open transaction waits for `holder`, and fail if it has to give up. Call it again for as long as
+/// the wait lasts.
+pub fn note_wait(db: Database, mut sess: SessionState, holder: u64) fails { PgError } {
+    let me = if sess.tx.active { sess.tx.tx_id } else { 0 }
+    // Whoever holds nothing cannot be part of a circle.
+    if me == 0 || holder == 0 || holder == me { return }
+    let now = std.perf.now_ns()
+    let oldest: Option<u64> = .None
+    Shared.with_mutex(db.waits) { mut w =>
+        w.insert(me, Waiting { holder, at: now })
+        sess.waited = true
+        let at = now
+        let youngest = me
+        let cur = holder
+        // Everybody waits for one transaction at a time: following them ends, or comes back to where it began.
+        for _ in 0..w.len() + 1 {
+            let .Some(x) = w.get_view(cur) else { return }
+            if x.at < at { at = x.at }
+            if cur > youngest { youngest = cur }
+            if x.holder == me { if youngest == me { oldest = .Some(at) }; return }
+            cur = x.holder
+        }
+    }
+    let .Some(at) = oldest else { sess.suspect = 0; return }
+    if sess.suspect == 0 { sess.suspect = now; return }
+    // All of them have looked again since the circle was first seen, and are still waiting.
+    if now - sess.suspect >= DEADLOCK_NS && at > sess.suspect { sess.suspect = 0; fail pg_err("40P01", "deadlock detected") }
+}
+
+/// The transaction is over.
+pub fn forget_wait(db: Database, mut sess: SessionState, tx: u64) {
+    if !sess.waited { return }
+    sess.waited = false
+    sess.suspect = 0
+    Shared.with_mutex(db.waits) { mut w => let _ = w.remove(tx) }
+}
