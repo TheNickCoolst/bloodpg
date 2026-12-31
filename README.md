@@ -256,3 +256,7 @@ are proved, predictions are computed from measured inputs. Change a constant the
 ## Benchmark
 
 See [`bench/run_bench.sh`](bench/run_bench.sh) for the `pgbench` + OLAP + ACID verification harness.
+
+## License
+
+[MIT](LICENSE)
