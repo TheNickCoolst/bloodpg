@@ -2738,6 +2738,8 @@ priv fn insert_rows_into(
     }
     let inserted: u64 = 0
     let ret_rows: Vec<Vec<Value>> = []
+    // Rows ON CONFLICT DO UPDATE has written: meeting one of them again would make the result depend on the order.
+    let written: Set<u64> = Set.new()
     for srow in src {
         db.sessions.check(sess.who)?
         if srow.len() > col_map.len() { fail pg_err("42601", "INSERT has more expressions than target columns") }
@@ -2759,8 +2761,9 @@ priv fn insert_rows_into(
             let ir = try insert_row_into_table(db, mut sess, t, schema, row.view_of(), mut conflict)
             gate_leave(db, mut sess, g)
             match ir {
-                .Ok(_) => {
+                .Ok(gid) => {
                     inserted += 1
+                    if on_conflict is .DoUpdate { .. } && src.len() > 1 { let _ = written.insert(gid) }
                     if returning.len() > 0 { ret_rows.push(ret.row(db, mut sess, row.view_of())?) }
                     break
                 }
@@ -2781,10 +2784,12 @@ priv fn insert_rows_into(
                         .None => fail e
                         .DoNothing { target: _ } => break
                         .DoUpdate { target: _, sets, where_expr } => {
+                            if written.contains(conflict) { fail pg_err("21000", "ON CONFLICT DO UPDATE command cannot affect row a second time") }
                             let changed: Vec<Value> = []
                             let done = upsert_row(db, mut sess, t, schema, conflict, sets, where_expr, row, defaults, params, mut changed)?
                             if done == 1 {
                                 inserted += 1
+                                if src.len() > 1 { let _ = written.insert(conflict) }
                                 if returning.len() > 0 { ret_rows.push(ret.row(db, mut sess, changed.view_of())?) }
                             }
                             if done != 2 { break }

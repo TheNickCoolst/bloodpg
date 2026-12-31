@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [server, race, crash, diff, fuzz]
+        check: [server, race, crash, diff, state, fuzz]
     env:
       PG_BIN: /usr/lib/postgresql/17/bin
       SECONDS_EACH: ${{ github.event_name == 'schedule' && 600 || 60 }}
@@ -50,7 +50,7 @@ jobs:
           name: bloodpg-linux-x86_64
       - run: chmod +x bloodpg bloodpg-symbols
       - name: Install PostgreSQL 17
-        if: contains(fromJSON('["race", "crash", "diff"]'), matrix.check)
+        if: contains(fromJSON('["race", "crash", "diff", "state"]'), matrix.check)
         run: |
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y postgresql-17
@@ -58,11 +58,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y stunnel4 && python3 bench/server_test.py ./bloodpg
       - if: matrix.check == 'race' || matrix.check == 'crash'
         run: python3 bench/check.py ${{ matrix.check }} ./bloodpg
-      - if: matrix.check == 'diff'
+      - if: matrix.check == 'diff' || matrix.check == 'state'
         run: |
           "$PG_BIN/initdb" -D "$RUNNER_TEMP/pg" -U postgres --auth=trust --locale=C.UTF-8 > /dev/null
           "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-p 15432 -k $RUNNER_TEMP" -l "$RUNNER_TEMP/pg.log" -w start
-          python3 bench/diff.py --seconds "$SECONDS_EACH" 15432 ./bloodpg-symbols
+          python3 "bench/${{ matrix.check }}.py" --seconds "$SECONDS_EACH" 15432 ./bloodpg-symbols
       - if: matrix.check == 'fuzz'
         run: python3 bench/fuzz.py --seconds "$SECONDS_EACH" ./bloodpg-symbols
   image:
