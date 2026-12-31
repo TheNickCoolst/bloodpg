@@ -25,6 +25,8 @@ Options (`bloodpg --help` lists them all):
 - `--admin NAME`, `--read-only NAME` — Rights of users, see [Production](#production); both can be repeated
 - `--backup-dir DIR` — Allow the statement `BACKUP`
 - `--backup-every HOURS`, `--backup-keep N` — Back up automatically and keep the newest `N` (default: `7`)
+- `--archive` — Also copy the WAL to `DIR/wal` every second, for `--restore`
+- `--restore DIR`, `--until TIME` — Build the new directory `--data` from backups and archive in `DIR`, as of `TIME` (UTC)
 - `--allow-server-files` — Allow `COPY` with files of the server
 - `--log-slow MS` — Log statements that take at least this long
 - `--exec SQL` / `-c SQL` — Run SQL statement(s) and exit
@@ -41,7 +43,8 @@ A data directory can only be used by one bloodpg process at a time (`bloodpg.loc
 What to know before anything important depends on it:
 
 - **Everything is in memory.** All tables have to fit into it; the disk holds the WAL and checkpoints. A start reads them back.
-- **One server.** There is no replication and no point-in-time recovery. If the disk is lost, the last backup is what is left.
+- **One server.** There is no replication: while the machine is down, so is the database. With `--archive` on another disk or machine,
+  about the last second is lost with it; without, everything since the last backup.
 - **No TLS of its own.** Without the proxy [below](#tls), passwords do not cross the network (SCRAM), but statements and results do,
   unencrypted. The TLS and crypto packages of Blood have not been audited; that includes the HMAC-SHA-256 behind the logins.
 - **Three kinds of users**: administrators, users who may change all data, and users who may only read. There are no rights per
@@ -86,9 +89,24 @@ psql -h 127.0.0.1 -p 5433 -U app -Atc backup postgres     # /var/lib/bloodpg/bac
 bloodpg --data /var/lib/bloodpg/backups/bloodpg-20270101T020000 --check
 ```
 
-The copy is a data directory: to restore, stop the server and start it with a copy of that directory as `--data`. What changed after the
-last backup is lost if the disk is, so choose the interval by how much that may be, and copy the backups to another machine. Do not
-copy the data directory of a running server.
+The copy is a data directory: a server can be started on a copy of it. Do not copy the data directory of a running server.
+
+With `--archive`, bloodpg also copies its WAL to `DIR/wal` every second, commits with `synchronous_commit = off` included. A backup and the
+WAL since then lead to any point in time:
+
+```sh
+bloodpg --restore /mnt/backup --data ./restored                                  # the last state
+bloodpg --restore /mnt/backup --data ./restored --until '2026-12-31 11:59:00'    # before somebody dropped the table (UTC)
+```
+
+- `DIR` has to be on another disk to survive the loss of the first one: a network share, or a directory that is copied away
+  regularly (`rsync`, `rclone`). Files in `DIR/wal` only grow or are removed as a whole.
+- `--restore` refuses if a file is missing in between, and warns if the archive has newer WAL that it cannot use.
+- While the archive cannot be written, the server goes on and keeps its WAL, which takes up space. The log says so, and
+  `select * from pg_stat_archiver` shows the position, the time and the failures; compare with `pg_current_wal_lsn()`.
+- A restored or copied data directory begins a new timeline with a backup of its own. Two servers never write into the same archive.
+
+Restore once before you need it.
 
 ### Limits and timeouts
 
@@ -176,7 +194,9 @@ such value and changes nothing: which row is right only you can tell. Give one o
 ## Locks, JSON and arrays
 
 - `pg_advisory_xact_lock` and `pg_try_advisory_xact_lock` hold until the transaction ends, also after `ROLLBACK TO SAVEPOINT`.
-  Session-level and shared advisory locks are refused. Waiting ends after 60 s with error `55P03`.
+  Session-level and shared advisory locks are refused.
+- Waiting for a row or an advisory lock ends when the lock is free, or with `lock_timeout`. If transactions wait for each other in a
+  circle, the youngest one fails with `40P01` within milliseconds.
 - `SELECT … FOR UPDATE` locks the rows of a single table. Joins, `NOWAIT` and `SKIP LOCKED` are refused. `FOR SHARE` locks like
   `FOR UPDATE`. With `LIMIT`, all rows that meet the condition are locked.
 - `jsonb` is stored in PostgreSQL's canonical form, so equal values compare equal. `->`, `->>` and `jsonb_typeof` work;
@@ -194,7 +214,7 @@ the COPY functions of drivers use.
 
 ## Differences from PostgreSQL
 
-- DDL takes effect immediately. `DROP TABLE` and `DROP COLUMN` on tables with rows are refused inside a transaction block.
+- DDL takes effect immediately, also in the middle of a message with several statements, which otherwise is one transaction. `DROP TABLE` and `DROP COLUMN` on tables with rows are refused inside a transaction block.
 - A function bloodpg does not know is an error (`42883`), except for `pg_…` catalog helpers, which give NULL.
 - Types without native support (enums, arrays, `json`, `time`, `interval`, ...) are stored as text exactly as written.
   Arrays have one dimension.
@@ -218,6 +238,8 @@ blood test --show-output
 ./bench/server_test.py ./bloodpg   # logins, rights, isolation, timeouts, TLS, backups, shutdown; needs Python (and stunnel for TLS)
 ./bench/fuzz.py ./bloodpg          # no statement and no broken message ends or blocks the server; needs only Python
 ./bench/diff.py 5432 ./bloodpg     # the same rows as a running PostgreSQL 17 for random statements
+./bench/state.py 5432 ./bloodpg    # the same data as PostgreSQL 17 after random changes, crashes and restores
+./bench/leak.py ./bloodpg          # work that leaves the data as it is needs no more memory
 ./bench/check.py race ./bloodpg    # readers against writers
 ./bench/check.py crash ./bloodpg   # confirmed commits survive a crash, also during a checkpoint
 ./bench/compare.py 5432 5433       # same results as a running PostgreSQL, times side by side

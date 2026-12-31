@@ -47,13 +47,20 @@ pub fn Database.checkpoint(db: Database) needs { std.sys.Fs, std.tasks.Tasks } f
         }
         db.tx_mgr.unpin(slot)
         db.tx_mgr.release_slot(slot)
-        if ready && res.is_ok() { res = try db.wal.drop_old() }
+        // The archiver needs a moment for the rest of the old part. If it cannot get it done, the part stays and the
+        // next checkpoint tries again.
+        if ready && res.is_ok() {
+            for _ in 0..30 { if !db.wal.old_is_wanted() { break }; let _ = try std.tasks.sleep(std.time.Duration { ns: 100_000_000 }) }
+            if !db.wal.old_is_wanted() { res = try db.wal.drop_old() }
+        }
     }
     res?
 }
 
 /// The WAL has grown so much that a checkpoint pays off.
 pub fn Database.checkpoint_due(db: Database) -> bool {
+    // While the archive does not work, a checkpoint would not free anything.
+    if db.wal.old_is_wanted() { return false }
     let last = s_atomic_load_u64(db.ckpt_size, .Relaxed)
     db.wal.since_checkpoint() > (if last > WAL_LIMIT { last } else { WAL_LIMIT })
 }
@@ -77,23 +84,39 @@ priv fn Database.write_checkpoint_to(db: Database, dir: str, lsn: u64, snap: u64
 
 /// Write all committed data as of now into the new directory `dir`, which then is a complete data directory.
 /// Writers only wait while the snapshot is taken; checkpoints and schema changes wait until it is finished.
-pub fn Database.backup(db: Database, dir: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+/// Returns the size and the position in the WAL at which it was taken.
+pub fn Database.backup(db: Database, dir: str) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     let res: Result<u64, std.sys.IoError> = .Ok(0)
-    Shared.with_mutex(db.tx_mgr.ckpt_lock) { mut l =>
-        l = 1
-        s_atomic_store_u64(db.tx_mgr.ckpt_closed, 1, .SeqCst)
-        db.tx_mgr.wait_writers()
-        let snap = db.tx_mgr.latest_ts()
-        let slot = db.tx_mgr.claim_slot()
-        db.tx_mgr.pin_at(slot, snap)
-        s_atomic_store_u64(db.tx_mgr.ckpt_closed, 0, .SeqCst)
-        // The copy starts a WAL of its own at position 0.
-        res = try db.write_checkpoint_to(dir, 0, snap)
-        db.tx_mgr.unpin(slot)
-        db.tx_mgr.release_slot(slot)
+    let at: u64 = 0
+    // Rows of a bulk COPY can be in the WAL before the backup and its commit behind it. Repeating the WAL from here on
+    // would miss them, so wait until there is none. Without an archive the WAL does not matter.
+    let turns: u64 = 0
+    loop {
+        let ready = false
+        Shared.with_mutex(db.tx_mgr.ckpt_lock) { mut l =>
+            l = 1
+            s_atomic_store_u64(db.tx_mgr.ckpt_closed, 1, .SeqCst)
+            db.tx_mgr.wait_writers()
+            ready = !db.options.archive || s_atomic_load_u64(db.tx_mgr.streaming, .SeqCst) == 0
+            let snap = db.tx_mgr.latest_ts()
+            let slot = db.tx_mgr.claim_slot()
+            db.tx_mgr.pin_at(slot, snap)
+            at = db.wal.position()
+            s_atomic_store_u64(db.tx_mgr.ckpt_closed, 0, .SeqCst)
+            if ready {
+                // What is in the backup must not be lost in the WAL.
+                let synced = try db.wal.make_durable()
+                res = if synced is .Err(e) { .Err(e.clone()) } else { try db.write_checkpoint_to(dir, at, snap) }
+            }
+            db.tx_mgr.unpin(slot)
+            db.tx_mgr.release_slot(slot)
+        }
+        if ready { break }
+        turns += 1
+        if turns > 600 || (try std.tasks.sleep(std.time.Duration { ns: 100_000_000 })) is .Err(_) { fail std.sys.IoError { kind: .TimedOut, path: "a bulk COPY that does not end" } }
     }
-    res?
+    (res?, at)
 }
 
 priv fn Database.write_parts(db: Database, f: std.sys.AtomicFile, lsn: u64, snap: u64, mut size: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -181,6 +204,8 @@ pub struct Recovered {
     pub max_table: u32 = 0
     pub max_index: u32 = 0
     pub max_tx: u64 = 0
+    /// Where pg_wal.old ends.
+    pub old_end: u64 = 0
 }
 
 /// Load a version 4 checkpoint. The file is read part by part; shards are decoded in parallel.

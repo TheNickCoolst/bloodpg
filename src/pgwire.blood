@@ -1320,7 +1320,7 @@ pub fn serve_tcp(
     // One worker per connection, started when all existing ones are busy.
     let open_conns = Shared.new_atomic(0u64)
     let accept_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(most)
-    let db_ch: std.sync.Channel<Database> = std.sync.Channel.new(most + 2)
+    let db_ch: std.sync.Channel<Database> = std.sync.Channel.new(most + 3)
     let pid_counter = Shared.new_atomic(1000i32)
     let watcher_ch: std.sync.Channel<std.sys.SignalWatcher> = std.sync.Channel.new(1)
     match move watcher_ch.send(move signals) { .Ok(()) => (), .Err(.Closed { item }) => close_watcher(move item), .Err(.Full { item }) => close_watcher(move item) }
@@ -1349,6 +1349,17 @@ pub fn serve_tcp(
                 Database.release(move d)
             }
         })
+        if db.options.archive {
+            // Nothing is archived yet: keep all WAL until the archiver says otherwise.
+            db.wal.set_archived(0)
+            hand_over(db_ch, db)
+            tasks.push_linear(fork {
+                if move (try db_ch.recv()) is .Ok(d) {
+                    archive_loop(d)
+                    Database.release(move d)
+                }
+            })
+        }
         while accept_one(db, listener, open_conns, accept_ch) {
             if s_atomic_load_u64(open_conns, .Acquire) <= workers { continue }
             hand_over(db_ch, db)
@@ -1457,7 +1468,7 @@ priv fn checkpoint_loop(db: Database) needs { std.sys.Fs, std.tasks.Tasks, std.s
         }
         if pause > 0 { pause -= 1; continue }
         if db.options.backup_every != 0 {
-            if wait > 0 { wait -= 1 } else { wait = if automatic_backup(db) { 600 } else { 6000 } }
+            if wait > 0 { wait -= 1 } else { wait = if !automatic_backup(db) { 6000 } else { 600 } }
         }
         if db.checkpoint_due() && (try db.checkpoint()) is .Err(_) {
             log_line("automatic checkpoint failed; the WAL is kept, next attempt in 30 s")

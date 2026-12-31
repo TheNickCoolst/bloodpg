@@ -10,6 +10,8 @@ pub struct ServerOptions {
     /// Time between two automatic backups in ns (0: none), and how many are kept.
     pub backup_every: u64 = 0
     pub backup_keep: u64 = 7
+    /// Copy the WAL there continuously.
+    pub archive: bool = false
     /// If there are any, only these may shut down, back up and end the work of others.
     pub admins: Vec<str> = []
     /// Users who may not change anything.
@@ -92,6 +94,8 @@ pub linear struct Database {
     pub advisory: Shared<Mutex<Vec<AdvisoryLock>>>
     pub sessions: Sessions
     pub auth: Shared<Mutex<AuthConfig>>
+    pub archive: Shared<Mutex<ArchiveState>>
+    pub waits: Shared<Mutex<Map<u64, Waiting>>>
     pub options: ServerOptions = ServerOptions {}
 }
 
@@ -129,12 +133,14 @@ pub fn Database.share(db: Database) -> Database {
         advisory: db.advisory.share(),
         sessions: db.sessions.share(),
         auth: db.auth.share(),
+        archive: db.archive.share(),
+        waits: db.waits.share(),
         options: db.options.clone(),
     }
 }
 
 pub fn Database.release(move db: Database) needs { std.sys.Fs } {
-    let Database { catalog, wal, tx_mgr, plan_cache, data_dir: _, db_name: _, active_conns, total_queries, shutdown_flag, listen_port, rand_key: _, rand_ctr, ckpt_size, advisory, sessions, auth, options: _ } = db
+    let Database { catalog, wal, tx_mgr, plan_cache, data_dir: _, db_name: _, active_conns, total_queries, shutdown_flag, listen_port, rand_key: _, rand_ctr, ckpt_size, advisory, sessions, auth, archive, waits, options: _ } = db
     Shared.release_mutex_with(move catalog) { move core =>
         let CatalogCore { tables_by_name: _, tables, indexes_by_name: _, index_schemas: _, db_name: _, data_dir: _ } = core
         Vec.drain_with(move tables) { move t => Table.release(move t) }
@@ -151,6 +157,8 @@ pub fn Database.release(move db: Database) needs { std.sys.Fs } {
     Shared.release_mutex(move advisory)
     Sessions.release(move sessions)
     Shared.release_mutex(move auth)
+    Shared.release_mutex(move archive)
+    Shared.release_mutex(move waits)
 }
 
 /// Create a pure in-memory database (no disk I/O).
@@ -181,6 +189,8 @@ pub fn Database.memory(db_name: str) -> Database needs { std.sys.Random } fails 
         advisory: Shared.new_mutex([]),
         sessions: Sessions.new(),
         auth: Shared.new_mutex(AuthConfig {}),
+        archive: Shared.new_mutex(ArchiveState {}),
+        waits: Shared.new_mutex(Map.new()),
     }
 }
 
@@ -219,6 +229,8 @@ pub fn Database.open(data_dir: str, db_name: str, sync_on: bool) -> Database nee
         advisory: Shared.new_mutex([]),
         sessions: Sessions.new(),
         auth: Shared.new_mutex(AuthConfig {}),
+        archive: Shared.new_mutex(ArchiveState {}),
+        waits: Shared.new_mutex(Map.new()),
     }
     let got = Recovered {}
     let lr: Result<WalWriter, PgError> = try {
@@ -235,6 +247,7 @@ pub fn Database.open(data_dir: str, db_name: str, sync_on: bool) -> Database nee
             fail e
         }
     }
+    if std.sys.Fs.exists(old_path) ?? false { live_wal.set_old_end(got.old_end) }
     let old_wal = std.mem.replace(mut db.wal, move live_wal)
     WalWriter.release(move old_wal)
     db
@@ -258,7 +271,7 @@ priv fn Database.recover(db: Database, ckpt: str, old: str, live: str, mut got: 
         }
     }
     // pg_wal.old exists if a checkpoint was not finished: it comes first.
-    if std.sys.Fs.exists(old)? { db.replay_file(old, true, mut got)?; kept += std.sys.Fs.stat(old)?.len }
+    if std.sys.Fs.exists(old)? { db.replay_file(old, true, mut got)?; got.old_end = got.lsn; kept += std.sys.Fs.stat(old)?.len }
     if std.sys.Fs.exists(live)? { db.replay_file(live, false, mut got)?; kept += std.sys.Fs.stat(live)?.len }
     db.finish_recovery()
     s_atomic_store_u32(db.tx_mgr.next_table_id, got.max_table + 1, .Release)
