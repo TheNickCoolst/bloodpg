@@ -1,0 +1,64 @@
+namespace bloodpg
+
+// Backups below --backup-dir: one directory `bloodpg-20270131T020000` each, which is a complete data directory.
+
+const BACKUP_PREFIX: str = "bloodpg-"
+
+priv fn backup_name(ns: i64) -> str needs { std.sys.Clock } {
+    let stamp = std.time.format_rfc3339(std.time.Timestamp { ns })
+    let day = stamp[0..19].clone().replace("-", "").replace(":", "")
+    "$BACKUP_PREFIX$day"
+}
+
+/// `bloodpg-` and a time as backup_name() writes it. Nothing else below the directory is ours.
+priv fn is_backup_name(s: str) -> bool {
+    if s.len() != 23 || !s.starts_with(BACKUP_PREFIX) { return false }
+    for i in 8..23 { let b = s.byte(i); if i == 16 { if b != 'T' { return false } } else if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// Write a backup of the database as of now. Returns its directory and size.
+pub fn make_backup(db: Database) -> (str, u64) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock } fails { PgError } {
+    let dir = std.path.join(db.options.backup_dir, backup_name(std.time.wall_ns()))
+    if std.sys.Fs.exists(dir) ?? true { fail pg_err_owned("58P02", "\"$dir\" already exists") }
+    let size = db.backup(dir) catch { _ => fail pg_err_owned("58030", "could not write the backup to \"$dir\"") }
+    (dir, size)
+}
+
+/// Finished backups, oldest first, and those a crash or a full disk left unfinished.
+priv fn list_backups(root: str) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: Vec<str> = []
+    let broken: Vec<str> = []
+    if !std.sys.Fs.exists(root)? { return (done, broken) }
+    for e in std.sys.Fs.list(root)? {
+        if !is_backup_name(e.name) { continue }
+        if std.sys.Fs.exists(std.path.join(std.path.join(root, e.name), "checkpoint.bpg"))? { done.push(e.name.clone()) } else { broken.push(e.name.clone()) }
+    }
+    done.sort()
+    (done, broken)
+}
+
+/// Is it time for the next automatic backup? Backups made by hand count, and so do those before a restart.
+pub fn backup_due(db: Database) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let (done, _) = list_backups(db.options.backup_dir)?
+    done.len() == 0 || done[done.len() - 1] <= backup_name(std.time.wall_ns() - db.options.backup_every.to_i64())
+}
+
+/// Remove all but the newest backups. One that holds anything besides the backup itself has been used as a data
+/// directory and stays. Returns what was removed.
+pub fn prune_backups(db: Database) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = db.options.backup_dir
+    let (done, broken) = list_backups(root)?
+    let gone: Vec<str> = broken
+    if done.len() > db.options.backup_keep { for i in 0..done.len() - db.options.backup_keep { gone.push(done[i].clone()) } }
+    let out: Vec<str> = []
+    for name in gone {
+        let dir = std.path.join(root, name)
+        let ours = true
+        for e in std.sys.Fs.list(dir)? { if e.name != "checkpoint.bpg" && !e.name.starts_with(".checkpoint.bpg.blood-tmp-") { ours = false } }
+        if !ours { continue }
+        std.sys.Fs.remove_tree(dir)?
+        out.push(name.clone())
+    }
+    out
+}

@@ -15,7 +15,12 @@ Server:
   --sync on|off          Default of synchronous_commit (default: on)
   --memory-limit SIZE    Resident memory from which on long statements are ended, such as 12G, or off
                          (default: 80% of the memory of this machine or container)
+  --admin NAME           Only this user may SHUTDOWN, BACKUP, CHECKPOINT and cancel others; can be repeated
+                         (default: everybody)
+  --read-only NAME       This user may not change anything; can be repeated
   --backup-dir DIR       Allow the statement BACKUP, which writes a copy of the database below DIR
+  --backup-every HOURS   Do that automatically
+  --backup-keep N        Automatic backups remove all but the newest N (default: 7)
   --allow-server-files   Allow COPY with files of the server
   --log-slow MS          Log statements that take at least this long
 
@@ -105,7 +110,7 @@ priv fn read_options(args: [str]) -> RunOptions fails { PgError } {
             "--trust" => { o.trust = true; continue }
             "--allow-server-files" => { o.server.server_files = true; continue }
             "--dump" if i >= args.len() || args[i].starts_with("--") => { o.has_dump = true; o.dump_target = "-"; continue }
-            "--data" | "--host" | "--port" | "-p" | "--sync" | "--exec" | "-c" | "--dump" | "--load" | "--export" | "--password-file" | "--max-connections" | "--backup-dir" | "--log-slow" | "--memory-limit" | "--hash-password" => ()
+            "--data" | "--host" | "--port" | "-p" | "--sync" | "--exec" | "-c" | "--dump" | "--load" | "--export" | "--password-file" | "--max-connections" | "--backup-dir" | "--backup-every" | "--backup-keep" | "--admin" | "--read-only" | "--log-slow" | "--memory-limit" | "--hash-password" => ()
             _ => fail usage_error("unknown option $a")
         }
         if i >= args.len() { fail usage_error("$a needs a value") }
@@ -134,6 +139,13 @@ priv fn read_options(args: [str]) -> RunOptions fails { PgError } {
             "--password-file" => o.password_file = v
             "--hash-password" => o.hash_for = v
             "--backup-dir" => o.server.backup_dir = v
+            "--admin" => o.server.admins.push(v)
+            "--read-only" => o.server.readers.push(v)
+            "--backup-every" | "--backup-keep" => {
+                let n = std.num.parse_u64(v) ?? 0
+                if n == 0 || n > 10_000 { fail usage_error("$a is a number from 1 to 10000, not \"$v\"") }
+                if a == "--backup-keep" { o.server.backup_keep = n } else { o.server.backup_every = n * 3_600_000_000_000 }
+            }
             "--max-connections" => {
                 let n = std.num.parse_u64(v) ?? 0
                 if n == 0 || n > MAX_SESSIONS { fail usage_error("--max-connections is a number from 1 to $MAX_SESSIONS, not \"$v\"") }
@@ -147,6 +159,9 @@ priv fn read_options(args: [str]) -> RunOptions fails { PgError } {
             }
         }
     }
+    if o.server.backup_every != 0 && o.server.backup_dir.len() == 0 { fail usage_error("--backup-every needs --backup-dir") }
+    if o.server.admins.len() + o.server.readers.len() > 0 && o.password_file.len() == 0 { fail usage_error("--admin and --read-only need --password-file") }
+    for n in o.server.readers { if o.server.admins.contains(n) { fail usage_error("\"$n\" cannot be both --admin and --read-only") } }
     o
 }
 

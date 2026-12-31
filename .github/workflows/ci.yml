@@ -55,7 +55,7 @@ jobs:
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
           sudo apt-get install -y postgresql-17
       - if: matrix.check == 'server'
-        run: python3 bench/server_test.py ./bloodpg
+        run: sudo apt-get update && sudo apt-get install -y stunnel4 && python3 bench/server_test.py ./bloodpg
       - if: matrix.check == 'race' || matrix.check == 'crash'
         run: python3 bench/check.py ${{ matrix.check }} ./bloodpg
       - if: matrix.check == 'diff'

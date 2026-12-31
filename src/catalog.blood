@@ -7,6 +7,13 @@ pub struct ServerOptions {
     pub server_files: bool = false
     /// Where BACKUP writes; empty: not allowed.
     pub backup_dir: str = ""
+    /// Time between two automatic backups in ns (0: none), and how many are kept.
+    pub backup_every: u64 = 0
+    pub backup_keep: u64 = 7
+    /// If there are any, only these may shut down, back up and end the work of others.
+    pub admins: Vec<str> = []
+    /// Users who may not change anything.
+    pub readers: Vec<str> = []
     /// Statements that take at least this long are logged, in ms.
     pub log_slow_ms: u64 = std.u64.MAX
     /// Resident memory from which on long statements are ended, in bytes.

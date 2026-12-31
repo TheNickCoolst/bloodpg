@@ -283,29 +283,45 @@ priv fn Parser.parse_stmt(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
 
 priv fn Parser.parse_begin(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
     let _ = p.eat_kw(src, "TRANSACTION") || p.eat_kw(src, "WORK")
+    let (isolation, read_only) = p.parse_tx_modes(src)?
+    .Begin { isolation, read_only }
+}
+
+/// ISOLATION LEVEL ..., READ ONLY, READ WRITE. Nothing may be skipped here: the client relies on it.
+priv fn Parser.parse_tx_modes(mut p: Parser, src: [u8]) -> (Option<IsolationLevel>, Option<bool>) fails { PgError } {
     let iso: Option<IsolationLevel> = .None
+    let ro: Option<bool> = .None
     while !p.at(.Semi) && !p.at(.Eof) {
+        if p.at(.Comma) { p.pos += 1; continue }
         if p.eat_kw(src, "ISOLATION") {
             p.expect_kw(src, "LEVEL")?
-            if p.eat_kw(src, "READ") {
-                let _ = p.eat_kw(src, "COMMITTED") || p.eat_kw(src, "UNCOMMITTED")
-                iso = .Some(.ReadCommitted)
-            } else if p.eat_kw(src, "REPEATABLE") {
-                let _ = p.eat_kw(src, "READ")
-                iso = .Some(.RepeatableRead)
-            } else if p.eat_kw(src, "SERIALIZABLE") {
-                iso = .Some(.Serializable)
-            }
+            if p.eat_kw(src, "SERIALIZABLE") { iso = .Some(.Serializable) }
+            else if p.eat_kw(src, "REPEATABLE") { p.expect_kw(src, "READ")?; iso = .Some(.RepeatableRead) }
+            else { p.expect_kw(src, "READ")?; if !p.eat_kw(src, "UNCOMMITTED") { p.expect_kw(src, "COMMITTED")? }; iso = .Some(.ReadCommitted) }
+        } else if p.eat_kw(src, "READ") {
+            if p.eat_kw(src, "ONLY") { ro = .Some(true) } else { p.expect_kw(src, "WRITE")?; ro = .Some(false) }
         } else {
-            p.pos += 1
+            let _ = p.eat_kw(src, "NOT")
+            p.expect_kw(src, "DEFERRABLE")?
         }
     }
-    .Begin { isolation: iso }
+    (iso, ro)
 }
 
 priv fn Parser.parse_set(mut p: Parser, src: [u8]) -> Stmt fails { PgError } {
     let local = p.eat_kw(src, "LOCAL")
-    if !local { let _ = p.eat_kw(src, "SESSION") }
+    let session = !local && p.eat_kw(src, "SESSION")
+    if session && p.eat_kw(src, "CHARACTERISTICS") {
+        p.expect_kw(src, "AS")?
+        p.expect_kw(src, "TRANSACTION")?
+        let (isolation, read_only) = p.parse_tx_modes(src)?
+        return .SetTransaction { isolation, read_only, session: true }
+    }
+    if p.eat_kw(src, "TRANSACTION") {
+        if p.at_kw(src, "SNAPSHOT") { p.skip_stmt(); return .Unsupported { what: "SET TRANSACTION SNAPSHOT" } }
+        let (isolation, read_only) = p.parse_tx_modes(src)?
+        return .SetTransaction { isolation, read_only, session: false }
+    }
     let name = p.parse_ident_lower(src)?
     if p.at(.Dot) {
         p.pos += 1

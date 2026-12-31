@@ -180,7 +180,9 @@ pub enum Stmt {
     Delete { table: str, alias: str, where_expr: Option<Expr>, returning: Vec<SelectItem> }
     CopyFrom { table: str, cols: Option<Vec<str>>, from_stdin: bool, path: Option<str>, delimiter: u8 }
     CopyTo { table: str, cols: Option<Vec<str>>, to_stdout: bool, path: Option<str>, delimiter: u8 }
-    Begin { isolation: Option<IsolationLevel> }
+    Begin { isolation: Option<IsolationLevel>, read_only: Option<bool> }
+    /// SET TRANSACTION, or with `session` SET SESSION CHARACTERISTICS AS TRANSACTION.
+    SetTransaction { isolation: Option<IsolationLevel>, read_only: Option<bool>, session: bool }
     Commit
     Rollback
     Savepoint(str)

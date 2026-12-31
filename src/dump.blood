@@ -305,7 +305,7 @@ priv fn DumpLoader.run_stmt(mut dl: DumpLoader, db: Database, mut sess: SessionS
                     dl.mode = 6
                 }
                 // The load commits statement by statement: keys are built over rows that are already committed.
-                .Begin { isolation: _ } | .Commit => ()
+                .Begin { .. } | .Commit => ()
                 .Ignored { tag: _, what } => dl.notes.push(what.clone())
                 .Unsupported { what } => dl.notes.push(what.clone())
                 _ => { let _ = exec_stmt(db, mut sess, st, no_params)? }

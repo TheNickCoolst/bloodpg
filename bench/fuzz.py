@@ -153,6 +153,7 @@ class Gen:
     def call(g, depth=0): return f"{g.r.choice(FUNCS)}({', '.join(g.value(depth) for _ in range(g.r.choice([0, 1, 1, 1, 2, 2, 2, 3, 3, 4])))})"
     def values(g):
         r, k = g.r, g.r.random()
+        if k < 0.03: return r.choice([f"select setval('u_id_seq', {r.choice(INTS)}{r.choice(['', ', true', ', false'])})", "select nextval('u_id_seq'), currval('u_id_seq')", f'insert into u(id, s) values ({r.choice(INTS)}, null)', 'insert into u(tid) values (1), (2)', 'alter sequence u_id_seq restart'])
         if k < 0.45: return 'select ' + g.call()
         if k < 0.7: return f'select {g.value(2)} {r.choice(OPS)} {g.value(2)}'
         if k < 0.85: return f'select ({g.value(1)})::{r.choice(TYPES)}'
@@ -194,7 +195,7 @@ class Gen:
             cs = r.sample(COLS, r.choice([1, 2, 3, 5]))
             return f"insert into t({', '.join(cs)}) values ({', '.join(g.value(2) for _ in cs)}){r.choice(['', ' on conflict do nothing', ' on conflict (id) do update set ' + r.choice(COLS) + ' = ' + r.choice(['excluded.', 't.']) + r.choice(COLS), ' returning *'])}"
         if k < 0.95: return f"delete from t{where or ' where id > 100'}"
-        return r.choice(['begin', 'commit', 'rollback', 'savepoint a', 'rollback to a', 'release a', 'checkpoint', 'vacuum', 'analyze', 'truncate u'])
+        return r.choice(['begin', 'begin read only', 'begin isolation level serializable', 'set transaction isolation level repeatable read', 'commit', 'rollback', 'savepoint a', 'rollback to a', 'release a', 'checkpoint', 'vacuum', 'analyze', 'truncate u'])
     def bytes(g):
         r = g.r
         q = bytearray(r.choice(CORPUS + SETUP[:3]).encode())

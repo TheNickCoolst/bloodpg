@@ -24,10 +24,11 @@ class Failed(Exception):
 class Conn:
     """A small client that shows what is on the wire."""
     all = []
-    def __init__(s, port, user='postgres', password=None, timeout=20, version=196608, raw_first=None, nonce=None, **params):
+    def __init__(s, port, user='postgres', password=None, timeout=20, version=196608, wrap=None, nonce=None, **params):
         s.port, s.s, s.buf, s.tx, s.params, s.notices = port, socket.create_connection(('127.0.0.1', port), timeout=timeout), b'', b'I', {}, []
         s.pid = s.secret = 0
         Conn.all.append(s)
+        if wrap: s.s = wrap(s.s)
         body = b''.join(k.encode() + b'\0' + v.encode() + b'\0' for k, v in {'user': user, **params}.items()) + b'\0'
         s.s.sendall(struct.pack('>II', len(body) + 8, version) + body)
         while True:
@@ -341,6 +342,120 @@ def test_more_connections_than_threads(d):
         for c in cs: c.close()
 
 
+def test_rights(d):
+    f = password_file(d, 'boss:b', 'app:a', 'viewer:v')
+    for args, want in [(['--admin', 'typo'], 'typo'), (['--read-only', 'nobody'], 'nobody')]:
+        r = tool('--port', free_port(), '--password-file', f, *args)
+        assert r.returncode == 1 and want in r.stderr, r
+    assert tool('--admin', 'boss').returncode == 2 and tool('--password-file', f, '--admin', 'x', '--read-only', 'x').returncode == 2
+    with Server('--password-file', f, '--admin', 'boss', '--read-only', 'viewer', '--backup-dir', d + '/b', '--allow-server-files', '--data', d + '/db') as s:
+        s.login = {'user': 'boss', 'password': 'b'}
+        boss, app, viewer = Conn(s.port, 'boss', 'b'), Conn(s.port, 'app', 'a'), Conn(s.port, 'viewer', 'v')
+        assert boss.params['is_superuser'] == 'on' and app.params['is_superuser'] == 'off'
+        app.q('create table t(id serial primary key, a int); insert into t(a) values (1), (2)')
+        for c in (app, viewer):
+            for q in ('shutdown', 'backup', 'checkpoint', f'select pg_terminate_backend({boss.pid})', f'select pg_cancel_backend({boss.pid})', f"copy t to '{d}/x'"): fails('42501', c.q, q)
+        assert viewer.one('select sum(a) from t') == '3' and viewer.one('show transaction_read_only') == 'on'
+        writes = ['insert into t(a) values (3)', 'update t set a = 5 where id = 1', 'update t set a = a + 1 where id = 1', 'delete from t', 'truncate t', 'drop table t', 'create table u(a int)', 'create index i on t(a)', 'alter table t add column b int',
+                  "select nextval('t_id_seq')", "select setval('t_id_seq', 50)", 'copy t from stdin', 'insert into t(a) select 1', 'select * from t for update', 'insert into t(id, a) values (1, 1) on conflict (id) do update set a = 9', f"copy t from '{f}'"]
+        for q in writes:
+            # Twice, because the second time comes from the plan cache; then with everything a client could try to get around it.
+            for before in ('', '', 'begin read write; ', 'set default_transaction_read_only = off; ', 'begin; set transaction read write; ', 'reset all; '):
+                e = fails('42501', viewer.q, before + q)
+                viewer.q('rollback')
+        for q, p in [('insert into t(a) values ($1::int)', ['7']), ('update t set a = a + $1 where id = $2', ['1', '1']), ('delete from t where id = $1::int', ['1'])]:
+            app.prepared(q.replace('t where id = $1', 't where id = -$1'), *p)
+            for _ in range(2): fails('42501', viewer.prepared, q, *p)
+        assert viewer.one('select count(*) from t') == '3' and boss.q('backup') and boss.one(f'select pg_cancel_backend({app.pid})') == 't'
+
+
+def test_read_only_transactions(d):
+    with Server() as s:
+        c = Conn(s.port)
+        c.q('create table t(id int primary key, a int); insert into t values (1, 1)')
+        write = ['insert into t values (2, 2)', 'update t set a = 2 where id = 1', 'update t set a = a + 1 where id = 1', 'delete from t where id = 1', 'create table u(a int)']
+        for q in write:
+            for b in ('begin read only', 'begin; set transaction read only', 'start transaction isolation level repeatable read, read only', 'set session characteristics as transaction read only; begin', 'set default_transaction_read_only = on'):
+                c.q(b)
+                assert c.one('select a from t where id = 1') == '1' and c.one('show transaction_read_only') == 'on'
+                fails('25006', c.q, q)
+                c.q('rollback')
+                c.q('reset all')
+        c.q('set default_transaction_read_only = on; begin read write; update t set a = 5 where id = 1; commit; reset all')
+        assert c.one('select a from t') == '5'
+        for bad in ('begin isolation level chaos', 'begin nonsense', 'set transaction read'): fails('42601', c.q, bad)
+
+
+def test_isolation(d):
+    """What PostgreSQL promises for the three levels, however the level is chosen."""
+    with Server() as s:
+        a, b = Conn(s.port), Conn(s.port)
+        b.q("set lock_timeout = '400ms'")
+        def ways(level): return [f'begin isolation level {level}', f'begin; set transaction isolation level {level}', f'set session characteristics as transaction isolation level {level}; begin', f"set default_transaction_isolation = '{level}'; begin"]
+        for level in ('repeatable read', 'serializable'):
+            for how in ways(level):
+                a.q('drop table if exists x; create table x(id int primary key, v int); insert into x values (1, 10), (2, 10)')
+                a.q(how)
+                assert a.one('show transaction_isolation') == level and a.one('select sum(v) from x') == '20'
+                b.q('insert into x values (3, 1); update x set v = 11 where id = 1')
+                assert a.one('select sum(v) from x') == '20', (how, 'the snapshot moved')
+                fails('40001', a.q, 'update x set v = 12 where id = 1')
+                a.q('rollback; reset all')
+        # Both read the sum and take from different rows: only one may.
+        for how in ways('serializable'):
+            a.q('update x set v = 10; delete from x where id = 3')
+            a.q(how)
+            assert a.one('select sum(v) from x') == '20'
+            fails('55P03', b.q, how)
+            b.q('rollback')
+            a.q('update x set v = v - 15 where id = 1')
+            with ThreadPoolExecutor(1) as ex:
+                b.q("set lock_timeout = '10s'")
+                w = ex.submit(b.q, how)
+                time.sleep(0.1)
+                a.q('commit; reset all')
+                w.result()
+            assert b.one('select sum(v) from x') == '5', 'the second one must see the first one'
+            b.q("rollback; reset all; set lock_timeout = '400ms'")
+        # Reading only waits for nobody.
+        a.q('begin isolation level serializable')
+        b.q('begin isolation level serializable read only')
+        assert b.one('select count(*) from x') == '2'
+        b.q('commit')
+        a.close()
+        b.q("set lock_timeout = '5s'; begin isolation level serializable; commit")
+
+
+def test_automatic_backup(d):
+    root = d + '/b'
+    def backups(): return sorted(x for x in (os.listdir(root) if os.path.exists(root) else []) if os.path.exists(f'{root}/{x}/checkpoint.bpg'))
+    def until(f):
+        end = time.time() + 10
+        while not f(): assert time.time() < end, os.listdir(root); time.sleep(0.05)
+    run = ('--data', d + '/db', '--backup-dir', root, '--backup-every', 24, '--backup-keep', 2)
+    assert tool('--backup-every', 1).returncode == 2
+    with Server(*run) as s:
+        until(lambda: len(backups()) == 1)
+        Conn(s.port).q('create table t(a int); insert into t values (1)')
+    with Server(*run) as s:
+        time.sleep(0.7)
+        assert len(backups()) == 1, 'a restart is no reason for another one'
+    # Older ones, one that was used as a data directory, an unfinished one, and things that are not ours.
+    os.rename(f'{root}/{backups()[0]}', root + '/bloodpg-20200103T000000')
+    for x in ('bloodpg-20200101T000000', 'bloodpg-20200102T000000'): shutil.copytree(root + '/bloodpg-20200103T000000', f'{root}/{x}')
+    open(root + '/bloodpg-20200101T000000/pg_wal.log', 'w').close()
+    os.mkdir(root + '/bloodpg-20200104T000000')
+    open(root + '/bloodpg-20200104T000000/.checkpoint.bpg.blood-tmp-1-2', 'w').close()
+    for x in ('bloodpg-important', 'photos'): os.mkdir(f'{root}/{x}'); open(f'{root}/{x}/checkpoint.bpg', 'w').close()
+    with Server(*run) as s:
+        until(lambda: 'removed' in s.text() and not os.path.exists(root + '/bloodpg-20200102T000000'))
+        time.sleep(0.2)
+        left = set(os.listdir(root))
+        assert {'bloodpg-important', 'photos', 'bloodpg-20200101T000000', 'bloodpg-20200103T000000'} < left and len(left) == 5, left
+        new = max(x for x in left if x.startswith('bloodpg-2'))
+    with Server('--data', f'{root}/{new}') as s: assert Conn(s.port).one('select a from t') == '1'
+
+
 def test_server_files(d):
     with Server() as s:
         c = Conn(s.port)
@@ -472,6 +587,49 @@ def test_deep_nesting(d):
                         assert x.code != '57014', (n, o, x)
         for q in ('select * from ' + '(select * from ' * 5000 + 't' + ') x' * 5000, 'select 1' + ' union all select 1' * 5000, 'with x as (' * 5000 + 'select 1' + ') select * from x' * 5000, 'select a' + '::int' * 5000 + ' from t', "select '{}'::jsonb" + "->'a'" * 5000): fails('54001', c.q, q)
         assert c.one('select count(*) from t where a = 0' + ' or a = 1' * 5000) == '1'
+
+
+def test_tls(d):
+    """deploy/stunnel.conf: TLS in front of the server, which logins, results and cancelling have to pass."""
+    import ssl, threading
+    stunnel = os.environ.get('STUNNEL') or shutil.which('stunnel4') or shutil.which('stunnel')
+    if not stunnel or not shutil.which('openssl'): return 'skipped: needs stunnel and openssl'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-keyout', d + '/key', '-out', d + '/crt'], check=True, capture_output=True)
+    f = password_file(d, 'a:one')
+    with Server('--password-file', f) as s, socket.create_server(('127.0.0.1', 0)) as door:
+        s.login = {'user': 'a', 'password': 'one'}
+        # One stunnel per connection (its inetd mode) with the settings of the file: it ends with the connection.
+        text = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '../deploy/stunnel.conf')).read()
+        for old, new in [('foreground = yes\n', ''), ('[postgresql]\n', ''), ('accept = 5432\n', ''), ('127.0.0.1:5433', f'127.0.0.1:{s.port}'), ('/etc/bloodpg/server.crt', d + '/crt'), ('/etc/bloodpg/server.key', d + '/key')]:
+            assert text.count(old) == 1, old
+            text = text.replace(old, new)
+        with open(d + '/conf', 'w') as c: c.write(text)
+        def serve():
+            while True:
+                try: c, _ = door.accept()
+                except OSError: return
+                subprocess.Popen([stunnel, d + '/conf'], stdin=c, stdout=c, stderr=subprocess.DEVNULL)
+                c.close()
+        threading.Thread(target=serve, daemon=True).start()
+        port = door.getsockname()[1]
+        def tls(raw):
+            raw.sendall(struct.pack('>II', 8, 80877103))
+            assert raw.recv(1) == b'S'
+            return ssl.create_default_context(cafile=d + '/crt').wrap_socket(raw, server_hostname='localhost')
+        c = Conn(port, 'a', 'one', wrap=tls)
+        assert c.s.version() in ('TLSv1.2', 'TLSv1.3') and c.one('select 1') == '1'
+        assert len(c.q('select g, repeat(\'x\', 100) from generate_series(1, 20000) g')) == 20000
+        fails('28P01', Conn, port, 'a', 'two', wrap=tls)
+        c.send('select count(*) from generate_series(1, 9000000000000000000)')
+        time.sleep(0.3)
+        r = tls(socket.create_connection(('127.0.0.1', port), timeout=5))
+        r.sendall(struct.pack('>IIii', 16, 80877102, c.pid, c.secret))
+        fails('57014', c.reply)
+        # Without TLS nobody gets through, right password or not.
+        try: Conn(port, 'a', 'one', timeout=3)
+        except (EOFError, OSError): pass
+        else: raise AssertionError('connected without TLS')
+        door.close()
 
 
 def test_out_of_files(d):

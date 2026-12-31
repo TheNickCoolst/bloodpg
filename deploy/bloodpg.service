@@ -11,7 +11,7 @@ StartLimitBurst=5
 Type=exec
 User=bloodpg
 Group=bloodpg
-ExecStart=/usr/local/bin/bloodpg --host 127.0.0.1 --port 5433 --data /var/lib/bloodpg/data --password-file /etc/bloodpg/passwords --backup-dir /var/lib/bloodpg/backups --log-slow 1000
+ExecStart=/usr/local/bin/bloodpg --host 127.0.0.1 --port 5433 --data /var/lib/bloodpg/data --password-file /etc/bloodpg/passwords --backup-dir /var/lib/bloodpg/backups --backup-every 24 --log-slow 1000
 # Reads the password file again.
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

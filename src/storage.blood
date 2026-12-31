@@ -3450,14 +3450,15 @@ pub fn Table.next_serial(t: Table) -> i64 {
     let v: i64 = 1
     Shared.with_mutex(t.meta) { mut m =>
         v = m.next_serial
-        m.next_serial += 1
+        // At the end of the range the last value comes again, and the key refuses it.
+        if v != std.i64.MAX { m.next_serial += 1 }
     }
     v
 }
 
 pub fn Table.bump_serial_if_below(t: Table, val: i64) {
     Shared.with_mutex(t.meta) { mut m =>
-        if val >= m.next_serial { m.next_serial = val + 1 }
+        if val >= m.next_serial { m.next_serial = if val == std.i64.MAX { val } else { val + 1 } }
     }
 }
 
@@ -4696,6 +4697,7 @@ pub struct TxState {
     /// Transaction start (Unix microseconds): the value of now().
     pub start_us: i64 = 0
     pub savepoints: Vec<(str, u64, u64, u64)> = []
+    pub read_only: bool = false
 }
 
 pub fn TxState.new() -> TxState {
@@ -4716,4 +4718,5 @@ pub fn TxState.reset(mut tx: TxState) {
     tx.implicit = false
     tx.start_us = 0
     tx.savepoints.clear()
+    tx.read_only = false
 }

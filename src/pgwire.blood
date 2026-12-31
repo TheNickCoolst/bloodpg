@@ -547,6 +547,8 @@ priv fn start_session(db: Database, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut 
         finish_msg(mut tx, la)
     }
     if !log_in(db, fd, mut rx, mut tx, sess.user)? { return false }
+    sess.admin = db.options.admins.len() == 0 || db.options.admins.contains(sess.user)
+    sess.reader = db.options.readers.contains(sess.user)
     for (k, v) in settings { let _ = change_setting(db, mut sess, k, v, false)? }
 
     encode_auth_ok(mut tx)
@@ -558,7 +560,7 @@ priv fn start_session(db: Database, fd: std.os.Fd, mut rx: std.bytes.Bytes, mut 
     encode_param_status(mut tx, "integer_datetimes", "on")
     encode_param_status(mut tx, "standard_conforming_strings", "on")
     encode_param_status(mut tx, "TimeZone", "UTC")
-    encode_param_status(mut tx, "is_superuser", "on")
+    encode_param_status(mut tx, "is_superuser", if sess.admin { "on" } else { "off" })
     encode_param_status(mut tx, "session_authorization", sess.user)
     encode_param_status(mut tx, "application_name", sess.app_name)
     encode_backend_key(mut tx, sess.client_pid, secret)
@@ -1426,9 +1428,26 @@ priv fn hand_over(ch: std.sync.Channel<Database>, db: Database) needs { std.sys.
     }
 }
 
+/// Back up if it is time to. False: it did not work and should be tried again later.
+priv fn automatic_backup(db: Database) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } {
+    if !(backup_due(db) ?? true) { return true }
+    match try make_backup(db) {
+        .Ok((dir, size)) => log_line("backup written to $dir, $size bytes")
+        .Err(e) => { log_line("automatic backup failed: ${e.message}; next attempt in 10 minutes"); return false }
+    }
+    // Only after a new one is there.
+    match try prune_backups(db) {
+        .Ok(gone) => { for i in 0..gone.len() { log_line("old backup ${gone[i]} removed") } }
+        .Err(e) => log_line("cannot remove old backups: ${std.text.show(e)}")
+    }
+    true
+}
+
 /// Keeps the WAL short in the background; sessions go on meanwhile.
 priv fn checkpoint_loop(db: Database) needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock } {
     let pause: u64 = 0
+    // Rounds until the next look at the backups.
+    let wait: u64 = 0
     let halted = false
     while s_atomic_load_u64(db.shutdown_flag, .Acquire) == 0 {
         if (try std.tasks.sleep(std.time.Duration { ns: 100_000_000 })) is .Err(_) { return }
@@ -1437,6 +1456,9 @@ priv fn checkpoint_loop(db: Database) needs { std.sys.Fs, std.tasks.Tasks, std.s
             log_line("the WAL cannot be written (is the disk full?): no change is accepted until the server is restarted")
         }
         if pause > 0 { pause -= 1; continue }
+        if db.options.backup_every != 0 {
+            if wait > 0 { wait -= 1 } else { wait = if automatic_backup(db) { 600 } else { 6000 } }
+        }
         if db.checkpoint_due() && (try db.checkpoint()) is .Err(_) {
             log_line("automatic checkpoint failed; the WAL is kept, next attempt in 30 s")
             pause = 300
@@ -1480,6 +1502,8 @@ pub fn load_passwords(db: Database, path: str) needs { std.sys.Fs } fails { PgEr
     if (st.mode & 0o077) != 0 { fail pg_err_owned("F0000", "\"$path\" can be read by other users of this machine: chmod 600") }
     let text = std.sys.Fs.read_text(path) catch { _ => fail pg_err_owned("58P01", "cannot read \"$path\"") }
     let c = AuthConfig.parse(text, db)?
+    for n in db.options.admins { if !c.users.contains(n) { fail pg_err_owned("F0000", "administrator \"$n\" has no line in the password file") } }
+    for n in db.options.readers { if !c.users.contains(n) { fail pg_err_owned("F0000", "read-only user \"$n\" has no line in the password file") } }
     Shared.with_mutex(db.auth) { mut a => a = c.clone() }
 }
 

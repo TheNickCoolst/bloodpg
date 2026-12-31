@@ -1099,6 +1099,7 @@ priv fn exec_select_corr(
     let mark = sess.ctes.len()
     let fresh = sess.fresh
     // Without a transaction block the locks would end with the statement.
+    if sel.for_update && !dry { may_write(sess)? }
     if sel.for_update && !dry && sess.tx.active { lock_rows(db, mut sess, sel, params, outer_env, outer_row)? }
     sess.fresh = false
     let r = try select_in_scope(db, mut sess, sel, params, outer_env, outer_row, dry)
@@ -3810,6 +3811,7 @@ priv fn eval_call_corr(
     if (name == "pg_cancel_backend" || name == "pg_terminate_backend") && args.len() == 1 {
         let v = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?
         let .Some(pid) = v.as_i64() else { return .Null }
+        if pid != sess.client_pid.to_i64() { need_admin(sess, name)? }
         if pid < 1 || pid > 2147483647 { return .Bool(false) }
         return .Bool(if name == "pg_cancel_backend" { db.sessions.cancel(pid.to_i32(), .None) } else { db.sessions.end_later(pid.to_i32()) })
     }
@@ -3866,6 +3868,7 @@ priv fn eval_call_corr(
         } else { true }
         if val < 1 || val == std.i64.MAX { fail pg_err_owned("22003", "setval: value $val is out of bounds for sequence") }
         let next_val = if is_called { val + 1 } else { val }
+        may_write(sess)?
         if resolve_seq_table_id(db, seq_raw) is .Some(tid) {
             let g = gate_enter(db, mut sess)
             let r = try db.set_table_serial(tid, next_val)
@@ -3875,11 +3878,13 @@ priv fn eval_call_corr(
         return .Int(val)
     }
     if name == "nextval" && args.len() >= 1 {
+        may_write(sess)?
         let seq_raw = eval_expr_corr(db, mut sess, args[0], row, env, outer_env, outer_row, params)?.to_owned_str()
         if resolve_seq_table_id(db, seq_raw) is .Some(tid) && db.get_table_by_id(tid) is .Some(t) {
             let g = gate_enter(db, mut sess)
             let v = t.next_serial()
             Table.release(move t)
+            if v == std.i64.MAX { gate_leave(db, mut sess, g); fail pg_err_owned("2200H", "nextval: reached maximum value of sequence \"$seq_raw\"") }
             let r = try db.set_table_serial(tid, v + 1)
             gate_leave(db, mut sess, g)
             r?

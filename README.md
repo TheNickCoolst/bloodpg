@@ -22,7 +22,9 @@ Options (`bloodpg --help` lists them all):
 - `--max-connections N` — Default `200`, at most `1000`. Every connection needs a thread; a machine that has fewer says so at start
 - `--memory-limit SIZE` — Resident memory from which on long statements are ended (default: 80 % of the machine or container)
 - `--sync on|off` — Default `synchronous_commit` mode (default: `on`)
+- `--admin NAME`, `--read-only NAME` — Rights of users, see [Production](#production); both can be repeated
 - `--backup-dir DIR` — Allow the statement `BACKUP`
+- `--backup-every HOURS`, `--backup-keep N` — Back up automatically and keep the newest `N` (default: `7`)
 - `--allow-server-files` — Allow `COPY` with files of the server
 - `--log-slow MS` — Log statements that take at least this long
 - `--exec SQL` / `-c SQL` — Run SQL statement(s) and exit
@@ -40,10 +42,11 @@ What to know before anything important depends on it:
 
 - **Everything is in memory.** All tables have to fit into it; the disk holds the WAL and checkpoints. A start reads them back.
 - **One server.** There is no replication and no point-in-time recovery. If the disk is lost, the last backup is what is left.
-- **No TLS.** Passwords never cross the network (SCRAM), but statements and results do, unencrypted. Keep it on `127.0.0.1` or a
-  private network, or put a TLS proxy, a tunnel or a VPN in front of it. The TLS and crypto packages of Blood have not been audited;
-  that includes the HMAC-SHA-256 behind the logins.
-- **One kind of user.** Whoever can log in may do everything, including `SHUTDOWN` and `BACKUP`. `GRANT` has no effect.
+- **No TLS of its own.** Without the proxy [below](#tls), passwords do not cross the network (SCRAM), but statements and results do,
+  unencrypted. The TLS and crypto packages of Blood have not been audited; that includes the HMAC-SHA-256 behind the logins.
+- **Three kinds of users**: administrators, users who may change all data, and users who may only read. There are no rights per
+  table, and `GRANT` has no effect.
+- **Serializable transactions wait for each other**, see [Transactions](#transactions).
 - A bug that ends a statement in PostgreSQL ends the process here, as Blood cannot catch it. Confirmed commits survive that; run it
   under something that starts it again.
 
@@ -65,17 +68,27 @@ The password file has one `name:password` or `name:SCRAM-SHA-256$...` per line. 
 what PostgreSQL keeps in `pg_authid.rolpassword`, so users can move over with their passwords. `systemctl reload bloodpg` (SIGHUP) reads
 the file again; open connections stay.
 
+`--admin NAME` leaves `SHUTDOWN`, `BACKUP`, `CHECKPOINT`, `COPY` with server files and ending the work of others to the users named
+that way. Without it everybody may do that. `--read-only NAME` is for reports: such a user cannot change anything.
+
+### TLS
+
+[`deploy/stunnel.conf`](deploy/stunnel.conf) puts [stunnel](https://www.stunnel.org) (OpenSSL) in front of bloodpg. Clients connect to it with
+`sslmode=verify-full`, and connections without TLS are refused. Logins, results and cancel requests pass through it.
+
 ### Backups
 
-`BACKUP` writes a consistent copy of the database while everybody goes on working, and returns its directory:
+`--backup-every 24 --backup-keep 7` writes one every day and removes all but the newest seven. The statement `BACKUP` writes one right
+now, while everybody goes on working, and returns its directory:
 
 ```sh
 psql -h 127.0.0.1 -p 5433 -U app -Atc backup postgres     # /var/lib/bloodpg/backups/bloodpg-20270101T020000|52428800
 bloodpg --data /var/lib/bloodpg/backups/bloodpg-20270101T020000 --check
 ```
 
-The copy is a data directory: to restore, stop the server and start it with a copy of that directory as `--data`. Copy backups to another
-machine and delete old ones yourself. Do not copy the data directory of a running server.
+The copy is a data directory: to restore, stop the server and start it with a copy of that directory as `--data`. What changed after the
+last backup is lost if the disk is, so choose the interval by how much that may be, and copy the backups to another machine. Do not
+copy the data directory of a running server.
 
 ### Limits and timeouts
 
@@ -137,6 +150,14 @@ columns, tables outside schema `public`, large objects, and sequences that are s
 - If the WAL cannot be written, nothing more is confirmed and the server has to be restarted.
 - Data directories of earlier versions are converted at the first checkpoint; older builds cannot read them afterwards.
 
+## Transactions
+
+- `READ COMMITTED` and `REPEATABLE READ` work as in PostgreSQL; a conflicting update ends with `40001`.
+- `SERIALIZABLE` transactions that may write run one after the other: `BEGIN` waits for the one that is open, for up to 60 s or
+  `lock_timeout`. PostgreSQL lets them overlap and ends one if it has to. Keep them short, and declare those that only read
+  `READ ONLY`: they wait for nobody.
+- `READ ONLY` is enforced, whether it comes from `BEGIN`, `SET TRANSACTION`, `SET SESSION CHARACTERISTICS` or `default_transaction_read_only`.
+
 ## Indexes
 
 `CREATE INDEX` and keys over several columns keep their order. They serve equal values in the first columns followed by
@@ -194,7 +215,7 @@ the COPY functions of drivers use.
 ```sh
 blood check --all-errors
 blood test --show-output
-./bench/server_test.py ./bloodpg   # logins, limits, timeouts, cancelling, backups, shutdown; needs only Python
+./bench/server_test.py ./bloodpg   # logins, rights, isolation, timeouts, TLS, backups, shutdown; needs Python (and stunnel for TLS)
 ./bench/fuzz.py ./bloodpg          # no statement and no broken message ends or blocks the server; needs only Python
 ./bench/diff.py 5432 ./bloodpg     # the same rows as a running PostgreSQL 17 for random statements
 ./bench/check.py race ./bloodpg    # readers against writers
