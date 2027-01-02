@@ -1,0 +1,57 @@
+# Alerts for Prometheus: promtool check rules alerts.yml
+groups:
+  - name: bloodpg
+    rules:
+      - alert: BloodpgDown
+        expr: up{job="bloodpg"} == 0
+        for: 1m
+        labels: {severity: critical}
+        annotations: {summary: "{{ $labels.instance }} does not answer"}
+      - alert: BloodpgHalted
+        expr: bloodpg_halted == 1
+        labels: {severity: critical}
+        annotations: {summary: "{{ $labels.instance }} accepts no changes until it is restarted: the WAL could not be written"}
+      - alert: BloodpgDiskFull
+        expr: bloodpg_disk_full == 1
+        labels: {severity: critical}
+        annotations: {summary: "Changes on {{ $labels.instance }} wait for room on the disk"}
+      - alert: BloodpgDiskFillsUp
+        expr: bloodpg_disk_free_bytes < 2 * bloodpg_checkpoint_bytes + 5e9
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: "The next checkpoints of {{ $labels.instance }} may not fit on its disk"}
+      - alert: BloodpgMemory
+        expr: bloodpg_resident_memory_bytes > 0.9 * bloodpg_memory_limit_bytes
+        for: 10m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.instance }} is close to its memory limit, from which on it ends long statements"}
+      - alert: BloodpgStandbyMissing
+        expr: bloodpg_standby_missing == 1
+        for: 2m
+        labels: {severity: critical}
+        annotations: {summary: "Commits on {{ $labels.instance }} are on one disk only: no standby confirms them"}
+      - alert: BloodpgStandbyBehind
+        expr: bloodpg_standby == 1 and (bloodpg_connected == 0 or bloodpg_behind_seconds > 60)
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "Standby {{ $labels.instance }} is behind or not connected"}
+      - alert: BloodpgArchiveOld
+        expr: bloodpg_archive_age_seconds > 300
+        for: 5m
+        labels: {severity: critical}
+        annotations: {summary: "The WAL of {{ $labels.instance }} does not reach its archive"}
+      - alert: BloodpgBackupOld
+        expr: time() - bloodpg_backup_time_seconds > 2 * 86400
+        for: 1h
+        labels: {severity: warning}
+        annotations: {summary: "The newest backup of {{ $labels.instance }} is more than two days old"}
+      - alert: BloodpgOldTransaction
+        expr: bloodpg_oldest_transaction_seconds > 3600
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "A transaction on {{ $labels.instance }} has been open for more than an hour: old versions of rows pile up"}
+      - alert: BloodpgConnections
+        expr: sum by (instance) (bloodpg_connections) > on (instance) 0.9 * bloodpg_connections_limit
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.instance }} is running out of connections"}
