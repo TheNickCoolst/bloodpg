@@ -1,0 +1,72 @@
+[package]
+name = "bloodpg"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.101"
+description = "PostgreSQL 17 wire-compatible database server, written in safe Rust"
+license = "MIT"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "bloodpg"
+path = "src/main.rs"
+
+# Few, widely used, and fixed to versions that are at least two weeks old.
+[dependencies]
+# SHA-256, HMAC and PBKDF2 for passwords, random numbers, and the cryptography of TLS, also against quantum computers.
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["aws-lc-sys"] }
+# TLS 1.2 and 1.3.
+rustls = { version = "=0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+# SIGTERM and SIGINT.
+signal-hook = { version = "=0.4.6", default-features = false }
+# Comparisons that take the same time whatever they find.
+subtle = "=2.6.1"
+# Memory: many threads build and drop rows at the same time. Faster than the allocator of the C library, and the server
+# needs less memory after a while.
+tikv-jemallocator = { version = "=0.7.0", default-features = false, features = ["background_threads"] }
+# Sockets: keep-alive, Unix sockets, and looking for a message without falling asleep. Also how full the disk is.
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "net", "event", "fs"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+non_ascii_idents = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+expect_used = "deny"
+mem_forget = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+# A bug must end the statement, not the server: overflow is checked as in a debug build, and panics unwind to the
+# session that caused them.
+overflow-checks = true
+panic = "unwind"
+debug = "line-tables-only"
+strip = "none"
+
+# Tests run ten times as fast and still check everything.
+[profile.dev]
+opt-level = 1
+
+[profile.test]
+opt-level = 1
+
+# Fast to build, for the edit-and-test loop.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 32
+opt-level = 2
+incremental = true

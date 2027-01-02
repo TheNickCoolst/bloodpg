@@ -1,0 +1,37 @@
+name: Rust
+on:
+  push:
+    branches: [main]
+    paths: ['rust/**', 'bench/**', '.github/workflows/rust.yml']
+  pull_request:
+    paths: ['rust/**', 'bench/**', '.github/workflows/rust.yml']
+permissions:
+  contents: read
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      PG_BIN: /usr/lib/postgresql/17/bin
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml says which version rustup has to install.
+      - run: cargo fmt --check
+        working-directory: rust
+      - run: cargo clippy --all-targets --locked
+        working-directory: rust
+      - run: cargo test --locked
+        working-directory: rust
+      - run: cargo build --profile quick --locked
+        working-directory: rust
+      - name: Start PostgreSQL 17
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-17
+          "$PG_BIN/initdb" -D "$RUNNER_TEMP/pg" -U postgres --auth=trust --locale=C.UTF-8 > /dev/null
+          "$PG_BIN/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-p 15432 -k $RUNNER_TEMP" -l "$RUNNER_TEMP/pg.log" -w start
+      # One after the other: a runner has few processors, and some checks measure time.
+      - run: for c in server standby fuzz mutate alone follow leak race crash tools diff state copy; do python3 rust/tests/checks.py rust/target/quick/bloodpg --pg 15432 --seconds 60 $c || failed=1; done; test -z "$failed"
